@@ -7,8 +7,9 @@
 //     gate/up, SwiGLU, q8_1 of H, down).
 // Both round the activations and H to int8 per 32 values, differently, so this is not a bitwise test: the fused
 // path's error against the reference has to be comparable to MMQ's own (at most 1.5x its RMS and 2x its worst row).
-// The pairs cover every format the kernels take: gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL,
-// and a layer whose up rows have their own format (IQ2_S gate, IQ2_XXS up: MMQ runs a product per half).
+// The pairs cover every format the kernels take: gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q4_K Q5_K, down
+// Q2_0 IQ4_NL Q5_1 Q8_0, plus a layer whose up rows have their own format (IQ2_S gate, IQ2_XXS up: MMQ runs a
+// product per half).  The three K-quant pairs are UD-Q4_K_XL's complete layer-format set.
 // Part 1 (reference), per pair: 256 tokens over 64 experts, skewed routing - experts with 0 rows, with one, with
 // several 64-row tiles - an all-zero token, per-expert blobs at unrelated (2-byte aligned) addresses, three launches of
 // different expert ranges.  Part 2 (timing): one layer at the engine's chunks (2048, 3584, 8192 tokens; 512 experts,
@@ -16,7 +17,7 @@
 // common layers, with the grouping checked and a sample of rows against the reference.  The v2 kernels
 // (the v2 kernels: IQ3_XXS gate/up, IQ4_NL down) in both parts where a pair has them: against the reference as
 // above, within a tenth of the fused path's own error of its outputs, and timed next to it.  --no-ref, --no-timing,
-// --only=NAME, --chunks=A,B.  Exit 77 without a CUDA device with int8 tensor cores.
+// --only=NAME, --chunks=A,B, --reference-tokens=N.  Exit 77 without a CUDA device with int8 tensor cores.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -83,18 +84,30 @@ struct Geo {
     }
 };
 
-// random blocks with a sane fp16 scale `d` at each block's start (every format here begins with it): scales chosen so
-// that the weights' typical size is that of a 2-3 bit expert (a few hundredths)
+// Random blocks with sane fp16 scales.  Q4_K/Q5_K have independently quantized per-32 scales and minima, and Q5_1
+// has an additive min, so merely making their first half finite would leave random NaNs in a reference fixture.
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
     const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
     std::uniform_int_distribution<int> byte(0, 255);
     const float lo = t == GGML_TYPE_IQ3_S ? 0.0004f : t == GGML_TYPE_IQ4_XS ? 0.00005f
-                   : t == GGML_TYPE_IQ4_NL ? 0.0002f : t == GGML_TYPE_Q2_0 ? 0.004f : 0.0008f;
+                   : t == GGML_TYPE_IQ4_NL ? 0.0002f : t == GGML_TYPE_Q2_0 ? 0.004f
+                   : (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) ? 0.0002f : t == GGML_TYPE_Q5_1 ? 0.002f
+                   : t == GGML_TYPE_Q8_0 ? 0.004f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
     for (size_t b = 0; b < nb; ++b) {
-        const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
-        std::memcpy(m + b * bs, &h, 2);
+        uint8_t* q = m + b * bs;
+        const ggml_fp16_t d = ggml_fp32_to_fp16(sc(rng));
+        std::memcpy(q, &d, 2);
+        if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) {
+            const ggml_fp16_t dmin = ggml_fp32_to_fp16(sc(rng));
+            std::memcpy(q + 2, &dmin, 2);
+            // groups 0..3: bytes 0..3 / 4..7; groups 4..7: low/high nibbles of bytes 8..11.
+            for (int i = 0; i < 4; ++i) q[4 + i] = 8, q[8 + i] = 2, q[12 + i] = 0x28;
+        } else if (t == GGML_TYPE_Q5_1) {
+            const ggml_fp16_t min = ggml_fp32_to_fp16(-12.0f * sc(rng));
+            std::memcpy(q + 2, &min, 2);
+        }
     }
 }
 std::vector<uint8_t> make_blob(const Pair& p, const Geo& g, std::mt19937& rng) {
@@ -301,8 +314,9 @@ std::vector<int32_t> download_i(const Dev& d, size_t n) {
 }
 
 // part 1: against the double-precision reference
-void reference_part(const Pair& p, cudaStream_t s) {
-    constexpr int T = 256, E = 64, ZERO = 77;
+void reference_part(const Pair& p, cudaStream_t s, int T) {
+    constexpr int E = 64;
+    const int ZERO = std::min(77, T - 1);
     const Geo geo(p);
     std::mt19937 rng(136 + (unsigned) p.gu * 7 + (unsigned) p.d);
     std::vector<std::vector<uint8_t>> host((size_t) E);
@@ -614,7 +628,9 @@ int main(int argc, char** argv) {
         if (!fused::available()) { std::printf("the fused kernels need int8 tensor cores: skipped\n"); return 77; }
         if (!mmq::built()) { std::printf("no MMQ in this build\n"); return 1; }
         const std::vector<Pair> pairs = {
-            {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, "Q4_K / Q5_1"},        {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, "Q4_K / Q8_0"},
+            {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, "Q5_K / Q8_0"},        {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S+IQ2_XXS / Q2_0", GGML_TYPE_IQ2_XXS}};
@@ -622,6 +638,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
         bool timing = true, ref = true;   // --no-timing, --no-ref: skip a part
+        int ref_tokens = 256;              // --reference-tokens=N: a quick device/reference iteration
         std::vector<int> chunks = {2048, 3584, 8192};   // --chunks=A,B: the timing part's chunk sizes
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--no-timing") == 0) timing = false;
@@ -634,18 +651,20 @@ int main(int argc, char** argv) {
                     if (*c == ',') ++c;
                 }
             }
+            if (std::strncmp(argv[i], "--reference-tokens=", 19) == 0) ref_tokens = std::atoi(argv[i] + 19);
         }
+        if (ref_tokens < 1) throw std::runtime_error("--reference-tokens must be positive");
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         for (const Pair& p : pairs) {
             if (only && std::string(p.name).find(only) == std::string::npos) continue;
             if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up()))
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
-            if (ref) reference_part(p, s);
+            if (ref) reference_part(p, s, ref_tokens);
         }
         if (timing) {
-            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3]}) {
+            // UD-Q4_K_XL's three layer formats, then one representative of the existing IQ paths.
+            for (const Pair& p : {pairs[0], pairs[1], pairs[2], pairs[7]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

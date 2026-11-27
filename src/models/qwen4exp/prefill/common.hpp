@@ -32,6 +32,16 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
 inline int64_t stream_all_min() { return g_stream_all_min; }
+// UD-Q4_K_XL's Q4_K-dominant pack uses a native fused path for its 2048-token prompt chunk.  Its every layer is
+// covered, so at that size the routed walk would stage effectively the same full expert set without the fused grouping
+// or the smaller activation buffers.
+bool stream_all_fast_k(size_t tokens);
+inline bool stream_all_tokens(size_t tokens) {
+    return (int64_t) tokens >= stream_all_min() || stream_all_fast_k(tokens);
+}
+// The K-quant native fused kernel is deliberately only selected for that chunk.  Larger chunks still use
+// the full streaming walk, but retain MMQ's products and buffers.
+bool fused_stream_all_tokens(size_t tokens);
 // The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
 // next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
 constexpr int kPrefillRing = 256;
@@ -44,8 +54,8 @@ extern int g_ring_depth;
 bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
-    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
-    const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
+    if (!stream_all_tokens(T)) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+    const bool deep = (int64_t) T >= kDeepRingTokens && !fused_stream_all_tokens(T);
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
