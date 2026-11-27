@@ -98,12 +98,7 @@ struct Prefill::Run::Chunk::Experts {
     // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
-    // Q4_K/Q5_K use the native fused product only in the 2048-token K-pack path.  At larger chunks this
-    // remains the normal streamed MMQ path; see fused_stream_all_tokens().
-    const bool k_fused_pair = (mmq_gt == GGML_TYPE_Q4_K || mmq_gt == GGML_TYPE_Q5_K) &&
-                              (mmq_dt == GGML_TYPE_Q5_1 || mmq_dt == GGML_TYPE_Q8_0) && mmq_ut == mmq_gt;
-    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut) &&
-                           (!k_fused_pair || stream_all_fast_k(T));
+    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that

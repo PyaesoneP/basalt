@@ -50,34 +50,6 @@ bool fused_ring() {
     return all;
 }
 
-namespace {
-
-bool native_k_fused_pack() {
-    if (!fused::enabled()) return false;
-    const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native || lay.fmt.empty()) return false;
-    size_t q4_layers = 0;
-    for (const auto& f : lay.fmt) {
-        const bool gu = f.gu_type == GGML_TYPE_Q4_K || f.gu_type == GGML_TYPE_Q5_K;
-        const bool dn = f.d_type == GGML_TYPE_Q5_1 || f.d_type == GGML_TYPE_Q8_0;
-        if (!gu || !dn || f.up_type != f.gu_type) return false;
-        q4_layers += f.gu_type == GGML_TYPE_Q4_K;
-    }
-    return q4_layers * 4 >= lay.fmt.size() * 3;
-}
-
-}  // namespace
-
-bool stream_all_fast_k(size_t tokens) {
-    // Basalt's no-profile server uses 2048-token chunks.  This applies only to the Q4_K-dominant native pack.
-    return tokens == 2048 && native_k_fused_pack();
-}
-
-bool fused_stream_all_tokens(size_t tokens) {
-    // Keep the original fused paths at stream_all_min(), but use the new K path only at its native chunk size.
-    return stream_all_fast_k(tokens) || ((int64_t) tokens >= stream_all_min() && !native_k_fused_pack());
-}
-
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok) {
@@ -174,7 +146,7 @@ float* grp_scales(uint8_t* grp_d) { return (float*) (grp_d + MMQ_GROUP * mmq_pla
 // MMQ in the same buffers, so each keeps MMQ's size for stream_all_min() - 1 tokens.  `src`: the layout streams experts
 // (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
 bool fused_layout(size_t T, bool src) {
-    return src && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && fused_stream_all_tokens(T);
+    return src && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
 }
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
@@ -415,11 +387,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_dim = g.idx_key_dim;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    // A borrowed region serves both a normal source-less request and a streamed-source request.  The latter may use
-    // the smaller fused MoE layout; retain enough space for the former's MMQ layout as well.
-    const uint64_t moe_bytes = std::max(moe_set_bytes(T, g.n_expert, false),
-                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true)));
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s), moe_bytes,
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+                                       moe_set_bytes(T, g.n_expert, fused_layout(T, true)),
                                        hc_set_bytes(T)}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
     if (mmq_plan().any) {
