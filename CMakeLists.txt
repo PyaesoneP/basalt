@@ -1900,6 +1900,11 @@ if(BUILD_TESTING)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)
   basalt_cpu_test(NAME prefill_pinned_copy_test COMMAND prefill_pinned_copy_test)
+  # the prompt's file-backed experts are read through the unbuffered descriptor with the same bytes
+  add_executable(prefill_stager_direct_test tests/models/qwen4exp/prefill/prefill_stager_direct_test.cpp)
+  target_include_directories(prefill_stager_direct_test PRIVATE src)
+  target_link_libraries(prefill_stager_direct_test PRIVATE platform ${_gpu_runtime_target})
+  basalt_cpu_test(NAME prefill_stager_direct_test COMMAND prefill_stager_direct_test)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})

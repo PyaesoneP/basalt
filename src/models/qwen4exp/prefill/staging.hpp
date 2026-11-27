@@ -28,6 +28,29 @@
 namespace basalt::prefill {
 using namespace detail;
 
+// A second handle on each expert file, without the page cache: the readers then keep whole blobs in flight instead
+// of the file cache's readahead. A file system that refuses O_DIRECT keeps the buffered descriptor.
+struct DirectFdCache {
+    std::mutex mu;
+    std::vector<std::pair<int, int>> fds;
+
+    int get(int fd) {
+        if (fd < 0) return -1;
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& p : fds)
+            if (p.first == fd) return p.second;
+        int d = platform::open_unbuffered(fd);
+        if (d < 0) d = fd;
+        fds.emplace_back(fd, d);
+        return d;
+    }
+
+    ~DirectFdCache() {
+        for (const auto& p : fds)
+            if (p.second != p.first) platform::close_fd(p.second);
+    }
+};
+
 // The experts the arena could not pin are copied into pinned buffers by these threads, ahead of the launches.  Copied
 // in line by the launching thread they would leave the GPU without queued work while each memcpy runs.  Job j - a layer's
 // j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
@@ -59,6 +82,7 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    DirectFdCache direct;
 
     bool init(size_t blob_bytes, int nthreads) {
         buf.assign((size_t) kRing, nullptr);
@@ -154,8 +178,10 @@ struct Stager {
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (jobs[i].fd >= 0) any_file = true;
-            else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
+            if (jobs[i].fd >= 0) {
+                jobs[i].fd = direct.get(jobs[i].fd);
+                any_file = true;
+            } else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         issued.store(0);
