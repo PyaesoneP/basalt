@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <memory>
@@ -31,60 +32,76 @@ using namespace detail;
 // A second handle on each expert file, without the page cache: the readers then keep whole blobs in flight instead
 // of the file cache's readahead. A file system that refuses O_DIRECT keeps the buffered descriptor. Entries are keyed
 // by the descriptor number the source holds, and a number comes back around when its file closes: an entry is only
-// good while the number names the file the entry was opened for, so a hit checks that identity. A failed read marks
-// the file degraded, and its jobs read buffered from then on - a blob or a fallback buffer whose alignment refuses
-// the flag would otherwise pay for the failing read every chunk, quietly.
+// good while the number names the file the entry was opened for, so a hit checks that identity. Workers load an
+// entry's active descriptor immediately before a read. A failed direct read therefore redirects work not yet reading
+// in this batch to the buffered descriptor, while the failed descriptor remains open until no worker can hold it.
 struct DirectFdCache {
     struct Entry {
-        int fd, direct;
+        int fd;
         uint64_t dev, ino;
+        std::atomic<int> active_fd;
+        // Both are guarded by DirectFdCache::mu. `unbuffered` says active_fd is owned by the cache rather than the
+        // borrowed source fd; once a direct read fails it moves to retired before active_fd switches back.
+        bool unbuffered = false;
         bool degraded = false;
+
+        Entry(int source_fd, int read_fd, uint64_t source_dev, uint64_t source_ino, bool is_unbuffered)
+            : fd(source_fd), dev(source_dev), ino(source_ino), active_fd(read_fd), unbuffered(is_unbuffered) {}
     };
     std::mutex mu;
-    std::vector<Entry> entries;
+    // unique_ptr keeps an Entry address stable while jobs from this batch point at it.
+    std::vector<std::unique_ptr<Entry>> entries;
     std::vector<int> retired;              // handles taken out of service, closed with the cache
     std::atomic<uint64_t> failed{0};       // files demoted to the file cache after a direct read failed
 
-    int get(int fd) {
-        if (fd < 0) return -1;
+    Entry* get(int fd) {
+        if (fd < 0) return nullptr;
         uint64_t dev = 0, ino = 0;
-        if (!platform::file_identity(fd, dev, ino)) return fd;   // unreadable identity: read it cached
+        if (!platform::file_identity(fd, dev, ino)) return nullptr;   // unreadable identity: read it cached
         std::lock_guard<std::mutex> lk(mu);
-        for (auto& e : entries) {
+        for (const auto& ep : entries) {
+            Entry& e = *ep;
             if (e.fd != fd) continue;
             if (e.dev != dev || e.ino != ino) {
                 // the number names another file now: the old handle retires with the cache, never under a job that
                 // may still hold it
-                if (e.direct != e.fd) retired.push_back(e.direct);
+                const int old = e.active_fd.load(std::memory_order_relaxed);
+                if (e.unbuffered) retired.push_back(old);
                 int d = platform::open_unbuffered(fd);
-                e.direct = d < 0 ? fd : d;
+                e.active_fd.store(d < 0 ? fd : d, std::memory_order_release);
+                e.unbuffered = d >= 0;
                 e.dev = dev; e.ino = ino; e.degraded = false;
             }
-            return e.direct;
+            return &e;
         }
         int d = platform::open_unbuffered(fd);
-        if (d < 0) d = fd;
-        entries.push_back({fd, d, dev, ino, false});
-        return d;
+        entries.push_back(std::make_unique<Entry>(fd, d < 0 ? fd : d, dev, ino, d >= 0));
+        return entries.back().get();
     }
 
-    // `fd` is the descriptor the job read through. Nothing closes here: a worker may hold the same handle, and a
-    // descriptor closed under a running pread can come back as some other file.
-    void mark_failed(int fd) {
+    int read_fd(const Entry* e, int fallback_fd) const {
+        return e ? e->active_fd.load(std::memory_order_acquire) : fallback_fd;
+    }
+
+    // `read_fd` is the descriptor the job read through. Nothing closes here: a worker may hold that handle, and a
+    // descriptor closed under a running pread can come back as some other file. Keep it in retired for the dtor.
+    void mark_failed(Entry* e, int read_fd) {
+        if (e == nullptr) return;
         std::lock_guard<std::mutex> lk(mu);
-        for (auto& e : entries) {
-            if (e.direct != fd || e.degraded) continue;
-            e.degraded = true;
-            ++failed;
-            if (e.direct != e.fd) e.direct = e.fd;   // later jobs read buffered; the handle lives until the dtor
-            basalt::log::warn("prefill", "unbuffered read failed on fd %d: its experts read through the file cache", fd);
-            return;
-        }
+        if (!e->unbuffered || e->degraded || e->active_fd.load(std::memory_order_acquire) != read_fd) return;
+        e->degraded = true;
+        ++failed;
+        retired.push_back(read_fd);
+        e->unbuffered = false;
+        e->active_fd.store(e->fd, std::memory_order_release);
+        basalt::log::warn("prefill", "unbuffered read failed on fd %d: its experts read through the file cache", read_fd);
     }
 
     ~DirectFdCache() {
-        for (const auto& e : entries)
-            if (e.direct != e.fd) platform::close_fd(e.direct);
+        for (const auto& ep : entries) {
+            const Entry& e = *ep;
+            if (e.unbuffered) platform::close_fd(e.active_fd.load(std::memory_order_relaxed));
+        }
         for (int fd : retired) platform::close_fd(fd);
     }
 };
@@ -99,8 +116,14 @@ struct Stager {
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
     // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
+    // are copied from `src`. `entry` keeps a stable indirection to the current direct-or-buffered descriptor.
+    struct Job {
+        const uint8_t* src;
+        size_t bytes;
+        int fd = -1;
+        uint64_t off = 0;
+        DirectFdCache::Entry* entry = nullptr;
+    };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
     std::vector<uint8_t*> buf;
@@ -173,8 +196,9 @@ struct Stager {
                 cudaEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
                 if (jb.fd >= 0) {
-                    if (!read_file(jb, buf[b])) {
-                        direct.mark_failed(jb.fd);                       // counted and logged once, then buffered
+                    const int fd = direct.read_fd(jb.entry, jb.fd);
+                    if (!read_file(jb, fd, buf[b])) {
+                        direct.mark_failed(jb.entry, fd);                // redirects unclaimed jobs in this batch
                         std::memcpy(buf[b], jb.src, jb.bytes);           // the mapping as the fallback
                     }
                 } else {
@@ -187,11 +211,11 @@ struct Stager {
             }
         }
     }
-    static bool read_file(const Job& jb, uint8_t* dst) {
+    static bool read_file(const Job& jb, int fd, uint8_t* dst) {
         size_t done = 0;
         while (done < jb.bytes) {
             // One chunk per call, so a count short of the rest is normal and this loop picks up where it stopped.
-            const int64_t n = basalt::platform::pread(jb.fd, dst + done, jb.bytes - done, jb.off + done);
+            const int64_t n = basalt::platform::pread(fd, dst + done, jb.bytes - done, jb.off + done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             done += (size_t) n;
@@ -218,9 +242,14 @@ struct Stager {
         }
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
         bool any_file = false;
+        // The same pack fd commonly backs many experts in a layer. Revalidate it once per batch, not once per job;
+        // the previous layer is finished before start(), so a descriptor reuse at a batch boundary is still caught.
+        std::unordered_map<int, DirectFdCache::Entry*> entries_this_batch;
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (jobs[i].fd >= 0) {
-                jobs[i].fd = direct.get(jobs[i].fd);
+                auto [it, inserted] = entries_this_batch.emplace(jobs[i].fd, nullptr);
+                if (inserted) it->second = direct.get(jobs[i].fd);
+                jobs[i].entry = it->second;
                 any_file = true;
             } else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
