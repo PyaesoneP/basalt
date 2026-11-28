@@ -28,40 +28,23 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
                 m.bounds_host[n + 1 + g * (MMQ_GROUP + 1) + i] =
                     m.bounds_host[std::min(n, g * MMQ_GROUP + i)] - m.bounds_host[g * MMQ_GROUP];
         if (mmq_group_scratch()) {
-            // Split a group into runs of at most group_rows_cap rows. Every expert has at most T rows, so a run
-            // always fits. Each run gets a relative bounds table after the groups' tables, in bounds_host.
+            // Split each group into runs of at most group_rows_cap rows. Every expert has at most T rows, so a run
+            // always fits. Each run's relative bounds table lands after the groups' tables, in bounds_host.
             mmq_runs.clear();
             run_first.assign(ng, -1);
             run_last.assign(ng, -1);
             const size_t cap = group_rows_cap((size_t) T, m.g->n_expert);
+            std::vector<int32_t> counts(n);
+            for (size_t j = 0; j < n; ++j) counts[j] = m.cnt[(size_t) order[j]];
+            std::vector<int32_t> tables;
+            const size_t base = m.bounds_host.size();
             for (size_t g = 0; g < ng; ++g) {
                 const size_t first = g * MMQ_GROUP, end = std::min(n, first + MMQ_GROUP);
-                size_t cur = first;
-                int32_t row0 = m.bounds_host[cur], maxr = m.cnt[(size_t) order[cur]];
-                auto close_run = [&](size_t stop) {
-                    MmqRun r;
-                    r.j0 = (int) cur; r.j1 = (int) stop; r.row0 = row0;
-                    r.rows = m.bounds_host[stop] - row0; r.max_rows = maxr;
-                    r.rel = (int) m.bounds_host.size();
-                    for (size_t i = cur; i <= stop; ++i) m.bounds_host.push_back(m.bounds_host[i] - row0);
-                    if (run_first[g] < 0) run_first[g] = (int) mmq_runs.size();
-                    run_last[g] = (int) mmq_runs.size();
-                    mmq_runs.push_back(r);
-                };
-                for (size_t e = first; e < end; ++e) {
-                    const int32_t c = m.cnt[(size_t) order[e]];
-                    const int32_t rows = m.bounds_host[e + 1] - row0;
-                    if (cur < e && (size_t) rows > cap) {
-                        close_run(e);
-                        cur = e;
-                        row0 = m.bounds_host[e];
-                        maxr = c;
-                    } else {
-                        maxr = std::max<int32_t>(maxr, c);
-                    }
-                }
-                close_run(end);
+                run_first[g] = (int) mmq_runs.size();
+                mmq_split_runs(m.bounds_host.data(), counts.data(), first, end, cap, base, mmq_runs, tables);
+                run_last[g] = (int) mmq_runs.size() - 1;
             }
+            m.bounds_host.insert(m.bounds_host.end(), tables.begin(), tables.end());
         }
         if (grp_mapped) {
             int32_t* bh = m.grp_host + 3 * m.grp_tk;

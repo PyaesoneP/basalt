@@ -92,6 +92,20 @@ bool fp4_every_layer();
 bool mmq_group_scratch();
 size_t bounds_ints(int64_t n_expert);
 size_t group_rows_cap(size_t T, int64_t n_expert);
+// One MMQ group-scratch run: experts [j0, j1) in launch order, its first row within the layer and its rows, the
+// largest of its experts (how much Hq the run must hold), and the relative bounds table it appended to the bounds
+// array at index `rel` (j1 - j0 + 1 entries, starting at 0).
+struct MmqRun {
+    int j0 = 0, j1 = 0, rel = 0;
+    int32_t row0 = 0, rows = 0, max_rows = 0;
+};
+// Split the experts [first, end) into consecutive runs of at most `cap` rows: a run ends when the rows exceed the
+// cap and the next run starts there, and one expert is never split (it has at most T rows, which always fits on
+// its own). `bounds` holds each expert's first row within the layer (bounds[end] the total), `counts` its rows,
+// both in launch order. Appends the runs to `runs` and their relative bounds tables to `tables`: the table at
+// offset o in `tables` sits at `table_base` + o of the bounds array as the device sees it.
+void mmq_split_runs(const int32_t* bounds, const int32_t* counts, size_t first, size_t end, size_t cap,
+                    size_t table_base, std::vector<MmqRun>& runs, std::vector<int32_t>& tables);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
 
 }  // namespace basalt::prefill::detail

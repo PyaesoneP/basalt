@@ -29,25 +29,63 @@ namespace basalt::prefill {
 using namespace detail;
 
 // A second handle on each expert file, without the page cache: the readers then keep whole blobs in flight instead
-// of the file cache's readahead. A file system that refuses O_DIRECT keeps the buffered descriptor.
+// of the file cache's readahead. A file system that refuses O_DIRECT keeps the buffered descriptor. Entries are keyed
+// by the descriptor number the source holds, and a number comes back around when its file closes: an entry is only
+// good while the number names the file the entry was opened for, so a hit checks that identity. A failed read marks
+// the file degraded, and its jobs read buffered from then on - a blob or a fallback buffer whose alignment refuses
+// the flag would otherwise pay for the failing read every chunk, quietly.
 struct DirectFdCache {
+    struct Entry {
+        int fd, direct;
+        uint64_t dev, ino;
+        bool degraded = false;
+    };
     std::mutex mu;
-    std::vector<std::pair<int, int>> fds;
+    std::vector<Entry> entries;
+    std::vector<int> retired;              // handles taken out of service, closed with the cache
+    std::atomic<uint64_t> failed{0};       // files demoted to the file cache after a direct read failed
 
     int get(int fd) {
         if (fd < 0) return -1;
+        uint64_t dev = 0, ino = 0;
+        if (!platform::file_identity(fd, dev, ino)) return fd;   // unreadable identity: read it cached
         std::lock_guard<std::mutex> lk(mu);
-        for (const auto& p : fds)
-            if (p.first == fd) return p.second;
+        for (auto& e : entries) {
+            if (e.fd != fd) continue;
+            if (e.dev != dev || e.ino != ino) {
+                // the number names another file now: the old handle retires with the cache, never under a job that
+                // may still hold it
+                if (e.direct != e.fd) retired.push_back(e.direct);
+                int d = platform::open_unbuffered(fd);
+                e.direct = d < 0 ? fd : d;
+                e.dev = dev; e.ino = ino; e.degraded = false;
+            }
+            return e.direct;
+        }
         int d = platform::open_unbuffered(fd);
         if (d < 0) d = fd;
-        fds.emplace_back(fd, d);
+        entries.push_back({fd, d, dev, ino, false});
         return d;
     }
 
+    // `fd` is the descriptor the job read through. Nothing closes here: a worker may hold the same handle, and a
+    // descriptor closed under a running pread can come back as some other file.
+    void mark_failed(int fd) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.direct != fd || e.degraded) continue;
+            e.degraded = true;
+            ++failed;
+            if (e.direct != e.fd) e.direct = e.fd;   // later jobs read buffered; the handle lives until the dtor
+            basalt::log::warn("prefill", "unbuffered read failed on fd %d: its experts read through the file cache", fd);
+            return;
+        }
+    }
+
     ~DirectFdCache() {
-        for (const auto& p : fds)
-            if (p.second != p.first) platform::close_fd(p.second);
+        for (const auto& e : entries)
+            if (e.direct != e.fd) platform::close_fd(e.direct);
+        for (int fd : retired) platform::close_fd(fd);
     }
 };
 
@@ -135,7 +173,10 @@ struct Stager {
                 cudaEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
                 if (jb.fd >= 0) {
-                    if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
+                    if (!read_file(jb, buf[b])) {
+                        direct.mark_failed(jb.fd);                       // counted and logged once, then buffered
+                        std::memcpy(buf[b], jb.src, jb.bytes);           // the mapping as the fallback
+                    }
                 } else {
                     const size_t a = (size_t) j + kAhead;
                     if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);

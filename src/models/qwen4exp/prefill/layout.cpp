@@ -219,6 +219,32 @@ size_t group_rows_cap(size_t T, int64_t n_expert) {
     }
     return T * K;
 }
+
+void mmq_split_runs(const int32_t* bounds, const int32_t* counts, size_t first, size_t end, size_t cap,
+                    size_t table_base, std::vector<MmqRun>& runs, std::vector<int32_t>& tables) {
+    size_t cur = first;
+    int32_t row0 = bounds[cur], maxr = counts[cur];
+    auto close_run = [&](size_t stop) {
+        MmqRun r;
+        r.j0 = (int) cur; r.j1 = (int) stop; r.row0 = row0;
+        r.rows = bounds[stop] - row0; r.max_rows = maxr;
+        r.rel = (int) (table_base + tables.size());
+        for (size_t i = cur; i <= stop; ++i) tables.push_back(bounds[i] - row0);
+        runs.push_back(r);
+    };
+    for (size_t e = first; e < end; ++e) {
+        const int32_t rows = bounds[e + 1] - row0;
+        if (cur < e && (size_t) rows > cap) {
+            close_run(e);
+            cur = e;
+            row0 = bounds[e];
+            maxr = counts[e];
+        } else {
+            maxr = std::max<int32_t>(maxr, counts[e]);
+        }
+    }
+    close_run(end);
+}
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
     if (!fused) {
         // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest

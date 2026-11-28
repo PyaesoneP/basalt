@@ -118,6 +118,11 @@ int open_unbuffered(int fd);
 /// instead.
 int open_unbuffered(const std::string& path);
 
+/// What file `fd` stands for: its device or volume and its serial number or index. False where the descriptor is
+/// not a file or the query fails. Descriptor numbers are reused when files close, so a cache that keys on the
+/// number checks the identity behind it before trusting an old handle.
+bool file_identity(int fd, uint64_t& dev, uint64_t& ino);
+
 /// Creates or truncates `path` for writing, binary, readable and writable by its owner only where the platform has
 /// file modes (a new Windows file takes its folder's inherited access list). A descriptor for `pwrite_all`; -1 on
 /// failure.

@@ -112,10 +112,6 @@ struct Prefill::Run::Chunk::Experts {
 struct Prefill::Run::Chunk::Experts::Group {
     // With MMQ group scratch, a group of experts is split into runs of at most group_rows_cap rows, each with its
     // own relative bounds table in m.bounds_host. GU/H/Hq then index a run's own rows, not the layer's.
-    struct MmqRun {
-        int j0 = 0, j1 = 0, rel = 0;
-        int32_t row0 = 0, rows = 0, max_rows = 0;
-    };
     std::vector<MmqRun> mmq_runs;
     std::vector<int> run_first, run_last;
 
