@@ -185,19 +185,47 @@ bool fp4_every_layer() {
     }();
     return all;
 }
-// Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
+// MMQ packs whose every layer takes MMQ can hold GU, H and Hq in one group's rows instead of the chunk's: the
+// gate/up product and its SwiGLU are done with a group before the next one starts. No FP16 fallback, no fused
+// layout and no FP4 path (each keeps its own buffer indexing).
+bool mmq_group_scratch() {
+    static const bool on = [] {
+        const MmqPlan& mp = mmq_plan();
+        if (!mp.any || mp.fallback || fp4_every_layer() || fused_ring()) return false;
+        for (char c : mp.layer) if (!c) return false;
+        return true;
+    }();
+    return on;
+}
+
+// The bounds table holds the layer's absolute bounds, one relative table per MMQ group, and, with group scratch,
+// one relative table per sub-range of a group whose rows pass the cap.
+size_t bounds_ints(int64_t n_expert) {
+    size_t n = (size_t) (2 * (n_expert + n_expert / MMQ_GROUP + 2));
+    if (mmq_group_scratch()) n += (size_t) (3 * n_expert + 64);
+    return n;
+}
+
+// Rows of GU and H a group's products hold at once. The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by
-// the layer's absolute row, so the cap also covers that chunk's rows.
-size_t group_rows_cap(size_t T) {
-    if (!(fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)) return T * K;
-    return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
+// the layer's absolute row, so the cap also covers that chunk's rows. MMQ group scratch caps a run at T plus
+// three group averages, rounded up, so a skewed group is split into sub-ranges that each fit.
+size_t group_rows_cap(size_t T, int64_t n_expert) {
+    if (fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)
+        return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
+    if (mmq_group_scratch()) {
+        const size_t avg = (size_t) ((int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1));
+        return std::min(T * K, ((T + 3 * avg + 63) / 64) * 64);
+    }
+    return T * K;
 }
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
     if (!fused) {
         // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest
         const size_t qt = fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
-        const size_t gr = group_rows_cap(T);
-        size_t xq = mmq::q8_bytes((int64_t) (qt * K), N), hq = mmq::q8_bytes((int64_t) (qt * K), 640);
+        const size_t gr = group_rows_cap(T, n_expert);
+        size_t xq = mmq::q8_bytes((int64_t) (qt * K), N);
+        size_t hq = mmq_group_scratch() ? mmq::q8_bytes((int64_t) gr, 640) : mmq::q8_bytes((int64_t) (qt * K), 640);
         if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T * K, n_expert)); hq = std::max(hq, fp4_h_bytes(gr)); }
         return {gr * 1280, gr * 640, xq, hq};
     }
@@ -215,7 +243,7 @@ Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert) {
     p.gsx = (float*) (x + al256(fp4::a4_bytes((int64_t) rows, N, (int) ne)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
-    const size_t hrows = group_rows_cap((size_t) T);
+    const size_t hrows = group_rows_cap((size_t) T, (int64_t) ne);
     p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, 640, MMQ_GROUP)));
     p.toh = (int32_t*) ((uint8_t*) p.gsh + al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4));
     p.rel = p.toh + (MMQ_GROUP + 1);
@@ -236,6 +264,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
+        if (mmq_group_scratch()) a.take<uint8_t>(mmq::q8_bytes((int64_t) group_rows_cap(T, n_expert), N), ok);
     }
     return a.used;
 }
@@ -305,6 +334,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
+            m.XqRun = mmq_group_scratch() ? c.take<uint8_t>(mmq::q8_bytes((int64_t) group_rows_cap(T, m.g->n_expert), N), ok) : nullptr;
         }
         if (base == nullptr) ok = false;
     }
@@ -312,7 +342,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
-        m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
+        m.bounds_dev = o.take<int32_t>(bounds_ints(m.g->n_expert), ok);
         m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
@@ -394,7 +424,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
-        o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
+        o.take<int32_t>(bounds_ints(g.n_expert), ok);
         o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
     }

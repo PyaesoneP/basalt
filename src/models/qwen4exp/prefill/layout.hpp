@@ -88,7 +88,10 @@ bool fp4_pack();
 size_t fp4_x_bytes(size_t rows, int64_t ne);
 size_t fp4_h_bytes(size_t rows);
 bool fp4_every_layer();
-size_t group_rows_cap(size_t T);
+// MMQ packs whose every layer takes MMQ hold GU/H/Hq in group-sized scratch instead of T*K rows.
+bool mmq_group_scratch();
+size_t bounds_ints(int64_t n_expert);
+size_t group_rows_cap(size_t T, int64_t n_expert);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
 
 }  // namespace basalt::prefill::detail
