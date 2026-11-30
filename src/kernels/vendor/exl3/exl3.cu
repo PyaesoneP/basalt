@@ -58,7 +58,7 @@ constexpr int kThreads = 256, kWarps = 8;
 constexpr int kCols = 128;                // outputs per block: 8 tiles, one rotation block
 constexpr int kMaxKR = 4096;              // inputs per block at most (mv's split)
 // a routed expert's widths at most (moe_* / win_*: a block streams its inputs through block_gemv's two 128-value chunk
-// buffers, so the shared memory does not grow with them; DeepSeek-V4.1's n_embd is 5120)
+// buffers, so the shared memory does not grow with them; 5120 covers the models whose experts run here)
 constexpr int kMaxMoeK = 8192;
 constexpr float kHad = 0.088388347648f;   // 1 / sqrt(128)
 
@@ -780,7 +780,7 @@ __global__ void win_wait_kernel(const unsigned* p, unsigned v) {
 }
 
 // ---------------------------------------------------------------- the main engine's grouped experts (grp_experts)
-// (Basalt's Qwen engine, include/basalt/kernels/exl3_native.hpp; DeepSeek's path never launches these.)  A group is one
+// (the engine that binds EXL3 matrices through include/basalt/kernels/exl3_native.hpp launches these.)  A group is one
 // expert's entries; a block takes 128 outputs of one part for kTok entries a pass, as win_gu_kernel / win_down_kernel,
 // with the entry's token picked by ent_tok and its output row by ent_dst - no combine.
 struct KGrp {

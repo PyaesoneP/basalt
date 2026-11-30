@@ -39,13 +39,13 @@ struct Mat {
                                          // mul1 only: exllamav3 1.6's alternating KA / KA + 1-bit steps, words_of)
     int cb = 2;                          // codebook: 0 3inst, 1 mcg, 2 mul1
     int ld = 0;                          // tiles per 16-row slice in memory (the full matrix's n / 16); 0: n / 16
-    // a GGUF's plain matrix instead (DeepSeek-V4.1's maya-ds4: fmt 1 BF16): raw = [n][ld] (row r = output r, ld
+    // a GGUF's plain matrix instead (a pack whose fmt 1 is BF16): raw = [n][ld] (row r = output r, ld
     // values a row; 0: k), the EXL3 fields unused - the engine sends it to its own kernels, never to these
     int fmt = 0;
     const void* raw = nullptr;
 };
 
-/// Half-integer K codes (the main engine's EXL3 packs; DeepSeek's sets use 1..8 only): code kHalfBase + KA is
+/// Half-integer K codes (the main engine's EXL3 packs; the vendor's own packs use 1..8 only): code kHalfBase + KA is
 /// K = KA + 1/2, KA 1..3.  A tile's 256 steps then take KA and KA + 1 bits in turn (odd steps the extra bit), so step
 /// p's window ends at bit (p + 1) KA + (p + 1) / 2 and the tile holds 4 (2 KA + 1) words.
 constexpr int kHalfBase = 10;
@@ -207,8 +207,9 @@ void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s);
 /// one expert, gathered for its GEMMs.
 void rows_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, uint16_t* out, cudaStream_t s);
 
-/// The main engine's grouped routed experts (src/kernels/cuda/iq_kernels.cu native_expert_grouped's contract; DeepSeek
-/// never calls this): group g < *n_groups has its blob at grp_ptr[g] (the layout `lay`, one K for its three parts) and
+/// The main engine's grouped routed experts (src/kernels/cuda/iq_kernels.cu native_expert_grouped's contract; the
+/// other consumer of these kernels never calls this): group g < *n_groups has its blob at grp_ptr[g] (the layout
+/// `lay`, one K for its three parts) and
 /// the entries [grp_start[g], grp_start[g + 1]); entry m reads token ent_tok[m]'s activation (q8_1 blocks, n_embd / 32
 /// a token, from xq) and writes clamped-free swiglu experts' output down(silu(gate x) * up x) to row ent_dst[m] of out
 /// (n_embd floats).  g / u: the caller's scratch, cap_entries x n_ff floats each.  `grid_groups` block rows stride over
