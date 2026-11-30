@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "common.hpp"
 
 namespace basalt::core {
@@ -84,6 +85,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
+    if (basalt::kernels::exl3n::is_type(head->type())) {   // the draft head is cut from the output head's rows, and
+        err = "mtp: the draft head cannot be cut from an EXL3 output head - its rows are not rows";   // (exl3_native.hpp)
+        return false;
+    }
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";

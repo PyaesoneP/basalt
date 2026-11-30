@@ -30,8 +30,15 @@ std::shared_mutex g_reg_mu;
 std::map<const void*, Shape> g_reg;
 }  // namespace
 void register_blob(const void* w, int t, int n_in, int n_out) {
-    std::unique_lock<std::shared_mutex> lk(g_reg_mu);
-    g_reg[w] = Shape{t, n_in, n_out};
+    {
+        std::unique_lock<std::shared_mutex> lk(g_reg_mu);
+        g_reg[w] = Shape{t, n_in, n_out};
+    }
+#if defined(BASALT_EXL3_ON)
+    // the kernels' spare per-stream scratches, once, before any graph capture sees an EXL3 launch
+    static std::once_flag pool_once;
+    std::call_once(pool_once, [] { prepare_pool(8); });
+#endif
 }
 void unregister_blob(const void* w) {
     std::unique_lock<std::shared_mutex> lk(g_reg_mu);

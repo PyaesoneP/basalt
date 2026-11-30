@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -130,6 +131,7 @@ bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::
 }
 
 NativeDense::~NativeDense() {
+    for (void* p : weights_) basalt::kernels::exl3n::unregister_blob(p);   // (a no-op for non-EXL3 pointers)
     if (scratch_) cudaFree(scratch_);
     for (void* p : allocs_) cudaFree(p);
 }
@@ -277,13 +279,39 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense upload " + tensor.name + ": no device memory";
                     return false;
                 }
-                LoadItem it;
-                it.file = file_plan.file(gguf.path());
-                it.off = gguf.data_start() + tensor.offset;
-                it.bytes = bytes;
-                it.dev = where;
-                it.device = load_dev;
-                file_plan.add(it);
+                if (basalt::kernels::exl3n::is_type((int) tensor.type)) {
+                    // EXL3 (tools/exl3_pack.py): the device blob is the trellis and its two FP16 scale vectors
+                    // (exl3_native.hpp), assembled on the host - not a file range, so it uploads here instead of
+                    // through the plan below.
+                    const std::string stem = tensor.name.substr(0, tensor.name.size() - std::string(".weight").size());
+                    const basalt::TensorInfo *suh = nullptr, *svh = nullptr;
+                    for (const auto& t : gguf.tensors()) {
+                        if (t.name == stem + ".exl3_suh") suh = &t;
+                        if (t.name == stem + ".exl3_svh") svh = &t;
+                    }
+                    if (!suh || !svh || suh->type != 1 || svh->type != 1 || suh->shape.size() != 1 ||
+                        svh->shape.size() != 1 || suh->shape[0] != (uint64_t) ref.ne0 ||
+                        svh->shape[0] != (uint64_t) ref.ne1) {
+                        err = "native dense: EXL3 matrix " + tensor.name + " without its .exl3_suh / .exl3_svh (F16)";
+                        return false;
+                    }
+                    std::vector<uint8_t> blob(bytes);
+                    basalt::kernels::exl3n::pack_host((int) tensor.type, ref.ne0, ref.ne1, gguf.tensor_data(tensor),
+                                                      gguf.tensor_data(*suh), gguf.tensor_data(*svh), blob.data());
+                    if (cudaMemcpy(where, blob.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "native dense upload " + tensor.name + ": EXL3 blob";
+                        return false;
+                    }
+
+                } else {
+                    LoadItem it;
+                    it.file = file_plan.file(gguf.path());
+                    it.off = gguf.data_start() + tensor.offset;
+                    it.bytes = bytes;
+                    it.dev = where;
+                    it.device = load_dev;
+                    file_plan.add(it);
+                }
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
@@ -307,6 +335,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_q8_1 = scratch.get();
             weights_.push_back(item.data);
             if (item.owned) allocs_.push_back(item.owned.release());
+            if (basalt::kernels::exl3n::is_type(item.type))   // the row-slice dequantizers look the shape up by pointer
+                basalt::kernels::exl3n::register_blob(item.data, item.type, (int) item.ref->ne0, (int) item.ref->ne1);
         }
         if (slab) allocs_.push_back(slab.release());
         scratch_ = scratch.release();

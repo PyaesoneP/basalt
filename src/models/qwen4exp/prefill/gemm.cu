@@ -1,6 +1,7 @@
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
 #include <cublasLt.h>
@@ -245,8 +246,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
     if (N * K > scratch_elems_) {
-        // Too large for the scratch at once: in row slices.
-        const int64_t rows = scratch_elems_ / K;
+        // Too large for the scratch at once: in row slices (EXL3: whole 128-row blocks, its rotation's unit).
+        int64_t rows = scratch_elems_ / K;
+        if (basalt::kernels::exl3n::is_type(ggml_type)) rows -= rows % 128;
         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
         if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {

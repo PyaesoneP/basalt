@@ -4,6 +4,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -19,6 +20,7 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
+    if (weights_) basalt::kernels::exl3n::unregister_blob(weights_);   // (a no-op unless the head is EXL3)
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
@@ -64,8 +66,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             return false;
         }
         const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        // an EXL3 file tensor is the trellis alone; its device blob adds the two scale vectors (exl3_native.hpp)
+        const uint64_t file_bytes = basalt::kernels::exl3n::is_type((int) tensor->type)
+                                        ? basalt::kernels::exl3n::trellis_bytes((int) tensor->type, n_in, n_out)
+                                        : bytes;
         const uint64_t payload = gguf.file_size() - gguf.data_start();
-        if (tensor->offset > payload || bytes > payload - tensor->offset) {
+        if (tensor->offset > payload || file_bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
             return false;
         }
@@ -82,24 +88,48 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
-        LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
-        it.file = reads.file(gguf.path());
-        it.off = gguf.data_start() + tensor->offset;
-        it.bytes = bytes;
-        it.dev = weights;
-        it.device = dev;
-        reads.add(it);
+        const bool exl3 = basalt::kernels::exl3n::is_type((int) tensor->type);
+        type_ = (int) tensor->type;
+        if (exl3) {
+            // EXL3 (tools/exl3_pack.py): the device blob is the trellis with its FP16 scales (exl3_native.hpp),
+            // assembled on the host - not a file range, so it uploads here instead of in the caller's pass.
+            size_t a1 = 0, a2 = 0;
+            const basalt::TensorInfo* suh = model.find("output.exl3_suh", &a1);
+            const basalt::TensorInfo* svh = model.find("output.exl3_svh", &a2);
+            if (!suh || !svh || suh->type != 1 || svh->type != 1 || suh->shape.size() != 1 ||
+                svh->shape.size() != 1 || suh->shape[0] != (uint64_t) n_in || svh->shape[0] != (uint64_t) n_out) {
+                err = "native head: EXL3 output.weight without output.exl3_suh / .exl3_svh (F16, the head's n_in / n_out)";
+                return false;
+            }
+            std::vector<uint8_t> blob(bytes);
+            basalt::kernels::exl3n::pack_host(type_, n_in, n_out, gguf.tensor_data(*tensor),
+                                              model.shard(a1).tensor_data(*suh), model.shard(a2).tensor_data(*svh),
+                                              blob.data());
+            if (cudaMemcpy(weights, blob.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "native head: the EXL3 blob did not upload";
+                return false;
+            }
+        } else {
+            LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
+            it.file = reads.file(gguf.path());
+            it.off = gguf.data_start() + tensor->offset;
+            it.bytes = bytes;
+            it.dev = weights;
+            it.device = dev;
+            reads.add(it);
+        }
         weights_ = weights;
         scratch_ = scratch;
         bytes_ = bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
-        type_ = (int) tensor->type;
         // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
             if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes(n_out)) != cudaSuccess) vproxy_ = nullptr;
             cudaGetLastError();
         }
+        if (basalt::kernels::exl3n::is_type(type_))
+            basalt::kernels::exl3n::register_blob(weights_, type_, (int) n_in, (int) n_out);
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();

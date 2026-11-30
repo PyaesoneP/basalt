@@ -3,6 +3,7 @@
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 
@@ -243,6 +244,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
 }  // namespace
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
+    if (basalt::kernels::exl3n::is_type(ggml_type)) return basalt::kernels::exl3n::enabled();
     int a, b;
     return geometry(ggml_type, a, b);
 }
@@ -254,11 +256,19 @@ bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
+    if (basalt::kernels::exl3n::is_type(ggml_type)) {   // EXL3: the registered blob's rows (exl3_native.hpp)
+        basalt::kernels::exl3n::dequant_rows_any(blocks, out, true, row0, rows, cols, stream);
+        return;
+    }
     launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
+    if (basalt::kernels::exl3n::is_type(ggml_type)) {
+        basalt::kernels::exl3n::dequant_rows_any(blocks, out, false, row0, rows, cols, stream);
+        return;
+    }
     if (iq_only(ggml_type)) {
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);

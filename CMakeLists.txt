@@ -814,11 +814,11 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/ngram/ple_reader.cpp)
+# The EXL3 facade is always in the engine (native_mmvq's dispatch asks it): without BASALT_EXL3 its stubs report
+# enabled() false and every launch throws; the loaders refuse such packs first.
+target_sources(kernels PRIVATE src/kernels/cuda/exl3_native.cu)
 target_link_libraries(kernels PUBLIC core artifact)
 if(BASALT_EXL3)
-  # The facade (src/kernels/cuda/exl3_native.cu) runs the vendored kernels only with this definition; every other
-  # engine file calls the facade unconditionally and its loaders ask exl3n::enabled() before binding a tensor.
-  target_sources(kernels PRIVATE src/kernels/cuda/exl3_native.cu)
   target_compile_definitions(kernels PRIVATE BASALT_EXL3=1)
   target_link_libraries(kernels PUBLIC basalt_exl3)
   if(BUILD_TESTING)
