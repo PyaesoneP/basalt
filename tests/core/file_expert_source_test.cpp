@@ -148,6 +148,92 @@ void test_native_variable_layout() {
     source.close();
 }
 
+// An EXL3 pack (expert layout v8, tools/exl3_pack.py): the experts stay in the checkpoint's safetensors files and
+// a FileExpertSource with no experts.bin maps those instead.  A blob is its three roles' ranges one after another
+// (gate | up | down), the region holding them in its own order - marker bytes check the assembly, not just sizes.
+void test_exl3_in_place() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+#if defined(__linux__)   // the in-place read is Linux-only for now
+    constexpr int64_t layers = 2, experts = 3;
+    constexpr uint64_t rb = 256, blob = 3 * rb;   // one assembled blob per role
+    TempDirectory dir;
+
+    // Two "shards": an 8-byte safetensors header, then whole regions at 4096.  In a region the roles lie
+    // down(0) gate(256) up(512) - not the blob's order.  Shard 0 holds the first two experts of layer 0.
+    const std::vector<std::pair<fs::path, std::vector<uint64_t>>> plan = {   // path, region offsets
+        {dir.path / "model-00001.safetensors", {4096, 4864}},
+        {dir.path / "model-00002.safetensors", {4096, 4864, 5632, 6400}},
+    };
+    std::vector<uint64_t> sizes;
+    for (const auto& [path, regions] : plan) {
+        uint64_t size = 0;
+        for (uint64_t r : regions) size = std::max(size, r + blob);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        require((bool) out, "could not create a synthetic safetensors");
+        out.seekp((std::streamoff) (size - 1));
+        out.put('\0');
+        out.seekp(0);
+        const uint64_t hl = 8;
+        out.write((const char*) &hl, 8);
+        out.close();
+        std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
+        for (uint64_t r : regions)
+            for (const auto& [off, marker] : std::vector<std::pair<uint64_t, char>>{{0, 'd'}, {rb, 'g'}, {2 * rb, 'u'}}) {
+                io.seekp((std::streamoff) (r + off));
+                io.put(marker);
+            }
+        require((bool) io, "could not write synthetic role markers");
+        sizes.push_back(size);
+    }
+
+    std::ostringstream layout_text;
+    layout_text << "# experts v8: EXL3 in place (n_expert " << experts << ")\n";
+    for (int64_t l = 0; l < layers; ++l)
+        layout_text << l << " 162 162 " << (uint64_t) l * blob * experts << " " << blob
+                    << " 162 4 16 128 260 272 384 516 528 640 256 256 512 256 0 256\n";
+    std::string err;
+    require(expert_layout_load_text(layout_text.str(), layers, experts, err, 2560, 640),
+            "could not load the synthetic v8 layout: " + err);
+    require(expert_layout().is_exl3() && !expert_layout().extents(), "a v8 layout before its index is not extents");
+
+    std::ostringstream idx;
+    for (size_t i = 0; i < plan.size(); ++i)
+        idx << "s " << i << " " << sizes[i] << " 8 01234567 " << plan[i].first.string() << "\n";
+    for (int64_t l = 0; l < layers; ++l)
+        for (int64_t e = 0; e < experts; ++e) {
+            const int64_t k = l * experts + e;
+            const size_t shard = k < 2 ? 0 : 1, region = k < 2 ? k : k - 2;
+            idx << l << " " << e << " " << shard << " " << plan[shard].second[region] << "\n";
+        }
+    require(expert_layout_load_index(idx.str(), err), "could not load the synthetic region table: " + err);
+    require(expert_layout().extents(), "the region table left the layout non-extents");
+
+    FileExpertSource source;
+    require(source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "could not open the safetensors in place: " + err);
+    require(source.blob(0, 0) == nullptr, "an in-place source produced a blob pointer");
+    std::vector<uint8_t> buf(blob, 0);
+    require(source.copy_blob(0, 0, buf.data()) && buf[0] == 'g' && buf[rb] == 'u' && buf[2 * rb] == 'd',
+            "the in-place blob is not gate | up | down");
+    std::fill(buf.begin(), buf.end(), 0);
+    require(source.copy_blob(1, 2, buf.data()) && buf[0] == 'g' && buf[rb] == 'u' && buf[2 * rb] == 'd',
+            "the last in-place expert's blob is wrong");
+    require(!source.copy_blob(0, experts, buf.data()), "an out-of-range in-place copy was accepted");
+    source.close();
+
+    // A shard that moved since the pack: the table refuses it, by name.
+    fs::resize_file(plan[1].first, sizes[1] - 1);
+    err.clear();
+    require(!expert_layout_load_index(idx.str(), err) &&
+                err.find("model-00002.safetensors") != std::string::npos,
+            "a moved safetensors shard was accepted: " + err);
+    fs::resize_file(plan[1].first, sizes[1]);
+#else
+    (void) 0;
+#endif
+}
+
 void test_complement_plan() {
     using namespace basalt::core::detail;
     std::vector<uint64_t> offsets;
@@ -598,6 +684,7 @@ int main() {
         test_host_memory();
         test_host_memory_namespaced();
         test_native_variable_layout();
+        test_exl3_in_place();
             std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

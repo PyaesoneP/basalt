@@ -7,10 +7,14 @@
 //      the formats are refused; columns past the fifth are ignored before v7.
 //   3. v7's sixth column, the up rows' type: a mixed layer's offsets and sizes, a missing column and a mix that
 //      cannot share a layer refused.
+//   4. v8's index columns, the EXL3 pack: the part offsets and role ranges of each line, the refusals, and
+//      expert_layout_load_index reading the region table with its files checked.
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -95,7 +99,7 @@ void refusals() {
     check(load(layout(5, blob, ""), 2, 512, err), "a v5 layout loads" + (err.empty() ? "" : ": " + err));
     check(load(layout(3, blob, " 100 200 300 shard.gguf"), 2, 512, err),
           "columns past the fifth are ignored" + (err.empty() ? "" : ": " + err));
-    check(!load(layout(8, blob, ""), 2, 512, err) && err.find("v8") != std::string::npos, "v8 is refused");
+    check(!load(layout(8, blob, ""), 2, 512, err), "a v8 line without its index columns is refused");
     // NVFP4: the blob carries a 16-byte FP32 scale tail after down, counted in the blob size
     basalt::kernels::cpu::NativeFmt nv;
     check(basalt::kernels::cpu::native_fmt(40, 40, 2560, 640, nv, err) && nv.tail == 16 &&
@@ -136,6 +140,84 @@ void mixed() {
               !c::native_fmt(22, 42, 2560, 640, x, err, 0.f, 8),
           "Q2_0, NVFP4 or another activation format beside a different type is refused");
 }
+
+// ---- 4. v8: the EXL3 index columns and the region table
+// 2 layers x 2 experts, one EXL3 type (162 = K1); every role's assembled blob is 256 B, so an expert is 768 B.
+// The parts' offsets lie in the assembled [gate | up | down]; the role ranges sit in the file's region in the
+// order down(0) gate(300) up(600) - like safetensors' alphabetical order, not the blob's.
+const char* kV8Cols = " 162 4 16 128 260 272 384 516 528 640 300 256 600 256 0 256";
+
+void index_table();
+
+void v8() {
+    namespace c = basalt::kernels::cpu;
+    std::string err;
+    check(load(layout(8, 768, kV8Cols, 2, "162 162"), 2, 512, err) && c::expert_layout().is_exl3() &&
+              !c::expert_layout().extents() && c::expert_layout().version == 8 && c::expert_layout().total == 2 * 768 * 2 &&
+              c::expert_layout().fmt[0].exl3 && c::expert_layout().fmt[0].row_unit == 128 &&
+              c::expert_layout().fmt[1].x3_suh[2] == 516 && c::expert_layout().fmt[0].x3_tr[1] == 384 &&
+              c::expert_layout().role_at[3 * 0 + 2] == 0 && c::expert_layout().role_at[3 * 0 + 0] == 300 &&
+              c::expert_layout().role_n[3 * 1 + 1] == 256 &&
+              c::expert_layout().fmt[0].up_off == 256 && c::expert_layout().fmt[0].down_off == 512,
+          "a v8 layout loads with its part offsets and role ranges" + (err.empty() ? "" : ": " + err));
+    check(!load(layout(8, 768, " 162 4 16 130 260 272 384 516 528 640 300 256 600 256 0 256", 2, "162 162"),
+                2, 512, err),
+          "a v8 trellis offset that is not 4-byte aligned is refused" + (err.empty() ? "" : ": " + err));
+    check(!load(layout(8, 768, " 162 4 16 128 100 272 384 516 528 640 300 256 600 256 0 256", 2, "162 162"),
+                2, 512, err),
+          "a v8 part offset below its role's start is refused" + (err.empty() ? "" : ": " + err));
+    check(!load(layout(8, 768, " 162 4 16 128 260 272 384 516 528 640 300 256 600 256 0 300", 2, "162 162"),
+                2, 512, err),
+          "v8 roles larger than the blob are refused" + (err.empty() ? "" : ": " + err));
+    check(!load(layout(8, 777, kV8Cols, 2, "162 162"), 2, 512, err),
+          "a v8 blob that is not a whole 16 B is refused" + (err.empty() ? "" : ": " + err));
+    index_table();
+}
+
+// expert_layout_load_index: the shard lines are checked against the real files (size, safetensors header length),
+// the expert lines fill the table.
+void index_table() {
+    namespace c = basalt::kernels::cpu;
+    std::string err;
+    const auto dir = std::filesystem::temp_directory_path() / "basalt_expert_layout_test";
+    std::filesystem::create_directories(dir);
+    std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> shards;   // path, (size, header_len)
+    for (int i = 0; i < 2; ++i) {
+        const auto p = dir / ("shard" + std::to_string(i));
+        std::ofstream f(p, std::ios::binary);
+        const uint64_t hl = 32 + 32 * (uint64_t) i, size = 2048 + 2048 * (uint64_t) i;
+        f.write((const char*) &hl, 8);
+        f.seekp((std::streamoff) (size - 1));
+        f.put(0);
+        f.close();
+        shards.push_back({p.string(), {size, hl}});
+    }
+    std::string idx = "# exl3 experts v1\n";
+    for (size_t i = 0; i < shards.size(); ++i)
+        idx += "s " + std::to_string(i) + " " + std::to_string(shards[i].second.first) + " " +
+               std::to_string(shards[i].second.second) + " 01234567 " + shards[i].first + "\n";
+    // one region per expert of the v8 layout loaded above: `l e shard abs_offset`, room for [0..856) of the region
+    for (int64_t l = 0; l < 2; ++l)
+        for (int64_t e = 0; e < 2; ++e)
+            idx += std::to_string(l) + " " + std::to_string(e) + " " + std::to_string((l * 2 + e) % 2) + " " +
+                   std::to_string(160 * (l * 2 + e)) + "\n";
+    check(c::expert_layout_load_index(idx, err) && c::expert_layout().ext_off[0] == 0 &&
+              c::expert_layout().ext_off[1] == 160 && c::expert_layout().ext_file[3] == 1 &&
+              c::expert_layout().ext_paths.size() == 2,
+          "the region table loads with its files checked" + (err.empty() ? "" : ": " + err));
+    check(!c::expert_layout_load_index("0 0 0 0\n0 1 0 160\n1 0 0 320\n1 1 0 480\n", err),
+          "a region table with no shard lines is refused" + (err.empty() ? "" : ": " + err));
+    // a shard that is not there anymore (moved model): refused with its name
+    std::string bad = idx;
+    bad.replace(bad.find("shard1"), 6, "gone11");
+    check(!c::expert_layout_load_index(bad, err) && err.find("gone11") != std::string::npos,
+          "a missing shard is refused by name" + (err.empty() ? "" : ": " + err));
+    // the same file a block shorter than the pack recorded
+    std::string short_ = idx;
+    short_.replace(short_.find("s 1 4096 "), 9, "s 1 4000 ");
+    check(!c::expert_layout_load_index(short_, err), "a shard whose size moved is refused" + (err.empty() ? "" : ": " + err));
+    std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -147,6 +229,7 @@ int main(int argc, char** argv) {
     real_layouts(argv[1]);
     refusals();
     mixed();
+    v8();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

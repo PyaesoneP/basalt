@@ -53,7 +53,14 @@ int sources(Context& context) {
     basalt::core::ExpertSource* srcp = nullptr;
     if (o.mmap_experts) {
         // The low-RAM mode: the experts come from the model file through the OS cache instead of a pinned copy in
-        // RAM, for a machine whose GPU holds most of them but whose RAM cannot hold them all.
+        // RAM, for a machine whose GPU holds most of them but whose RAM cannot hold them all.  An EXL3 pack that
+        // keeps its experts in the checkpoint's safetensors has no such file: the blob is three ranges of a region,
+        // which the cache fills and the CPU pool read as one - the arena assembles them at load instead.
+        if (basalt::kernels::cpu::expert_layout().extents() && !expert_files.experts.exists()) {
+            err = "this EXL3 pack's experts stay in the checkpoint's safetensors, which --mmap-experts cannot "
+                  "read: run it on the resident expert arena (the default)";
+            return fatal_start_error(err);
+        }
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }

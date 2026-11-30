@@ -238,6 +238,17 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
         err = "FileExpertSource: the native expert layout has an inconsistent size";
         return false;
     }
+    // An EXL3 pack that keeps its experts in the checkpoint's safetensors files has no experts section to map (a
+    // pack that copied them into one still maps it as ever, and reads nothing of the safetensors).
+    if (layout.extents() && !experts.exists()) {
+        blobs_ = (int64_t) blob_count;
+        n_layers_ = n_layers;
+        n_expert_ = n_expert;
+        layer_offsets_ = std::move(layer_offsets);
+        layer_blob_bytes_ = std::move(layer_blob_bytes);
+        if (!open_extents(err)) { close(); return false; }
+        return true;
+    }
     const std::string& path = experts.path;
     uint64_t fsize = 0;
     if (!platform::file_size(path, fsize)) { err = "FileExpertSource: cannot open " + path; return false; }
@@ -358,6 +369,8 @@ void FileExpertSource::close() {
     file_off_ = 0;
     layer_offsets_.clear();
     layer_blob_bytes_.clear();
+    for (ExtMap& m : ext_maps_) platform::close_fd(m.fd);
+    ext_maps_.clear();   // the views unmap with them
     reads_ = 0;
 }
 
@@ -369,8 +382,81 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     return true;
 }
 
+bool FileExpertSource::open_extents(std::string& err) {
+#if defined(_WIN32)
+    err = "FileExpertSource: EXL3 experts in place are Linux-only for now";
+    return false;
+#else
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.extents() || lay.role_n.size() != (size_t) (3 * n_layers_) ||
+        lay.ext_off.size() != (size_t) ((int64_t) n_layers_ * n_expert_)) {
+        err = "FileExpertSource: the EXL3 expert index does not match the layout";
+        return false;
+    }
+    for (const std::string& path : lay.ext_paths) {
+        std::string merr;
+        platform::MapOptions mo;
+        mo.shared = true;
+        auto view = platform::MappedFile::open_ro(path, &merr, mo);
+        if (!view) { err = "FileExpertSource: " + merr; return false; }
+        ExtMap m;
+        m.bytes = view->size();
+        m.base = view->data();
+        m.view = std::move(*view);
+        m.fd = platform::open_fd_utf8(path);
+        if (m.fd < 0) { err = "FileExpertSource: cannot open " + path; return false; }
+        ext_maps_.push_back(std::move(m));
+    }
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        uint64_t sum = 0;
+        for (int r = 0; r < 3; ++r) sum += lay.role_n[(size_t) (3 * l + r)];
+        if (sum > layer_blob_bytes_[(size_t) l] || layer_blob_bytes_[(size_t) l] - sum >= 256) {   // (+ the pad)
+            err = "FileExpertSource: EXL3 roles do not make the blob of layer " + std::to_string(l);
+            return false;
+        }
+        for (int64_t e = 0; e < n_expert_; ++e)
+            for (int r = 0; r < 3; ++r) {
+                uint64_t bytes = 0;
+                if (ext_role(l, e, r, bytes) == nullptr) {
+                    err = "FileExpertSource: expert " + std::to_string(e) + " of layer " + std::to_string(l) +
+                          " runs past the end of " + lay.ext_paths[(size_t) lay.ext_file[(size_t) (l * n_expert_ + e)]];
+                    return false;
+                }
+            }
+    }
+    basalt::log::info("basalt generate", "EXL3 experts read in place from %zu safetensors files (experts.idx)",
+                      lay.ext_paths.size());
+    return true;
+#endif
+}
+
+const uint8_t* FileExpertSource::ext_role(int64_t layer, int64_t expert, int r, uint64_t& bytes) const {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const size_t k = (size_t) (layer * n_expert_ + expert);
+    const size_t i = (size_t) (3 * layer + r);
+    if (i >= lay.role_n.size() || k >= lay.ext_off.size() || ext_maps_.empty() ||
+        (size_t) lay.ext_file[k] >= ext_maps_.size())   // the index's shard ids are its own ext_paths' positions
+        return nullptr;
+    const ExtMap& m = ext_maps_[(size_t) lay.ext_file[k]];
+    const uint64_t off = lay.ext_off[k] + lay.role_at[i];
+    bytes = lay.role_n[i];
+    if (off > m.bytes || bytes > m.bytes - off) return nullptr;
+    return m.base + (size_t) off;
+}
+
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (!ext_maps_.empty()) {   // EXL3: the blob is its three roles' ranges, one after another (the pad is not copied)
+        uint64_t at = 0;
+        for (int r = 0; r < 3; ++r) {
+            uint64_t bytes = 0;
+            const uint8_t* p = ext_role(layer, expert, r, bytes);
+            if (p == nullptr) return false;
+            std::memcpy(dst + at, p, (size_t) bytes);
+            at += bytes;
+        }
+        return true;
+    }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
     std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
@@ -411,7 +497,7 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
 }
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
-    if (base_ == nullptr || !basalt::platform::read_ahead_enabled()) return false;
+    if ((base_ == nullptr && ext_maps_.empty()) || !basalt::platform::read_ahead_enabled()) return false;
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
@@ -419,6 +505,10 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
             continue;
         if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
+        else   // EXL3: the blob's three ranges, in the files that hold them
+            for (int r = 0; r < 3; ++r)
+                if (uint64_t bytes = 0; const uint8_t* p = ext_role(l, e, r, bytes))
+                    basalt::platform::advise_willneed(p, bytes);
     }
     return true;
 }
@@ -430,7 +520,8 @@ uint64_t FileExpertSource::expert_bytes() const {
 }
 
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
-    if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
+    if ((base_ == nullptr && ext_maps_.empty()) || dst == nullptr || layer < 0 || expert < 0 ||
+        layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
@@ -501,6 +592,10 @@ bool FileExpertSource::plan_cache_complement(
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
+    if (!ext_maps_.empty()) {
+        err = "FileExpertSource: EXL3 experts read in place have no RAM complement (the resident arena holds them)";
+        return false;
+    }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
     if (cache.fills() != cache.resident()) {
@@ -1590,6 +1685,69 @@ bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cp
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
+// EXL3 (expert layout v8, tools/exl3_pack.py): the arena from the checkpoint's safetensors files, read in place.
+// Each expert's region is pread as one span - its roles are contiguous there - and its three roles placed one
+// after another, the blob the layout describes.  The caller checked the index (expert_layout_load_index opened
+// the files and verified their sizes).
+bool load_experts_extents(uint8_t* dst, const basalt::kernels::cpu::ExpertLayout& lay, int threads, std::string& err) {
+#if defined(_WIN32)
+    err = "EXL3 experts in place are Linux-only for now";
+    (void) dst, (void) lay, (void) threads;
+    return false;
+#else
+    if (lay.ext_off.size() != (size_t) (lay.n_layers * lay.n_expert)) {   // the expert_layout_load_index guard
+        err = "the EXL3 expert regions are not loaded (the pack's experts.idx)";
+        return false;
+    }
+    std::vector<int> fds;
+    for (const auto& p : lay.ext_paths) {
+        const int fd = basalt::platform::open_fd_utf8(p);
+        if (fd < 0) {
+            err = "cannot open " + p;
+            for (int f : fds) basalt::platform::close_fd(f);
+            return false;
+        }
+        fds.push_back(fd);
+    }
+    std::atomic<int64_t> next{0};
+    std::atomic<bool> bad{false};
+    auto worker = [&] {
+        std::vector<uint8_t> buf;
+        for (;;) {
+            const int64_t l = next.fetch_add(1);
+            if (l >= lay.n_layers || bad) break;
+            uint64_t lo = ~0ull, hi = 0;
+            for (int r = 0; r < 3; ++r) {
+                lo = std::min(lo, lay.role_at[(size_t) (3 * l + r)]);
+                hi = std::max(hi, lay.role_at[(size_t) (3 * l + r)] + lay.role_n[(size_t) (3 * l + r)]);
+            }
+            buf.resize((size_t) (hi - lo));
+            for (int64_t e = 0; e < lay.n_expert && !bad; ++e) {
+                const size_t k = (size_t) (l * lay.n_expert + e);
+                if (!basalt::platform::pread_all(fds[(size_t) lay.ext_file[k]], buf.data(), buf.size(),
+                                                 lay.ext_off[k] + lo)) {
+                    bad = true;
+                    break;
+                }
+                uint8_t* b = dst + (size_t) lay.blob_offset(l, e);
+                uint64_t at = 0;
+                for (int r = 0; r < 3; ++r) {
+                    const size_t i = (size_t) (3 * l + r);
+                    std::memcpy(b + at, buf.data() + (lay.role_at[i] - lo), (size_t) lay.role_n[i]);
+                    at += lay.role_n[i];
+                }
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < std::max(1, threads); ++i) th.emplace_back(worker);
+    for (auto& t : th) t.join();
+    for (int f : fds) basalt::platform::close_fd(f);
+    if (bad) err = "a short read of an EXL3 expert region";
+    return !bad;
+#endif
+}
+
 bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err,
                              const std::string& shared_arena_file) {
@@ -1606,7 +1764,8 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
 
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong file should name the two numbers rather than spend a
     // minute of loading first.
-    {
+    const bool from_ext = lay.extents() && !files_in.experts.exists();   // EXL3 v8: the regions are read in place
+    if (!from_ext) {
         if (!files_in.experts.exists()) { err = "ArenaExpertSource: cannot open " + path; return false; }
         const uint64_t got = files_in.experts.size();
         if (got != want && got != want + (uint64_t) blob) {   // + one blob: a file padded for whole-slot copies
@@ -1676,29 +1835,35 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
               (why.empty() ? std::string{} : ": " + why);
         return false;
     }
-    // read through the file cache, which a warm restart serves from
-    const int fd = basalt::platform::open_fd_utf8(path);
-    if (fd < 0) {
-        delete a;
-        err = "ArenaExpertSource: cannot open " + path;
-        return false;
-    }
-    LoadPlan arena_plan;
-    const int arena_file = arena_plan.file_fd(fd);
-    for (size_t l = 0; l < (size_t) n_layers; ++l) {
-        LoadItem it;
-        it.file = arena_file;
-        it.off = files_in.experts.offset + loff[l];
-        it.bytes = lbytes[l];
-        it.host = a->data() + (size_t) loff[l];
-        arena_plan.add(it);
-    }
-    Loader arena_loader(std::max(threads, 1));
-    const auto arena_t0 = std::chrono::steady_clock::now();
+    // read through the file cache, which a warm restart serves from.  EXL3 in place: the regions sit in as many
+    // safetensors files as the pack has shards and a LoadPlan item takes one fd, so they are read layer by layer.
     std::string read_err;
-    const bool read_ok = arena_loader.run(arena_plan, read_err);
+    const auto arena_t0 = std::chrono::steady_clock::now();
+    bool read_ok = false;
+    if (from_ext) {
+        read_ok = load_experts_extents(a->data(), lay, std::max(threads, 1), read_err);
+    } else {
+        const int fd = basalt::platform::open_fd_utf8(path);
+        if (fd < 0) {
+            delete a;
+            err = "ArenaExpertSource: cannot open " + path;
+            return false;
+        }
+        LoadPlan arena_plan;
+        const int arena_file = arena_plan.file_fd(fd);
+        for (size_t l = 0; l < (size_t) n_layers; ++l) {
+            LoadItem it;
+            it.file = arena_file;
+            it.off = files_in.experts.offset + loff[l];
+            it.bytes = lbytes[l];
+            it.host = a->data() + (size_t) loff[l];
+            arena_plan.add(it);
+        }
+        Loader arena_loader(std::max(threads, 1));
+        read_ok = arena_loader.run(arena_plan, read_err);
+        basalt::platform::close_fd(fd);
+    }
     const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
-    basalt::platform::close_fd(fd);
     if (!read_ok) {
         delete a;
         err = "ArenaExpertSource: the expert load was refused: " + read_err;

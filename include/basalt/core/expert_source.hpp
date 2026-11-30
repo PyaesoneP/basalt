@@ -404,6 +404,19 @@ private:
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+    // ---- EXL3 packs (expert layout v8): the experts stay in the checkpoint's safetensors files, read in place.
+    // Maps every file the layout's index names; a blob is then its three roles' ranges, one after another, and
+    // there is no contiguous blob in any file (mapped_blob stays null).  Linux only, like the packs.
+    bool open_extents(std::string& err);
+    /// The host address of role `r` (0 gate, 1 up, 2 down) of `(layer, expert)` and its bytes, or nullptr.
+    const uint8_t* ext_role(int64_t layer, int64_t expert, int r, uint64_t& bytes) const;
+    struct ExtMap {
+        platform::MappedFile view;
+        int fd = -1;
+        const uint8_t* base = nullptr;
+        uint64_t bytes = 0;
+    };
+    std::vector<ExtMap> ext_maps_;   ///< non-empty = the in-place mode (base_ stays null then)
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
     std::atomic<uint64_t> file_us_{0};
     std::atomic<int64_t> ram_reads_{0};

@@ -182,6 +182,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!layout_ok) {
             return fatal_start_error(err);
         }
+        // An EXL3 pack's expert regions live in the checkpoint's safetensors files: the `experts.idx` section says
+        // which file and offset holds each one, and its files are checked there before anything is allocated.
+        if (basalt::kernels::cpu::expert_layout().is_exl3() || !srcs.experts_idx.empty()) {
+            std::vector<uint8_t> idx;
+            if (srcs.experts_idx.empty()) {
+                return fatal_start_error("this pack's experts are EXL3 but it has no experts.idx section");
+            }
+            if (!basalt::core::read_range(srcs.experts_idx, idx, err) ||
+                !basalt::kernels::cpu::expert_layout_load_index(std::string(idx.begin(), idx.end()), err)) {
+                return fatal_start_error(err);
+            }
+        }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.

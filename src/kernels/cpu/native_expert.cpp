@@ -2,7 +2,9 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/exl3_expert.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
@@ -121,6 +123,29 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    // EXL3 (tools/exl3_pack.py, expert layout v8): no ggml type and no rows - the blob is the checkpoint's region of
+    // the expert, and the parts' offsets (x3_*) are filled by expert_layout_load_text from the layout's EXL3 columns.
+    if (basalt::kernels::exl3n::is_type(gu_type)) {
+        if (gu_type != d_type || up_type != gu_type || n_embd % 128 || n_ff % 128) {
+            err = "native experts: an EXL3 layer needs one type for gate/up/down and widths in whole 128 blocks";
+            return false;
+        }
+        if (!exl3_cpu_available()) {
+            err = "native experts: this pack's experts are EXL3 and this engine was built without BASALT_EXL3";
+            return false;
+        }
+        f = NativeFmt{};
+        f.gu_type = gu_type, f.d_type = d_type, f.n_embd = n_embd, f.n_ff = n_ff;
+        f.n_ffk = n_ff;
+        f.swiglu_limit = swiglu_limit;
+        f.act_bytes = (size_t) n_embd * sizeof(float), f.h_bytes = (size_t) n_ff * sizeof(float);
+        f.exl3 = true, f.row_unit = 128;
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* tu = traits(up_type);
     const ggml_type_traits_cpu* td = traits(d_type);
@@ -206,10 +231,12 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.exl3) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }   // the vendor kernels rotate x per expert
     quantize_act(f.gu_act, x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.exl3) { std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
     if (f.n_ffk > f.n_ff) {   // the padded columns' zeros
         thread_local std::vector<float> hk;
         hk.assign((size_t) f.n_ffk, 0.f);
@@ -222,6 +249,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.exl3) { exl3_gu_rows(f, blob, act, nt, ff, r0, r1); return; }   // (the same per-token result at any width)
     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
@@ -299,6 +327,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.exl3) { exl3_down_rows(f, blob, hq, nt, out, r0, r1); return; }   // (the same per-token result at any width)
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (cpu_avx2_ok() && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows

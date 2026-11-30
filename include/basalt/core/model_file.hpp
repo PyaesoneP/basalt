@@ -115,6 +115,8 @@ private:
 /// Where each loader reads from: the sections of the .basalt.
 struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
+    /// The EXL3 expert regions index of a v8 pack (`experts.idx`, tools/exl3_pack.py); empty otherwise.
+    FileRange experts_idx;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
