@@ -108,6 +108,18 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    // EXL3 (exllamav3) matrices of tools/exl3_pack.py: 160 + 2 K (K 1..8, or 1.5 / 2.5 / 3.5)
+    case 162: return "EXL3_1";
+    case 163: return "EXL3_1H";
+    case 164: return "EXL3_2";
+    case 165: return "EXL3_2H";
+    case 166: return "EXL3_3";
+    case 167: return "EXL3_3H";
+    case 168: return "EXL3_4";
+    case 170: return "EXL3_5";
+    case 172: return "EXL3_6";
+    case 174: return "EXL3_7";
+    case 176: return "EXL3_8";
     default:
         return "?";
     }
@@ -236,6 +248,13 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
         elems = 128;
         bytes = 132;
+        return true;
+    // EXL3 (tools/exl3_pack.py): 16x16 tiles of 256 K-bit steps, so 16 values take 2 K bytes (K2 = type - 160).  Only
+    // the byte count is per block: the tiles span 16 inputs and 16 outputs, a row is not addressable.  The suh / svh
+    // scales are the companion tensors <name>.exl3_suh / .exl3_svh.
+    case 162: case 163: case 164: case 165: case 166: case 167: case 168: case 170: case 172: case 174: case 176:
+        elems = 16;
+        bytes = (int) t - 160;
         return true;
     default:
         return false;

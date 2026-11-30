@@ -22,6 +22,10 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+# EXL3 (exllamav3) weights: the vendored kernel family and the engine lanes that run it (dense, head, routed experts,
+# prefill). ON by default; the engines' loaders refuse EXL3 tensors when the build has it OFF (exl3_native.hpp's
+# enabled() is false and every launch throws).
+option(BASALT_EXL3 "EXL3 (exllamav3) weights in the main engine (tools/exl3_pack.py packs)" ON)
 if(BUILD_TESTING)
   enable_testing()
 endif()
@@ -769,6 +773,18 @@ if(PEER_ADA)
     PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
 endif()
 
+# ---- EXL3 (exllamav3): the vendored kernel family --------------------------------
+# Project Maya's EXL3 kernels (MIT, v1.1.17; see THIRD_PARTY_LICENSES), namespace- and path-adjusted only. One CUDA
+# library for the engine's facade and the tests to link, and the CPU kernels on their own so the CPU pool links them
+# without the device code (exl3_cpu.cpp picks its ISA per function with target attributes, so it needs no -m flags).
+if(BASALT_EXL3)
+  add_library(basalt_exl3_cpu STATIC src/kernels/vendor/exl3/exl3_cpu.cpp)
+  target_include_directories(basalt_exl3_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_library(basalt_exl3 STATIC src/kernels/vendor/exl3/exl3.cu src/kernels/vendor/exl3/exl3_legacy.cu)
+  target_include_directories(basalt_exl3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(basalt_exl3 PUBLIC basalt_exl3_cpu ${_gpu_runtime_target})
+endif()
+
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
@@ -799,6 +815,27 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/ngram/ple_reader.cpp)
 target_link_libraries(kernels PUBLIC core artifact)
+if(BASALT_EXL3)
+  # The facade (src/kernels/cuda/exl3_native.cu) runs the vendored kernels only with this definition; every other
+  # engine file calls the facade unconditionally and its loaders ask exl3n::enabled() before binding a tensor.
+  target_sources(kernels PRIVATE src/kernels/cuda/exl3_native.cu)
+  target_compile_definitions(kernels PRIVATE BASALT_EXL3=1)
+  target_link_libraries(kernels PUBLIC basalt_exl3)
+  if(BUILD_TESTING)
+    # the vendored kernels against tools/exl3_ref.py's fixtures (python tools/exl3_ref.py fixtures tests/fixtures/exl3
+    # writes their inputs); the GPU parity also prints an FNV hash a change to exl3.cu must not move
+    add_executable(exl3_parity tests/exl3/exl3_parity.cu)
+    target_include_directories(exl3_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(exl3_parity PRIVATE basalt_exl3)
+    file(GLOB _basalt_exl3_fixtures ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/exl3/*.bin)
+    basalt_gpu_test(NAME exl3_parity COMMAND exl3_parity ${_basalt_exl3_fixtures})
+    set_tests_properties(exl3_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    add_executable(exl3_cpu_ref_test tests/exl3/exl3_cpu_ref_test.cpp)
+    target_link_libraries(exl3_cpu_ref_test PRIVATE basalt_exl3_cpu)
+    basalt_cpu_test(NAME exl3_cpu_ref COMMAND exl3_cpu_ref_test ${_basalt_exl3_fixtures})
+    set_tests_properties(exl3_cpu_ref PROPERTIES TIMEOUT 300)
+  endif()
+endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)
@@ -2100,6 +2137,12 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+if(BASALT_EXL3)
+  # the CPU pool's EXL3 experts (native_expert.hpp's NativeFmt with exl3 set); the kernels are the vendored ones
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/exl3_expert.cpp)
+  target_compile_definitions(kernels_cpu PRIVATE BASALT_EXL3=1)
+  target_link_libraries(kernels_cpu PUBLIC basalt_exl3_cpu)
+endif()
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)

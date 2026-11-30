@@ -461,3 +461,39 @@ to 8.0. FFmpeg is Copyright (c) the FFmpeg developers and is licensed under the
 GNU Lesser General Public License version 2.1 or later
 (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html); some optional parts
 of an FFmpeg build are under the GPL.
+
+================================================================================
+Project Maya (https://github.com/mw00/project-maya) - the EXL3 kernel family
+================================================================================
+
+src/kernels/vendor/exl3 (exl3.cu, exl3_legacy.cu, exl3_cpu.cpp, exl3_launch.h)
+and include/basalt/kernels/vendor/exl3 (exl3.hpp, exl3_cpu.hpp) are Project
+Maya's EXL3 kernels (release v1.1.17, commit 8d9a9b5d), ported into Basalt
+with namespace and path adjustments and the HIP / Metal branches dropped;
+later changes are in the git history of those files. The trellis / codebook
+format itself is exllamav3's (Copyright (c) turboderp, MIT). The EXL3 device
+and CPU kernels run the mul1 codebook; the format note sits at the top of
+include/basalt/kernels/vendor/exl3/exl3.hpp.
+
+MIT License
+
+Copyright (c) 2026 Peasant Smith and the Project Maya contributors
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

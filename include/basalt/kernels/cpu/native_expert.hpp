@@ -13,12 +13,13 @@
 
 namespace basalt::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (5120 values as Q8_K: 20 x 292).
-inline constexpr size_t kNativeActBytes = 6144;
+/// Bytes of the largest quantized activation any native layer uses (5120 values as Q8_K: 20 x 292; an EXL3 layer
+/// keeps x itself, 5120 floats - the input rotation is per expert).
+inline constexpr size_t kNativeActBytes = 20480;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
 inline constexpr int kNativeMaxFF = 2304;
-/// Bytes of the largest quantized down activation (2304 values as Q8_K: 9 x 292, or Q8_0 72 x 34).
-inline constexpr size_t kNativeHBytes = 3072;
+/// Bytes of the largest quantized down activation (2304 values as Q8_K: 9 x 292, or Q8_0 72 x 34; EXL3: 2304 floats).
+inline constexpr size_t kNativeHBytes = 9216;
 
 /// One layer's native expert geometry.  Gate and up usually share a type; a layer whose up rows have their own type
 /// (Unsloth's UD-IQ1_S mixes IQ2_S gate with IQ2_XXS up on one layer) keeps it in `up_type` / `up_row`.
@@ -39,6 +40,12 @@ struct NativeFmt {
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
+    /// EXL3 (tools/exl3_pack.py): gu_type == d_type is an exl3_native.hpp type, the blob is the checkpoint's region of
+    /// the expert, and each part's suh / svh / trellis sit at these offsets (gate, up, down).  act / h hold x / h as
+    /// floats; the rows the pool asks for are whole 128-row bands (row_unit).
+    bool exl3 = false;
+    size_t x3_suh[3] = {0, 0, 0}, x3_svh[3] = {0, 0, 0}, x3_tr[3] = {0, 0, 0};
+    int row_unit = 1;                   ///< rows of a pool task come in multiples of this (EXL3: 128)
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
