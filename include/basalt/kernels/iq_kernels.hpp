@@ -63,6 +63,9 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
+    // EXL3 blobs (exl3_native.hpp): the byte offsets inside the blob of each part's suh, svh and trellis - gate, up,
+    // down.  Set by the caller from the layer's NativeFmt (native_expert_layout knows the types only).
+    size_t x3_suh[3] = {0, 0, 0}, x3_svh[3] = {0, 0, 0}, x3_tr[3] = {0, 0, 0};
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.

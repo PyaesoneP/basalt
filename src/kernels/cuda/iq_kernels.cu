@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
@@ -3462,6 +3463,10 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+    // EXL3: one code for all three parts, whole 128-row rotations, in a BASALT_EXL3 build (exl3_native.hpp)
+    if (basalt::kernels::exl3n::is_type(gu_type) || basalt::kernels::exl3n::is_type(d_type))
+        return gu_type == d_type && (up_type < 0 || up_type == gu_type) && basalt::kernels::exl3n::enabled() &&
+               n_embd % 128 == 0 && n_ff % 128 == 0;
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     bool mix = up_type < 0 || up_type == gu_type;
     switch (gu_type * 100 + up_type) {
@@ -3489,6 +3494,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.up_off = (size_t) n_ff * L.gu_row;
     L.down_off = L.up_off + (size_t) n_ff * L.up_row;
     L.bytes = L.down_off + (size_t) n_embd * L.d_row + (gu_type == 40 ? kNvfp4Tail : 0);   // NVFP4's scale tail
+    if (basalt::kernels::exl3n::is_type(gu_type)) return L;   // EXL3: the parts' offsets are the pack's (NativeFmt)
     return L;
 }
 
@@ -3710,6 +3716,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    if (basalt::kernels::exl3n::is_type(L.gu_type)) {   // EXL3 (exl3_native.hpp): its own kernels, the same contract
+        if (L.swiglu_limit > 0.0f || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.gelu) {
+            basalt::log::error("basalt", "native_expert_grouped: EXL3 experts run the plain SwiGLU only");
+            std::exit(1);
+        }
+        const size_t fa = ((size_t) cap_entries * (size_t) L.n_ff * sizeof(float) + 255) & ~(size_t) 255;
+        basalt::kernels::exl3n::grouped(L.gu_type, L.x3_suh, L.x3_svh, L.x3_tr, (int) L.n_embd, (int) L.n_ff, grp_ptr,
+                                        grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, grid_groups,
+                                        x_q8_1, (float*) scratch, (float*) ((uint8_t*) scratch + fa), out, stream);
+        return;
+    }
     if (L.gelu)
         grouped_impl<Act::Gelu>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
                                 scratch, out, stream, grid_groups, 0.0f);
