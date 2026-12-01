@@ -232,6 +232,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
+    // the CPU's distinct experts in job order, their blobs produced together: a file-backed source reads them side
+    // by side while the pool computes the ones held in RAM
+    int32_t cpu_e[kMaxWindowEntries];
+    const uint8_t* cpu_b[kMaxWindowEntries];
+    bool cpu_pend[kMaxWindowEntries];
+    int ncpu = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t e = ids[i];
+        if (kind[i] >= 0 || e < 0 || e >= d.n_expert || d.job_of[(size_t) e] >= 0) continue;
+        d.job_of[(size_t) e] = (int16_t) ncpu;
+        cpu_e[ncpu++] = e;
+    }
+    if (ncpu > 0) d.src->layer_blobs_start(d.layers, cpu_e, ncpu, cpu_b, cpu_pend);
+    for (int q = 0; q < ncpu; ++q) d.job_of[(size_t) cpu_e[q]] = -1;
     int njobs = 0;
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
@@ -265,7 +279,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
-                const uint8_t* b = d.src->blob(d.layers, e);
+                const uint8_t* b = njobs < ncpu && cpu_e[njobs] == e ? cpu_b[njobs] : nullptr;
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
@@ -288,7 +302,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     const auto c3 = std::chrono::steady_clock::now();
     if (njobs > 0) {
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
+        // the jobs whose blobs are in memory first, started while the reads run; then the read ones, each run with
+        // those read after it already (every job's rows are its own: the order and the batches change no bits)
+        const NativeFmt& f = lay.fmt[(size_t) d.layers];
+        if (d.jobs_run.size() < (size_t) njobs) d.jobs_run.resize(d.jobs_multi.size());
+        int q_of[kMaxWindowEntries], nr = 0;
+        for (int q = 0; q < njobs; ++q)
+            if (!cpu_pend[q]) d.jobs_run[(size_t) nr] = d.jobs_multi[(size_t) q], q_of[nr++] = q;
+        const int ready = nr;
+        for (int q = 0; q < njobs; ++q)
+            if (cpu_pend[q]) d.jobs_run[(size_t) nr] = d.jobs_multi[(size_t) q], q_of[nr++] = q;
+        if (ready == njobs) {
+            d.pool->run_split_multi_native(f, d.jobs_run.data(), njobs);
+        } else {
+            if (ready > 0) d.pool->start_split_multi_native(f, d.jobs_run.data(), ready);
+            for (int at = ready; at < njobs;) {
+                d.src->blob_wait(q_of[at]);
+                int end = at + 1;
+                while (end < njobs && d.src->blob_ready(q_of[end])) ++end;
+                if (at == ready && ready > 0) d.pool->finish_split_multi_native();
+                d.pool->run_split_multi_native(f, d.jobs_run.data() + at, end - at);
+                at = end;
+            }
+        }
     }
     if (d.peer != nullptr && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

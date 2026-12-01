@@ -104,6 +104,7 @@ struct ExpertDispatch {
     /// a native pack's per-token activations (MAXT x kNativeActBytes).
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_run;   ///< jobs_multi in run order (in memory, then read)
     std::vector<int16_t> job_of;
     /// The verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of each layer's distinct
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
