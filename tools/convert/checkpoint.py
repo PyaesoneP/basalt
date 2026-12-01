@@ -27,6 +27,8 @@ import struct
 
 import numpy as np
 
+import checkpoint_exl3 as X
+import exl3_ref as R
 import model_sections as S
 
 NVFP4 = S.NVFP4
@@ -80,13 +82,15 @@ class Checkpoint:
         return np.fromfile(p, dtype=np.uint8, count=n, offset=off)
 
     def values(self, name) -> np.ndarray:
-        """A BF16, F32 or I64 tensor as float32 (int64 for I64), shaped."""
+        """A BF16, F16, F32 or I64 tensor as float32 (int64 for I64), shaped."""
         p, off, dt, shape, n = self.t[name]
         raw = self.raw(name)
         if dt == "BF16":
             return S._bf16_to_f32(raw.view("<u2")).reshape(shape)
         if dt == "F32":
             return raw.view("<f4").reshape(shape)
+        if dt == "F16":
+            return raw.view("<f2").astype(np.float32).reshape(shape)
         if dt == "I64":
             return raw.view("<i8").reshape(shape)
         raise S.ConvertError(f"{name} is {dt}")
@@ -334,16 +338,20 @@ METHODS = {
 
 
 class Tensor:
-    """One GGUF tensor made from a checkpoint tensor: `ne` is the GGUF shape (fastest dimension first)."""
+    """One GGUF tensor made from a checkpoint tensor: `ne` is the GGUF shape (fastest dimension first). `served`: the
+    engine reads the tensor from the gguf section, so the dense pool holds no copy of it (the token embedding)."""
 
     def __init__(self, name, type_name, src, how, ne, rows=None, qsrc=None):
         self.name, self.type_name, self.src, self.how, self.ne, self.rows = name, type_name, src, how, ne, rows
         self.qsrc = qsrc
-        self.type_id = TYPE_ID[type_name]
+        self.type_id = TYPE_ID[type_name] if type_name in TYPE_ID else X.type_id(qsrc["k2"])
         self.shape = ne
+        self.served = False
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
+        if self.type_name not in TYPE_ID:             # an EXL3 matrix: 16 values in K2 bytes
+            return n // 16 * self.qsrc["k2"]
         return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210}[self.type_name]
 
 
@@ -357,41 +365,62 @@ def _index(how: str, n: int, first: int, v_heads: int = S.GDN_V_HEADS) -> np.nda
     return None
 
 
+def bf16_bits(x: np.ndarray) -> np.ndarray:
+    """float32 values -> their BF16 bit patterns (uint16), rounded to nearest, ties to even."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
 class CheckpointDense:
     """Every language-model tensor but the routed experts and the n-gram table, in the checkpoint's order, with
     `bytes(name)` the stored bytes of a float tensor and `chunks(name, pool)` the streamed bytes of a quantized one.
     `where` and `bytes` are what model_sections.Dense reads."""
 
-    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True):
+    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True, compat_bf16: bool = False):
         tc = ck.text
-        self.ck, self.q6k = ck, q6k
+        self.ck, self.q6k, self.compat_bf16 = ck, q6k, compat_bf16
+        self.exl3 = X.is_exl3(ck.config)
         if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != S.GDN_V_HEADS \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
         self.qk_rows = int(tc["indexer_n_heads"]) * int(tc["indexer_head_dim"])
         self.tensors: dict[str, Tensor] = {}
+        self.extra: dict[str, Tensor] = {}    # the EXL3 scale vectors: gguf tensors the dense pool does not hold
         self.sources: dict[str, str] = {}      # GGUF name -> how its checkpoint tensor stores its values
+        self.records: dict[str, dict] = {}     # GGUF name -> its rounding to BF16 (meta.conversions)
         unknown = []
         for k in ck.order:
-            _, _, dt, shape, _ = ck.t[k]
             if SKIP.match(k):
                 continue
-            if QUANT_SIDE.search(k):     # a quantization sidecar: `_source` reads it with its tensor
+            if QUANT_SIDE.search(k) or (self.exl3 and X.is_part(k)):   # quantization sidecars: read with their tensor
                 continue
-            m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", k)
+            exl3 = self.exl3 and k.endswith(".trellis")
+            key = k[:-len(".trellis")] + ".weight" if exl3 else k      # an EXL3 linear is named by its trellis
+            _, _, dt, shape, _ = ck.t[k]
+            m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
             if m and m.group(2) == INDEXER_QK:
+                if exl3:
+                    self._exl3_split(k, m.group(1))
+                    continue
                 rows = shape[0] - self.qk_rows
                 qsrc, how = self._source(k, dt, shape)
+                if how == "f16" and not self.compat_bf16:
+                    raise S.ConvertError(f"{k} is F16, but the engine requires BF16; use --compat-bf16 (rounds to nearest-even)")
                 for nm, r in (("indexer.q_proj.weight", (0, self.qk_rows)), ("indexer.k_proj.weight", (self.qk_rows, shape[0]))):
                     self._add(f"blk.{m.group(1)}.{nm}", "BF16", k, "split", [shape[1], r[1] - r[0]], r, qsrc, how)
                 continue
-            rule = LAYER.get(m.group(2)) if m else GLOBAL.get(k)
+            rule = LAYER.get(m.group(2)) if m else GLOBAL.get(key)
             if rule is None:
                 unknown.append(k)
                 continue
-            qsrc, how = self._source(k, dt, shape, f32=rule[1] == "F32")
             name = f"blk.{m.group(1)}.{rule[0]}" if m else rule[0]
-            ty, transform = rule[1], rule[2]
+            if exl3:
+                self._exl3_linear(k, name, rule[2])
+                continue
+            if self.exl3 and rule[1] == "MAT":
+                raise S.ConvertError(f"{k} is {dt}; an EXL3 checkpoint stores its projections as EXL3")
+            qsrc, how = self._source(k, dt, shape, f32=rule[1] == "F32", mat=rule[1] == "MAT")
+            ty, transform = (X.FORM.get(name, rule[1]) if self.exl3 else rule[1]), rule[2]
             if transform in ("conv", "gconv"):
                 if len(shape) != 3 or shape[1] != 1:
                     raise S.ConvertError(f"{k}: a conv weight of shape {shape}")
@@ -400,11 +429,17 @@ class CheckpointDense:
                 # an NVFP4 source stores two values per byte: its file shape is [rows, columns / 2]
                 ne = [shape[1] * 2, shape[0]] if qsrc is not None and qsrc["kind"] == "nvfp4" \
                     else list(reversed(shape))
+            if self.exl3 and len(ne) == 2 and ne[1] == 1:    # a 1-row vector (the shared expert's gate) is 1-D, as GGUF has it
+                ne = ne[:1]
             if ty == "MAT":
                 ty = "Q6_K" if q6k and ne[0] % S.Q6K_BLOCK == 0 else "Q8_0"
             if ty in ("Q8_0", "Q6_K") and (len(ne) != 2 or ne[0] % 32):
                 raise S.ConvertError(f"{k}: rows of {ne[0]} values cannot be {ty}")
+            if ty == "BF16" and how == "f16" and not self.compat_bf16:
+                raise S.ConvertError(f"{k} is F16, but the engine requires BF16; use --compat-bf16 (rounds to nearest-even)")
             self._add(name, ty, k, transform, ne, None, qsrc, how)
+            if self.exl3 and name == "token_embd.weight":
+                self.tensors[name].served = True
         if unknown:
             raise S.ConvertError("checkpoint tensors with no GGUF counterpart: " + ", ".join(unknown[:8])
                                  + (f" ... and {len(unknown) - 8} more" if len(unknown) > 8 else ""))
@@ -412,13 +447,16 @@ class CheckpointDense:
             self._check_complete(tc)
         self.where = {n: (None, t, ck.t[t.src][0]) for n, t in self.tensors.items()}
 
-    def _source(self, name, dt, shape, f32=False):
+    def _source(self, name, dt, shape, f32=False, mat=False):
         """How a checkpoint tensor stores its values, and that in words: (qsrc or None, description). F32 is read only
-        for a tensor the pack stores as F32 (`f32`)."""
+        for a tensor the pack stores as F32 (`f32`); F16 for anything but a projection, which the quantized streams
+        read as BF16 (`mat`)."""
         if dt == "BF16":
             return None, "bf16"
         if dt == "F32" and f32:
             return None, "f32"
+        if dt == "F16" and not mat:
+            return None, "f16"
         base = name[:-len(".weight")] if name.endswith(".weight") else name
         scale = base + ".weight_scale"
         if dt == "F8_E4M3":
@@ -446,7 +484,7 @@ class CheckpointDense:
                     "scales": (sp, soff), "scale": float(np.asarray(self.ck.values(scale2)).reshape(-1)[0])}, \
                 "nvfp4 (E2M1 codes, one E4M3 scale per 16, one FP32 matrix scale)"
         raise S.ConvertError(f"{name} is {dt}; the dense tensors are read from BF16, MXFP8, FP8 or NVFP4, "
-                             "the F32 ones also from F32")
+                             "the F32 ones also from F32, the others also from F16")
 
     def _check_complete(self, tc):
         """Refuses a checkpoint that lacks a tensor the engine reads (each layer's by its type) or has a layer the
@@ -481,9 +519,98 @@ class CheckpointDense:
         self.tensors[name] = Tensor(name, ty, src, how, ne, rows, qsrc)
         self.sources[name] = source_how
 
+    def _exl3_linear(self, trellis: str, name: str, how: str) -> None:
+        """An EXL3 linear: its trellis is the GGUF tensor (type EXL3_K, ne [k, n]), its suh and svh the `.exl3_suh` and
+        `.exl3_svh` tensors beside it.  A GDN projection's reordered axis moves whole 16-value tiles."""
+        if how not in ("id", "vrows", "zrows", "vcols"):
+            raise S.ConvertError(f"{trellis}: the {how} transform does not apply to an EXL3 matrix")
+        lin = X.Linear(self.ck, trellis[:-len(".trellis")])
+        self._add(name, X.type_name(lin.k2), trellis, how, [lin.k, lin.n], None, {"kind": "exl3", "lin": lin, "k2": lin.k2},
+                  "exl3")
+        stem = name[:-len(".weight")]
+        for part, ne in (("suh", [lin.k]), ("svh", [lin.n])):
+            gname = f"{stem}.exl3_{part}"
+            if gname in self.extra:
+                raise S.ConvertError(f"two checkpoint tensors map to {gname}")
+            self.extra[gname] = Tensor(gname, "F16", lin.base + "." + part, how, ne, None,
+                                       {"kind": "exl3_scale", "lin": lin, "part": part})
+
+    def _exl3_split(self, trellis: str, layer: str) -> None:
+        """The indexer's fused EXL3 projection, decoded to BF16 rows: its first `qk_rows` output columns are q, the rest k."""
+        lin = X.Linear(self.ck, trellis[:-len(".trellis")])
+        if lin.n <= self.qk_rows:
+            raise S.ConvertError(f"{trellis}: {lin.n} outputs, not more than the {self.qk_rows} query rows")
+        if not self.compat_bf16:
+            raise S.ConvertError(f"{trellis} is decoded to BF16 for the indexer; use --compat-bf16 (rounds to nearest-even)")
+        qsrc = {"kind": "exl3_split", "lin": lin, "k2": lin.k2}
+        for nm, r in (("indexer.q_proj.weight", (0, self.qk_rows)), ("indexer.k_proj.weight", (self.qk_rows, lin.n))):
+            self._add(f"blk.{layer}.{nm}", "BF16", trellis, "split", [lin.k, r[1] - r[0]], r, qsrc, "exl3")
+
+    def _reorder(self, t: Tensor):
+        """(trellis axis, channel order) of the axis a GDN reorder moves: the output tiles (axis 1) for vrows and zrows,
+        the input tiles (axis 0) for vcols.  None when the tensor is not reordered."""
+        lin = t.qsrc["lin"]
+        if t.how in ("vrows", "zrows"):
+            return 1, _index(t.how, lin.n, 2 * S.GDN_K_HEADS * S.GDN_HEAD)
+        if t.how == "vcols":
+            return 0, _index(t.how, lin.k, 0)
+        return None
+
+    def gguf_items(self) -> list[tuple[str, Tensor]]:
+        """Every tensor of the gguf section, in order: the dense pool's and then the EXL3 scale vectors."""
+        return list(self.tensors.items()) + list(self.extra.items())
+
+    def gguf_part(self, name: str):
+        """An EXL3 matrix's gguf part: its trellis's file range, or the bytes of its reordered tiles; a scale vector's bytes."""
+        if name in self.extra:
+            return self.bytes(name).tobytes()
+        t = self.tensors[name]
+        lin = t.qsrc["lin"]
+        if t.how == "id":
+            return (str(lin.path), lin.trellis_off, lin.trellis_bytes)
+        axis, order = self._reorder(t)
+        tr = np.take(lin.trellis(), X.tile_order(order), axis=axis)
+        return np.ascontiguousarray(tr).tobytes()
+
+    def copy_part(self, name: str):
+        """A BF16 tensor copied as it is: its file range (the same bytes `bytes` gives); None when it is converted."""
+        t = self.tensors[name]
+        if t.type_name != "BF16" or t.how != "id" or t.qsrc is not None or self.ck.t[t.src][2] != "BF16":
+            return None
+        p, off, _, _, n = self.ck.t[t.src]
+        return (str(p), off, n)
+
+    def _exl3_values(self, t: Tensor) -> np.ndarray:
+        """float32 values of an EXL3 tensor that is not a matrix: a scale vector in the GGUF channel order, or the decoded
+        rows of the indexer's split projection [rows, k]."""
+        lin = t.qsrc["lin"]
+        if t.qsrc["kind"] == "exl3_split":
+            W = R.reconstruct(lin.trellis(), lin.scale("suh"), lin.scale("svh"))     # float64 [k, n]
+            return np.ascontiguousarray(W[:, t.rows[0]:t.rows[1]].T, dtype=np.float32)
+        x = lin.scale(t.qsrc["part"])
+        order = self._reorder(t)
+        if order is not None and order[0] == (0 if t.qsrc["part"] == "suh" else 1):
+            x = x[order[1]]
+        return x
+
+    def _round_bf16(self, name: str, x: np.ndarray) -> np.ndarray:
+        """The values as BF16 bits (little-endian), rounded to nearest, ties to even; recorded as the tensor's conversion."""
+        bits = bf16_bits(x)
+        got = (bits.astype(np.uint32) << 16).view(np.float32)
+        decoded = self.sources[name] == "exl3"
+        self.records[name] = {
+            "name": name, "src_type": "EXL3" if decoded else "F16", "dst_type": "BF16",
+            "method": "decoded, rounded to BF16 round-to-nearest-even (--compat-bf16)" if decoded else
+                      "f16->bf16 round-to-nearest-even (--compat-bf16)",
+            "exact": bool(np.array_equal(got, x)),
+            "max_abs_err": float(np.max(np.abs(got.astype(np.float64) - x))) if x.size else 0.0}
+        return bits.astype("<u2")
+
     def values(self, name) -> np.ndarray:
         """A float tensor's values in the GGUF order, as float32 [ne1, ne0]."""
-        t = self.tensors[name]
+        t = self.extra.get(name) or self.tensors[name]
+        if t.qsrc is not None and t.qsrc["kind"] in ("exl3_scale", "exl3_split"):
+            return self._exl3_values(t)
         if t.qsrc is None:
             x = self.ck.values(t.src)
         else:
@@ -506,7 +633,7 @@ class CheckpointDense:
         return np.ascontiguousarray(x, dtype=np.float32)
 
     def bytes(self, name) -> np.ndarray:
-        t = self.tensors[name]
+        t = self.extra.get(name) or self.tensors[name]
         if t.type_name not in ("F32", "F16", "BF16"):
             raise S.ConvertError(f"{name} is {t.type_name}; read it with chunks()")
         x = self.values(name)
@@ -520,10 +647,13 @@ class CheckpointDense:
             except ValueError as e:
                 raise S.ConvertError(str(e)) from None
         else:
-            u = x.view(np.uint32)
-            if np.count_nonzero(u & 0xFFFF):
-                raise S.ConvertError(f"{name}: a value that is not BF16")
-            out = (u >> 16).astype("<u2")
+            if self.sources.get(name) in ("f16", "exl3"):
+                out = self._round_bf16(name, x)
+            else:
+                u = x.view(np.uint32)
+                if np.count_nonzero(u & 0xFFFF):
+                    raise S.ConvertError(f"{name}: a value that is not BF16")
+                out = (u >> 16).astype("<u2")
         return np.frombuffer(out.tobytes(), dtype=np.uint8)
 
     def jobs(self, name):
@@ -673,7 +803,7 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     return kv
 
 
-def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> dict:
+def model_kv(ck: Checkpoint, ple_dim: int, file_type: int | None, name: str | None, ngram: dict | None = None) -> dict:
     """The GGUF metadata the engine reads, from config.json, generation_config.json and the model card."""
     c, tc = ck.config, ck.text
     if tc.get("model_type") != "qwen4_exp_text":
@@ -689,6 +819,9 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
     if len(ple_layers) != 1:
         raise S.ConvertError(f"the checkpoint has PLE weights in layers {ple_layers}")
     pe = f"model.language_model.layers.{ple_layers[0]}.ple.ple_embedding."
+    ngram = ngram or {"layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
+                      "head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
+                      "head_vocab_sizes": [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")]}
     kv = {"general.architecture": "qwen4exp", "general.type": "model"}
     if "top_k" in gen:
         kv["general.sampling.top_k"] = int(gen["top_k"])
@@ -730,7 +863,6 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
         A + "expert_used_count": int(tc["num_experts_per_tok"]),
         A + "attention.key_length": head,
         A + "attention.value_length": head,
-        "general.file_type": file_type,
         A + "expert_feed_forward_length": int(tc["moe_intermediate_size"]),
         A + "expert_shared_feed_forward_length": int(tc["shared_expert_intermediate_size"]),
         A + "ssm.conv_kernel": int(tc["linear_conv_kernel_dim"]),
@@ -754,11 +886,13 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
         A + "ple.eos_token_id": int(tc["eos_token_id"]),
         A + "ple.image_token_id": int(c["image_token_id"]),
         A + "embedding_length_per_layer_input": ple_dim,
-        A + "ple.layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
-        A + "ple.head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
-        A + "ple.head_vocab_sizes": [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")],
+        A + "ple.layer_multipliers": ngram["layer_multipliers"],
+        A + "ple.head_offsets": ngram["head_offsets"],
+        A + "ple.head_vocab_sizes": ngram["head_vocab_sizes"],
         "general.quantization_version": 2,
     })
+    if file_type is not None:
+        kv["general.file_type"] = file_type
     kv.update(tokenizer_kv(ck))
     return kv
 

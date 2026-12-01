@@ -10,6 +10,7 @@
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint EXL3_DIR --out MODEL.basalt --compat-bf16 [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
@@ -61,6 +62,16 @@ From NVIDIA's DeepSeek-V4.1 NVFP4 checkpoint (a deepseek41 BASE; tools/convert/c
                      reads BF16); the MXFP4 Engram rows are kept. Tokenizer, metadata, vision and drafter are BASE's
   --stream-shards    the shards may arrive while the conversion runs, in file order (another process downloads them), and
                      each is deleted once its tensors are written: the disk holds the pack and a shard or two
+
+From an EXL3 (exllamav3) checkpoint (--sections-from with --checkpoint; tools/convert/checkpoint_exl3.py)
+  --checkpoint DIR   turboderp's EXL3 Qwen3.8-Flash-Next checkpoint: config.json with quantization_config quant_method exl3,
+                     the model-NNNNN-of-NNNNN shards and ngram_embedding.safetensors. Every linear stays EXL3 in the gguf
+                     section; the routed experts (experts.layout v8, experts.idx) and the n-gram table (ngram.idx) are read
+                     in place from the checkpoint's files, which the pack names by absolute path, so the checkpoint must stay
+                     where it is. The token embedding stays BF16.
+  --compat-bf16      required: the indexer's projections are decoded to BF16, and an F16 tensor the engine reads as BF16
+                     (the router, the hyper-connections, ...) is rounded to nearest-even; each conversion goes to meta.conversions
+  The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
 
 From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_qwen35.py)
   --checkpoint DIR   an NVFP4 checkpoint of a Qwen3.5-family dense model, NVIDIA Model Optimizer's
@@ -665,6 +676,7 @@ def from_checkpoint(a) -> None:
     checkpoint's files); drafter and vision are copied from BASE byte for byte."""
     import multiprocessing
     import checkpoint as C
+    import checkpoint_exl3 as X
     out, src = Path(a.out), Path(a.sections_from)
     if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "deepseek41":
         if a.dense_q8_0 or a.mtp_dense:
@@ -688,10 +700,20 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
-        experts = C.CheckpointExperts(ck)
-        dense_src = C.CheckpointDense(ck, q6k)
-        ple = C.ple_table(ck)
-        kv = C.model_kv(ck, S.PLE_DIM, 18 if q6k else 7, a.name)
+        exl3 = X.is_exl3(ck.config)
+        if exl3 and a.dense_q8_0:
+            die("--dense-q8-0 does not apply to an EXL3 checkpoint, whose projections stay EXL3")
+        dense_src = C.CheckpointDense(ck, q6k, compat_bf16=a.compat_bf16)
+        if exl3:
+            experts = X.Experts(ck)
+            ngram = X.NgramIndex(ck)
+            ple = None
+            kv = C.model_kv(ck, S.PLE_DIM, None, a.name, ngram=ngram.vectors)
+            kv.update(X.provenance(ck))
+        else:
+            experts = C.CheckpointExperts(ck)
+            ple = C.ple_table(ck)
+            kv = C.model_kv(ck, S.PLE_DIM, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except S.ConvertError as e:
         die(str(e))
@@ -717,19 +739,29 @@ def from_checkpoint(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            job.chunks("experts", experts.chunks(pool))
-            job.bytes("experts.layout", experts.layout_text())
+            if exl3:
+                job.bytes("experts.layout", experts.layout_text().encode("utf-8"))
+                job.bytes("experts.idx", experts.index_text().encode("utf-8"))
+                job.bytes("ngram.idx", ngram.text.encode("utf-8"))
+            else:
+                job.chunks("experts", experts.chunks(pool))
+                job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            parts = []
-            for n, info in dense_src.tensors.items():
+            items = dense_src.gguf_items()
+            parts, names = [], []
+            for n, info in items:
+                names.append(n)
                 if info.type_name in ("Q8_0", "Q6_K"):
                     parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
+                elif info.type_name.startswith("EXL3_") or n in dense_src.extra:
+                    parts.append(dense_src.gguf_part(n))
                 else:
-                    parts.append(dense_src.bytes(n).tobytes())
-            parts.append(Stream(ple.nbytes, ple.chunks(pool)))
+                    parts.append(dense_src.copy_part(n) or dense_src.bytes(n).tobytes())
+            if not exl3:
+                parts.append(Stream(ple.nbytes, ple.chunks(pool)))
+                names.append("per_layer_token_embd.weight")
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            names = list(dense_src.tensors) + ["per_layer_token_embd.weight"]
             tensor_offsets = dict(zip(names, offs))
             tuned_sha = None
             for name in base.names():
@@ -754,10 +786,11 @@ def from_checkpoint(a) -> None:
                         and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
-                        "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()}
-            tens["per_layer_token_embd.weight"] = {"type": "Q8_0", "type_id": 8, "shape": [S.PLE_DIM, ple.rows],
-                                                  "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
-            ck_files = sorted(set(ck.shards) | set(ple.paths))
+                        "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in items}
+            if not exl3:
+                tens["per_layer_token_embd.weight"] = {"type": "Q8_0", "type_id": 8, "shape": [S.PLE_DIM, ple.rows],
+                                                      "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
+            ck_files = sorted(set(ck.shards) | set(ngram.paths if exl3 else ple.paths))
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name"),
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -765,7 +798,8 @@ def from_checkpoint(a) -> None:
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck_files],
                 "gguf_kv": kv,
                 "tensors": tens,
-                "conversions": {"compat_bf16": False, "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}]},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": list(dense_src.records.values())} if exl3 else
+                               {"compat_bf16": False, "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}]},
                 "license": model_license(kv),
             }
             for k in ("mtp", "vision"):
@@ -774,21 +808,29 @@ def from_checkpoint(a) -> None:
                 meta["mtp"] = {**meta["mtp"], "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
             used = sorted({t.how for t in dense_src.tensors.values()})
             srcs = list(dense_src.sources.values())
-            meta["checkpoint"] = {
-                "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
-                "experts": {"format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
-                            + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
-                            + "), weight_scale_2 (FP32); input_scale unused",
-                            "repack": "codes and scales unchanged, nibbles moved into 64-value blocks",
-                            "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
-                "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
-                          "q6_k_method": "least-squares 16-value group scales, 8-bit group scales, fp16 super-scale",
-                          "q8_0_method": "ggml reference rounding",
-                          "from": {f: srcs.count(f) for f in sorted(set(srcs))},
-                          "transforms": {k: C.METHODS[k] for k in used}},
-                "sections_from": {"path": src.name, "size": src.stat().st_size,
-                                  "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
-                                  "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}}
+            sections_from = {"path": src.name, "size": src.stat().st_size,
+                             "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
+                             "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}
+            config_sha = hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest()
+            if exl3:
+                meta["checkpoint"] = {**X.describe(ck, experts, ngram, config_sha),
+                                      "dense": {"from": {f: srcs.count(f) for f in sorted(set(srcs))},
+                                                "transforms": {k: C.METHODS[k] for k in used}},
+                                      "sections_from": sections_from}
+            else:
+                meta["checkpoint"] = {
+                    "dir": Path(a.checkpoint).name, "config_sha256": config_sha,
+                    "experts": {"format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
+                                + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
+                                + "), weight_scale_2 (FP32); input_scale unused",
+                                "repack": "codes and scales unchanged, nibbles moved into 64-value blocks",
+                                "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
+                    "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
+                              "q6_k_method": "least-squares 16-value group scales, 8-bit group scales, fp16 super-scale",
+                              "q8_0_method": "ggml reference rounding",
+                              "from": {f: srcs.count(f) for f in sorted(set(srcs))},
+                              "transforms": {k: C.METHODS[k] for k in used}},
+                    "sections_from": sections_from}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1028,6 +1070,9 @@ def main():
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return
+        import checkpoint_exl3 as X
+        if X.is_exl3(json.loads((Path(a.checkpoint) / "config.json").read_text(encoding="utf-8"))):
+            ap.error("an EXL3 checkpoint takes --sections-from BASE.basalt (its tokenizer, drafter and vision come from BASE)")
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
         return

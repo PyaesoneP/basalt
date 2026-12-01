@@ -233,8 +233,9 @@ class Dense:
             if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
                 continue
             form = arch.form_of(name)
-            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16);
+            # a tensor flagged `served` is read from the source whatever its type (the EXL3 BF16 token embedding)
+            native = getattr(t, "served", False) or (t.type_name not in FLOAT and arch.native(name, t.type_name))
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")

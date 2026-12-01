@@ -24,6 +24,9 @@ GGML_TYPES: dict[int, str] = {
     28: "F64", 29: "IQ1_M", 30: "BF16", 31: "Q4_0_4_4", 32: "Q4_0_4_8", 33: "Q4_0_8_8",
     34: "TQ1_0", 35: "TQ2_0", 36: "IQ4_NL_4_4", 37: "IQ4_NL_4_8", 38: "IQ4_NL_8_8",
     39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0", 43: "F8_E4M3_RAW", 44: "F8_E4M3", 45: "NVFP4_PLANES", 46: "MXFP8",
+    # EXL3 matrices (tools/convert/checkpoint_exl3.py): 160 + 2 K
+    162: "EXL3_1", 163: "EXL3_1H", 164: "EXL3_2", 165: "EXL3_2H", 166: "EXL3_3", 167: "EXL3_3H", 168: "EXL3_4",
+    170: "EXL3_5", 172: "EXL3_6", 174: "EXL3_7", 176: "EXL3_8",
 }
 
 # GGUF metadata value type ids
@@ -44,6 +47,10 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     "IQ4_NL": (32, 18), "IQ3_S": (256, 110), "IQ2_S": (256, 82), "IQ4_XS": (256, 136),
     "IQ1_M": (256, 56), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36), "F8_E4M3": (1, 1), "F8_E4M3_RAW": (1, 1),
     "NVFP4_PLANES": (64, 36), "MXFP8": (128, 132),
+    # EXL3: 16 values in 2 K bytes (16x16 tiles; rows are not addressable)
+    **{n: (16, t - 160) for t, n in [(162, "EXL3_1"), (163, "EXL3_1H"), (164, "EXL3_2"), (165, "EXL3_2H"),
+                                      (166, "EXL3_3"), (167, "EXL3_3H"), (168, "EXL3_4"), (170, "EXL3_5"),
+                                      (172, "EXL3_6"), (174, "EXL3_7"), (176, "EXL3_8")]},
 }
 
 
