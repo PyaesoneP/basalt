@@ -71,11 +71,20 @@ bool Prefill::Run::Chunk::start_stream() {
                     continue;
                 }
                 {
-                    b = m.src->blob(l, e);
-                    if (!b) { err = "prefill: expert source has no blob"; return false; }
-                    if (!m.src->pinned(l, e)) {
+                    // EXL3: the stager reads the expert's roles from the file, so no blob() is taken here (a staging slot
+                    // would not outlive the layers this loop runs through).
+                    const bool streamed = !m.src->pinned(l, e);
+                    Stager::Job pj{nullptr, 0};
+                    if (streamed && make_piece_job(*m.src, l, e, pj)) {
                         job = (int) js.size();
-                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_bytes(l)));
+                        js.push_back(pj);
+                    } else {
+                        b = m.src->blob(l, e);
+                        if (!b) { err = "prefill: expert source has no blob"; return false; }
+                        if (streamed) {
+                            job = (int) js.size();
+                            js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_bytes(l)));
+                        }
                     }
                 }
                 seq.push_back({(int32_t) l, e, b, job, nullptr});

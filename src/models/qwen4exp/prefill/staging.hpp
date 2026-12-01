@@ -38,8 +38,9 @@ struct Stager {
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
     // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
+    // are copied from `src`.  An EXL3 blob is `np` ranges of the checkpoint files (`parts`), each read into its place of
+    // the buffer: the job then keeps no pointer into the source's staging slots, so it can wait for its turn.
+    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; int np = 0; core::FilePiece parts[3]; };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
     std::vector<uint8_t*> buf;
@@ -117,11 +118,18 @@ struct Stager {
                 // was a ring entry the routing skipped (an event never recorded returns at once)
                 cudaEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
-                if (jb.fd >= 0) {
-                    if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
+                if (jb.np > 0) {
+                    for (int p = 0; p < jb.np; ++p) {
+                        const core::FilePiece& x = jb.parts[p];
+                        if (!read_range(x.fd, x.offset, (size_t) x.bytes, buf[b] + x.dst))
+                            std::memcpy(buf[b] + x.dst, x.mapped, (size_t) x.bytes);   // the mapping as the fallback
+                    }
+                } else if (jb.fd >= 0) {
+                    if (!read_range(jb.fd, jb.off, jb.bytes, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
                 } else {
                     const size_t a = (size_t) j + kAhead;
-                    if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
+                    if (a < jobs.size() && jobs[a].fd < 0 && jobs[a].np == 0)
+                        basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
@@ -129,11 +137,11 @@ struct Stager {
             }
         }
     }
-    static bool read_file(const Job& jb, uint8_t* dst) {
+    static bool read_range(int fd, uint64_t off, size_t bytes, uint8_t* dst) {
         size_t done = 0;
-        while (done < jb.bytes) {
+        while (done < bytes) {
             // One chunk per call, so a count short of the rest is normal and this loop picks up where it stopped.
-            const int64_t n = basalt::platform::pread(jb.fd, dst + done, jb.bytes - done, jb.off + done);
+            const int64_t n = basalt::platform::pread(fd, dst + done, bytes - done, off + done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             done += (size_t) n;
@@ -161,7 +169,7 @@ struct Stager {
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (jobs[i].fd >= 0) any_file = true;
+            if (jobs[i].fd >= 0 || jobs[i].np > 0) any_file = true;
             else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
@@ -195,6 +203,16 @@ inline Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const
     uint64_t off = 0;
     if (src.file_extent(l, e, fd, off)) { j.fd = fd; j.off = off; }
     return j;
+}
+// A stager job for an expert the file holds in pieces (EXL3): the stager reads its roles itself, so no blob() call is
+// needed.  False, and no job, for any other expert.
+inline bool make_piece_job(core::ExpertSource& src, int64_t l, int32_t e, Stager::Job& j) {
+    const int np = src.file_pieces(l, e, j.parts);
+    if (np <= 0) return false;
+    j.np = np;
+    j.bytes = 0;
+    for (int p = 0; p < np; ++p) j.bytes += j.parts[p].bytes;
+    return true;
 }
 
 
