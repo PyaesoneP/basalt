@@ -184,7 +184,79 @@ bool available_memory_bytes(uint64_t& bytes) {
 // ================================ THE FILE-BACKED SOURCE ================================
 
 FileExpertSource::FileExpertSource() = default;
-FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
+// The threads that read one batch of staged roles, while the caller goes on: blob i's roles are read once wait(i)
+// returns.  Each role is read through the buffered descriptor, so the file cache serves what it holds, as the
+// mapping would.
+struct FileExpertSource::RoleReaders {
+    struct Task {
+        FilePiece p;
+        uint8_t* dst = nullptr;
+        int blob = 0;
+    };
+    explicit RoleReaders(int n) {
+        for (int i = 0; i < n; ++i) threads.emplace_back([this] { work(); });
+    }
+    ~RoleReaders() {
+        finish();
+        {
+            std::lock_guard<std::mutex> g(mu);
+            quit = true;
+        }
+        cv.notify_all();
+        for (auto& t : threads) t.join();
+    }
+    static void read(const Task& t) {
+        if (!basalt::platform::pread_all(t.p.fd, t.dst + t.p.dst, t.p.bytes, t.p.offset))
+            std::memcpy(t.dst + t.p.dst, t.p.mapped, (size_t) t.p.bytes);   // the mapping, when the read fails
+    }
+    void work() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            cv.wait(lk, [&] { return quit || (live && next < batch.size()); });
+            if (quit) return;
+            const Task& t = batch[next++];
+            lk.unlock();
+            read(t);
+            lk.lock();
+            --left;
+            if (--left_of[(size_t) t.blob] == 0) done_cv.notify_all();
+        }
+    }
+    // the caller fills `batch` and `left_of` (its tasks per blob), then starts it
+    void start() {
+        std::lock_guard<std::mutex> g(mu);
+        next = 0;
+        left = batch.size();
+        live = true;
+        cv.notify_all();
+    }
+    void wait(int i) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (i >= 0 && (size_t) i < left_of.size()) done_cv.wait(lk, [&] { return left_of[(size_t) i] == 0; });
+    }
+    bool ready(int i) {
+        std::lock_guard<std::mutex> g(mu);
+        return i < 0 || (size_t) i >= left_of.size() || left_of[(size_t) i] == 0;
+    }
+    // every task read, the batch emptied for the next
+    void finish() {
+        std::unique_lock<std::mutex> lk(mu);
+        done_cv.wait(lk, [&] { return left == 0; });
+        live = false;
+        batch.clear();
+        left_of.clear();
+        next = 0;
+    }
+    std::vector<Task> batch;    // written by the caller between finish() and start()
+    std::vector<int> left_of;   // per blob, its tasks not yet read
+    size_t next = 0, left = 0;
+    bool live = false, quit = false;   // live: between start() and finish(), the only time a task is claimed
+    std::mutex mu;
+    std::condition_variable cv, done_cv;
+    std::vector<std::thread> threads;
+};
+
+FileExpertSource::~FileExpertSource() { role_readers_.reset(); advise_worker_.reset(); close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -290,6 +362,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    if (role_readers_) role_readers_->finish();
     repin_join();
     for (StageSlot& s : stage_)
         if (s.data != nullptr) basalt::platform::free_aligned(s.data);
@@ -390,6 +463,23 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (b == nullptr || dst == nullptr) return false;
     std::memcpy(dst, b, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer));
     return true;
+}
+
+bool ExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out, bool* pending) {
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        ok &= (out[i] = blob(layer, experts[i])) != nullptr;
+        pending[i] = false;
+    }
+    return ok;
+}
+
+bool ExpertSource::layer_blobs(int64_t layer, const int32_t* experts, int n, const uint8_t** out) {
+    std::vector<uint8_t> pending((size_t) n);
+    const bool ok = layer_blobs_start(layer, experts, n, out, (bool*) pending.data());
+    for (int i = 0; i < n; ++i)
+        if (pending[(size_t) i]) blob_wait(i);
+    return ok;
 }
 
 bool FileExpertSource::open_extents(std::string& err) {
@@ -493,7 +583,8 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     return true;
 }
 
-const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
+FileExpertSource::StageSlot* FileExpertSource::stage_claim(int64_t layer, int64_t expert, bool& fill) {
+    fill = false;
     if (layer != stage_layer_) {
         stage_layer_ = layer;
         ++stage_gen_;
@@ -502,7 +593,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     const auto held = stage_of_.find(key);
     if (held != stage_of_.end() && stage_[held->second].key == key) {   // still staged: the same bytes, no read
         stage_[held->second].gen = stage_gen_;
-        return stage_[held->second].data;
+        return &stage_[held->second];
     }
     // the slot to fill: the one asked for longest ago among those no blob is needed from any more, else a new one
     size_t pick = stage_.size();
@@ -520,14 +611,84 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
         const auto old = stage_of_.find(s.key);
         if (old != stage_of_.end() && old->second == pick) stage_of_.erase(old);
     }
-    s.key = -1;
-    if (!copy_from_files(layer, expert, s.data)) return nullptr;
     s.key = key;
     s.gen = stage_gen_;
     stage_of_[key] = pick;
-    file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
-    return s.data;
+    fill = true;
+    return &s;
 }
+
+const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
+    if (role_readers_) role_readers_->finish();   // a slot of the last batch is whole when blob() returns it
+    bool fill = false;
+    StageSlot* s = stage_claim(layer, expert, fill);
+    if (s == nullptr) return nullptr;
+    if (fill) {
+        if (!copy_from_files(layer, expert, s->data)) {
+            stage_of_.erase(s->key);
+            s->key = -1;
+            return nullptr;
+        }
+        file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+    }
+    return s->data;
+}
+
+bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out,
+                                         bool* pending) {
+    if (role_readers_) role_readers_->finish();   // the last batch's slots may be reused below
+    if (ext_maps_.empty() || layer < 0 || layer >= n_layers_)
+        return ExpertSource::layer_blobs_start(layer, experts, n, out, pending);
+    if (!role_readers_) role_readers_.reset(new RoleReaders(kRoleReaders));
+    auto& batch = role_readers_->batch;
+    role_readers_->left_of.assign((size_t) n, 0);
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        out[i] = nullptr;
+        pending[i] = false;
+        const int64_t e = experts[i];
+        if (e < 0 || e >= n_expert_) {
+            ok = false;
+            continue;
+        }
+        if (const uint8_t* r = resident_blob(layer, e)) {   // RAM: no read
+            if (complement_offsets_[(size_t) layer * (size_t) n_expert_ + (size_t) e] != kNoComplement)
+                ram_reads_.fetch_add(1, std::memory_order_relaxed);
+            out[i] = r;
+            ++reads_;
+            continue;
+        }
+        bool fill = false;
+        StageSlot* s = stage_claim(layer, e, fill);
+        FilePiece p[3];
+        if (s != nullptr && fill && pieces(layer, e, p) != 3) {
+            stage_of_.erase(s->key);
+            s->key = -1;
+            s = nullptr;
+        }
+        if (s == nullptr) {
+            ok = false;
+            continue;
+        }
+        if (fill) {
+            for (const FilePiece& x : p) batch.push_back({x, s->data, i});
+            role_readers_->left_of[(size_t) i] = 3;
+            pending[i] = true;
+            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+        }
+        if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        ++reads_;
+        out[i] = s->data;
+    }
+    role_readers_->start();
+    return ok;
+}
+
+void FileExpertSource::blob_wait(int i) {
+    if (role_readers_) role_readers_->wait(i);
+}
+
+bool FileExpertSource::blob_ready(int i) { return !role_readers_ || role_readers_->ready(i); }
 
 namespace {
 // One thread's span buffer.  The stager's reader threads each keep one, so their span reads run side by side.

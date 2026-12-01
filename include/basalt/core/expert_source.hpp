@@ -153,6 +153,17 @@ public:
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
+    /// `blob()` for `n` distinct experts of one layer: out[i] = blob(layer, experts[i]), each pointer valid as long as
+    /// one `blob()` result of that layer.  A source that reads its blobs from a file reads them side by side.  False
+    /// when any of them cannot be produced (its out[i] is null).
+    bool layer_blobs(int64_t layer, const int32_t* experts, int n, const uint8_t** out);
+    /// layer_blobs() with the reads left running: out[i] is final at once, and when `pending[i]` is set its bytes are
+    /// there only once blob_wait(i) has returned.  Every pending blob is waited for before the next call.
+    virtual bool layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out, bool* pending);
+    /// Waits until blob i of the last layer_blobs_start() is read (at once when it was not pending).
+    virtual void blob_wait(int i) { (void) i; }
+    /// Whether blob i of the last layer_blobs_start() is read (no wait).
+    virtual bool blob_ready(int i) { (void) i; return true; }
 
     /// Blobs touched, for the driver to report.  A source that does not count returns 0.
     virtual int64_t reads() const { return 0; }
@@ -409,6 +420,11 @@ public:
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
+    /// EXL3: the blobs the files hold are staged, then their roles are read by the reader threads side by side
+    /// (through the file cache, as blob()'s copy from the mapping is).
+    bool layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out, bool* pending) override;
+    void blob_wait(int i) override;
+    bool blob_ready(int i) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
@@ -439,12 +455,19 @@ private:
     /// at its combine); a batch that spans layers reads the file ranges (file_pieces) instead.
     struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; };
     static constexpr uint64_t kStageAge = 3;
+    /// The reader threads of layer_blobs_start().
+    static constexpr int kRoleReaders = 8;
     std::vector<StageSlot> stage_;
     std::unordered_map<int64_t, size_t> stage_of_;   ///< (layer, expert) -> the slot holding its blob
     int64_t stage_layer_ = -1;
     uint64_t stage_gen_ = 0;                         ///< advances at each layer change of `blob()`
     uint64_t stage_bytes_ = 0;                       ///< the largest blob
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
+    /// The slot for (layer, expert)'s blob, its bookkeeping done; `fill` is set when its bytes must still be read.
+    StageSlot* stage_claim(int64_t layer, int64_t expert, bool& fill);
+    /// The threads that read a layer's staged roles side by side (layer_blobs_start()); started at the first batch.
+    struct RoleReaders;
+    std::unique_ptr<RoleReaders> role_readers_;
     // ---- EXL3 packs (expert layout v8): the experts stay in the checkpoint's safetensors files, read in place.
     // Maps every file the layout's index names; a blob is then its three roles' ranges, one after another, and
     // there is no contiguous blob in any file (mapped_blob stays null).  Linux only, like the packs.

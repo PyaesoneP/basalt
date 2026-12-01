@@ -251,6 +251,29 @@ void test_exl3_in_place() {
                         spanned == mapped,
                     "the span read of an in-place blob is not the mapped blob");
         }
+    // a layer's blobs produced together are the blobs one at a time, each still whole after the batch, across layers
+    // and with experts staged already
+    for (int round = 0; round < 3; ++round)
+        for (int64_t l = 0; l < layers; ++l) {
+            const int32_t ids[experts] = {2, 0, 1};
+            const uint8_t* got[experts] = {};
+            require(source.layer_blobs(l, ids, (int) experts, got), "a batch of in-place blobs failed");
+            for (int64_t i = 0; i < experts; ++i) {
+                std::vector<uint8_t> want(blob, 0);
+                require(got[i] != nullptr && source.copy_blob(l, ids[i], want.data()) &&
+                            std::memcmp(got[i], want.data(), blob) == 0 && got[i][0] == 'g' && got[i][rb] == 'u' &&
+                            got[i][2 * rb] == 'd',
+                        "a batched in-place blob is not its roles");
+                for (int64_t j = 0; j < i; ++j) require(got[i] != got[j], "two batched blobs share a slot");
+            }
+            if (round == 1) (void) source.blob(l, 1);
+        }
+    {
+        const int32_t bad[2] = {0, (int32_t) experts};
+        const uint8_t* got[2] = {};
+        require(!source.layer_blobs(0, bad, 2, got) && got[0] != nullptr && got[1] == nullptr,
+                "an out-of-range expert in a batch was accepted");
+    }
     source.close();
 
     // A shard that moved since the pack: the table refuses it, by name.
