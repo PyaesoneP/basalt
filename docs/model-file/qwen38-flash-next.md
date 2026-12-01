@@ -53,3 +53,28 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6 --local-dir 
 python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint fp4-local \
     --out Qwen3.8-FN-FP4-Local.basalt --name "Qwen3.8-Flash-Next FP4-Local"
 ```
+
+## Flash-Next EXL3 pack
+
+From turboderp's EXL3 checkpoint (`quantization_config.quant_method` `exl3`, `mul1` codebook), with a base pack for the drafter,
+the vision tower and the tokenizer:
+
+```sh
+python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint Qwen3.8-Flash-Next-exl3 \
+    --out Qwen3.8-FN-EXL3.basalt --compat-bf16 --name "Qwen3.8-Flash-Next EXL3"
+```
+
+- **Linears:** every projection stays EXL3 in the `gguf` section, as its trellis (type 160 + 2K) with `<name>.exl3_suh` and
+  `<name>.exl3_svh` beside it. A GDN projection's reordered axis moves in whole 16-value tiles.
+- **Experts:** read in place from the checkpoint's shards. `experts.layout` v8 gives each layer's blob (gate, up and down, each
+  role's suh, svh, mul1 and trellis); `experts.idx` names the shards (size, header length, CRC-32 of the first 64 KiB, absolute
+  path) and each expert's region in them.
+- **N-gram table:** read in place from the checkpoint's `ngram_embedding.safetensors`; `ngram.idx` names its file, rows, bias
+  and head offsets.
+- **Token embedding:** BF16, as the checkpoint stores it.
+- **Rounding:** `--compat-bf16` is required. The indexer's fused projection is decoded to BF16, and an F16 tensor the engine reads
+  as BF16 (the router, the hyper-connections, the GDN a and b rows) is rounded to nearest-even. `meta.conversions` records each one.
+
+The pack names the checkpoint's files by absolute path, so the checkpoint stays where it is. The experts are copied into the
+resident expert arena at start, so the start needs RAM for all of them (about 71 GiB for Flash-Next). `--mmap-experts` is refused
+for these packs.

@@ -33,6 +33,10 @@ download or any re-quantizing.
   does not name, so an engine from before it runs such a pack plain, and a pack without it runs plain on any engine.
 - **Trimmed `meta`:** no `sampling` (the server reads the GGUF metadata's `general.sampling.*` keys), no `profile` or
   `hc8` records and no converter revision, provenance that changed whenever a section was replaced.
+- **EXL3 sections and tensor types, no version change:** `experts.idx` (an EXL3 pack's expert regions, and the checkpoint
+  shards they are in) and `ngram.idx` (the n-gram table's place in its file) are optional sections. `experts.layout` v8
+  gives an EXL3 layer's blob (nine part offsets and six role ranges under `# experts v8`). Tensor types 162 to 176 are EXL3
+  matrices, 160 + 2K. An engine from before v8 refuses a v8 layout, and one built without `BASALT_EXL3` refuses the types.
 
 ## Version 1
 
