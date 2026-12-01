@@ -34,14 +34,16 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu, bool in_pla
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    // An EXL3 pack runs its experts in verify windows only, so it needs --spec T (T >= 2).  Its drafter is off: the draft
-    // head is cut from the output head's rows, and an EXL3 head has no rows (MtpDrafter::bind refuses it).
+    // An EXL3 pack runs its experts in verify windows only.  Its drafter is off: the draft head is cut from the output
+    // head's rows, and an EXL3 head has no rows (MtpDrafter::bind refuses it).
     if (in_place_experts && !o.mtp.empty()) {
         basalt::log::info("basalt generate", "no MTP drafter for this pack: its output head is EXL3, and the draft head "
                                              "is cut from the output head's rows");
         o.mtp.clear();
     }
-    if (!o.spec_given && (!o.mtp.empty() || in_place_experts)) o.spec = 8;
+    if (!o.spec_given && !o.mtp.empty()) o.spec = 8;
+    // An EXL3 pack without a drafter runs one-row windows: its plain decode, the reference that wider windows change.
+    if (!o.spec_given && in_place_experts) o.spec = 1;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 32768;

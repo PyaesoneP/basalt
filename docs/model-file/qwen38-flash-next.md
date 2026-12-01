@@ -80,5 +80,7 @@ copies them into the resident expert arena, as other packs do. Otherwise, and wi
 those files as it is used: a blob is assembled from its three ranges. With an expert profile, the RAM takes the hottest experts
 that fit beside the GPU cache.
 
-The experts run in verify windows, so `--spec` defaults to 8 and must be 2 or more. The engine loads no drafter from this pack:
-its draft head is cut from the output head's rows, which an EXL3 head does not have.
+`--spec` defaults to 1: one row per decode step, the plain decode. Wider windows can change tokens: an 8-row window differed from
+the plain decode in tests. The engine loads no drafter from this pack, because its draft head is cut from the output head's rows,
+which an EXL3 head does not have. The expert placement (the RAM copy's size and the adaptive tier) also changes the rounding, so
+pin it for repeatable output: `--resident-budget-gib N --adapt-swaps 0 --peer-adapt-swaps 0`.
