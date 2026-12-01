@@ -19,7 +19,7 @@ std::string profile_key(const basalt::core::Json& meta);
 std::vector<std::string> shipped_profiles(const std::string& key);
 
 // Resolve defaults after the model's sections and GPU roles are known.
-std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
+std::optional<int> resolve_model_options(Options& o, bool multi_gpu, bool in_place_experts = false);
 
 // Supply the server's seed prompt and check the token input, PLE options and KV format.
 std::optional<int> prepare_input_options(Options& o);

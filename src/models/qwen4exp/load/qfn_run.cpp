@@ -26,8 +26,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
-        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.experts.empty() || srcs.experts_layout.empty() ||
-            srcs.hc8.empty()) {
+        if (srcs.dense.empty() || srcs.dense_index.empty() || (srcs.experts.empty() && srcs.experts_idx.empty()) ||
+            srcs.experts_layout.empty() || srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
         if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
@@ -121,7 +121,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
-    if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
+    const bool in_place_exl3 = srcs.experts.empty() && !srcs.experts_idx.empty();
+    if (const auto code = cli::resolve_model_options(o, multi_gpu, in_place_exl3)) return *code;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
@@ -141,7 +142,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
-    {
+    if (srcs.ngram_idx.empty()) {
         // the source tensors hold the PLE table
         try {
             const basalt::GgufModel model(o.native_shards);
