@@ -261,7 +261,8 @@ private:
     };
     GroupHead ghead_[kMaxGroups];
     int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
-    /// part_row over `rows` rows with `tail` quarter-size parts at the end.
+    /// part_row over `rows` rows with `tail` quarter-size parts at the end (`rows` in the caller's unit: EXL3 counts
+    /// 128-row bands).
     static int part_row_tail(int part, int parts, int rows, int tail);
     // warming: per group its byte spans in the order they are read and the next one to claim
     struct WarmSpan {
@@ -274,7 +275,8 @@ private:
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
-    /// `fused_tail_` quarter-size ones.
+    /// `fused_tail_` quarter-size ones.  An EXL3 layer's parts are whole `row_unit` bands, so no two parts compute
+    /// one band.
     int part_row(int part, int parts, int rows) const;
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.

@@ -399,12 +399,13 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
 
 void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int n = fused_n_, pg = group_gu_parts_, pd = group_d_parts_, G = n_groups_;
+    const int u = nfmt_->row_unit > 1 ? nfmt_->row_unit : 1;   // EXL3: the group's slice and its parts are bands
     if (i < n * pg) {
         const int e = i / pg, part = i % pg;
         int lo = 0, hi = 0;
-        group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
-        native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
-                        lo + part_row_tail(part + 1, pg, hi - lo, group_tail_));
+        group_rows(g, G, (int) nfmt_->n_ff / u, lo, hi);
+        native_gu_range(e, (lo + part_row_tail(part, pg, hi - lo, group_tail_)) * u,
+                        (lo + part_row_tail(part + 1, pg, hi - lo, group_tail_)) * u);
         FusedExpert& fe = fused_[(size_t) e];
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             native_quantize(e);
@@ -414,9 +415,9 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     }
     const int k = i - n * pg, e = k / pd, part = k % pd;
     int lo = 0, hi = 0;
-    group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
-    const int r0 = lo + part_row_tail(part, pd, hi - lo, group_tail_);
-    const int r1 = lo + part_row_tail(part + 1, pd, hi - lo, group_tail_);
+    group_rows(g, G, (int) nfmt_->n_embd / u, lo, hi);
+    const int r0 = (lo + part_row_tail(part, pd, hi - lo, group_tail_)) * u;
+    const int r1 = (lo + part_row_tail(part + 1, pd, hi - lo, group_tail_)) * u;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
         help_until_ready(e, epoch, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row, (size_t) (r1 - r0) * nfmt_->d_row);
     native_down_range(e, r0, r1);
@@ -492,10 +493,11 @@ void ExpertPool::drain(int id, uint32_t epoch) {
 
 int ExpertPool::part_row(int part, int parts, int rows) const {
     // the last fused_tail_ parts are a quarter of the others: the threads that finish early pick up short tasks, so
-    // the wait for the slowest one before the down rows, and at the end of the layer, is a quarter of a task
-    const int small = (std::min)(fused_tail_, parts / 2), big = parts - small;
-    const int64_t units = 4 * (int64_t) (std::min)(part, big) + (std::max)(0, part - big);
-    return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
+    // the wait for the slowest one before the down rows, and at the end of the layer, is a quarter of a task.
+    // An EXL3 layer counts its rows in 128-row bands (row_unit): the parts are cut in bands, so two threads never
+    // compute one band twice.
+    const int u = nfmt_ != nullptr && nfmt_->row_unit > 1 ? nfmt_->row_unit : 1;
+    return part_row_tail(part, parts, rows / u, fused_tail_) * u;
 }
 
 void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
@@ -611,12 +613,15 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int tpt = cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
-    // The share of tasks follows the share of bytes of the two projections.
-    gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
+    // The share of tasks follows the share of bytes of the two projections (an EXL3 layer's parts are not rows: its
+    // roles' sizes are the bytes), and its parts are whole 128-row bands.
+    const size_t d_bytes = f.exl3 ? f.bytes - f.down_off : f.d_row * (size_t) f.n_embd;
+    gu_share = (double) f.down_off / (double) (f.down_off + d_bytes);
+    const int u = f.row_unit > 1 ? f.row_unit : 1;
     fused_n_ = nb;
     fused_tail_ = threads;
-    fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
-    fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+    fused_gu_parts_ = (std::min)((int) (f.n_ff / u), (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+    fused_d_parts_ = (std::min)((int) (f.n_embd / u), (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
@@ -635,10 +640,11 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
     if (n_groups_ > 0) {
-        // each group's share of the rows in its own list, the same parts per expert in each
+        // each group's share of the rows in its own list, the same parts per expert in each (EXL3: bands)
         const int G = n_groups_;
-        group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
-        group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+        const int u = f.row_unit > 1 ? f.row_unit : 1;
+        group_gu_parts_ = (std::min)((std::max)(1, (int) (f.n_ff / u) / G), (std::max)(1, (fused_gu_parts_ + G - 1) / G));
+        group_d_parts_ = (std::min)((std::max)(1, (int) (f.n_embd / u) / G), (std::max)(1, (fused_d_parts_ + G - 1) / G));
         group_tail_ = (std::max)(1, fused_tail_ / G);
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
