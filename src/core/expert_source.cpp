@@ -290,6 +290,12 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 
 void FileExpertSource::close() {
     repin_join();
+    for (StageSlot& s : stage_)
+        if (s.data != nullptr) basalt::platform::free_aligned(s.data);
+    stage_.clear();
+    stage_of_.clear();
+    stage_layer_ = -1;
+    stage_gen_ = 0;
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
         else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
@@ -420,6 +426,7 @@ bool FileExpertSource::open_extents(std::string& err) {
                 }
             }
     }
+    for (const uint64_t b : layer_blob_bytes_) stage_bytes_ = std::max(stage_bytes_, b);   // a staging slot holds any blob
     basalt::log::info("basalt generate", "EXL3 experts read in place from %zu safetensors files (experts.idx)",
                       lay.ext_paths.size());
     return true;
@@ -439,23 +446,82 @@ const uint8_t* FileExpertSource::ext_role(int64_t layer, int64_t expert, int r, 
     return m.base + (size_t) off;
 }
 
+int FileExpertSource::pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const {
+    if (ext_maps_.empty() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const size_t k = (size_t) (layer * n_expert_ + expert);
+    if (k >= lay.ext_off.size() || (size_t) lay.ext_file[k] >= ext_maps_.size()) return 0;
+    const ExtMap& m = ext_maps_[(size_t) lay.ext_file[k]];
+    uint64_t at = 0;
+    for (int r = 0; r < 3; ++r) {
+        const size_t i = (size_t) (3 * layer + r);
+        if (i >= lay.role_n.size()) return 0;
+        const uint64_t off = lay.ext_off[k] + lay.role_at[i], bytes = lay.role_n[i];
+        if (off > m.bytes || bytes > m.bytes - off) return 0;
+        out[r] = FilePiece{m.fd, off, bytes, at, m.base + (size_t) off};
+        at += bytes;
+    }
+    return 3;
+}
+
+int FileExpertSource::file_pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const {
+    if (ext_maps_.empty()) return 0;
+    // a blob held in RAM is not read from the files
+    if (complement_ready_ && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
+        const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)) return 0;
+    }
+    return pieces(layer, expert, out);
+}
+
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
-    if (!ext_maps_.empty()) {   // EXL3: the blob is its three roles' ranges, one after another (the pad is not copied)
-        uint64_t at = 0;
-        for (int r = 0; r < 3; ++r) {
-            uint64_t bytes = 0;
-            const uint8_t* p = ext_role(layer, expert, r, bytes);
-            if (p == nullptr) return false;
-            std::memcpy(dst + at, p, (size_t) bytes);
-            at += bytes;
-        }
+    if (ext_maps_.empty()) {
+        const uint8_t* b = mapped_blob(layer, expert);
+        if (b == nullptr) return false;
+        std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
         return true;
     }
-    const uint8_t* b = mapped_blob(layer, expert);
-    if (b == nullptr) return false;
-    std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
+    FilePiece p[3];
+    if (pieces(layer, expert, p) != 3) return false;
+    for (const FilePiece& x : p) std::memcpy(dst + x.dst, x.mapped, (size_t) x.bytes);
     return true;
+}
+
+const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
+    if (layer != stage_layer_) {
+        stage_layer_ = layer;
+        ++stage_gen_;
+    }
+    const int64_t key = layer * n_expert_ + expert;
+    const auto held = stage_of_.find(key);
+    if (held != stage_of_.end() && stage_[held->second].key == key) {   // still staged: the same bytes, no read
+        stage_[held->second].gen = stage_gen_;
+        return stage_[held->second].data;
+    }
+    // the slot to fill: the one asked for longest ago among those no blob is needed from any more, else a new one
+    size_t pick = stage_.size();
+    for (size_t i = 0; i < stage_.size(); ++i)
+        if (stage_[i].gen + kStageAge <= stage_gen_ && (pick == stage_.size() || stage_[i].gen < stage_[pick].gen)) pick = i;
+    if (pick == stage_.size()) {
+        StageSlot fresh;
+        fresh.data = (uint8_t*) basalt::platform::alloc_aligned((size_t) stage_bytes_, 4096);
+        if (fresh.data == nullptr) return nullptr;
+        std::memset(fresh.data, 0, (size_t) stage_bytes_);   // the padding after the roles reads as zeros
+        stage_.push_back(fresh);
+    }
+    StageSlot& s = stage_[pick];
+    if (s.key >= 0) {
+        const auto old = stage_of_.find(s.key);
+        if (old != stage_of_.end() && old->second == pick) stage_of_.erase(old);
+    }
+    s.key = -1;
+    if (!copy_from_files(layer, expert, s.data)) return nullptr;
+    s.key = key;
+    s.gen = stage_gen_;
+    stage_of_[key] = pick;
+    file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+    return s.data;
 }
 
 bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
@@ -467,6 +533,19 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         if (dst == nullptr) {
             err = "ExpertCache::fill_slot: slot " + std::to_string(slots[i]) + " is outside the arena";
             return false;
+        }
+        FilePiece pc[3];
+        if (const int np = src.file_pieces(layer, expert, pc); np > 0) {   // EXL3: each role is read into its place
+            for (int p = 0; p < np; ++p) {
+                LoadItem part;
+                part.bytes = pc[p].bytes;
+                part.file = plan.file_fd(pc[p].fd);
+                part.off = pc[p].offset;
+                part.dev = dst + pc[p].dst;
+                part.device = device;
+                plan.add(part);
+            }
+            continue;
         }
         LoadItem it;
         it.bytes = lay.blob_bytes(layer);
@@ -586,11 +665,7 @@ bool FileExpertSource::plan_cache_complement(
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     const auto pin_t0 = std::chrono::steady_clock::now();
-    if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
-    if (!ext_maps_.empty()) {
-        err = "FileExpertSource: EXL3 experts read in place have no RAM complement (the resident arena holds them)";
-        return false;
-    }
+    if (base_ == nullptr && ext_maps_.empty()) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
     if (cache.fills() != cache.resident()) {
@@ -773,8 +848,14 @@ bool FileExpertSource::plan_cache_complement(
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first, so the
     // arena below does not have to reclaim them while the drive is being read.
     if (bytes > 0) {
-        (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
-        basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        if (base_ != nullptr) {
+            (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
+            basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        }
+        for (const ExtMap& m : ext_maps_) {
+            (void) basalt::platform::drop_mapped_view(m.base, m.bytes, 0, m.bytes);
+            basalt::platform::advise_dontneed(m.fd, 0, m.bytes);
+        }
     }
 
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
@@ -820,7 +901,9 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
-            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
+            FilePiece roles[3];
+            const bool readable = ext_maps_.empty() ? mapped_blob(layer, expert) != nullptr : pieces(layer, expert, roles) == 3;
+            if (offsets[index] > bytes || blob_bytes > bytes - offsets[index] || !readable) {
                 err = "FileExpertSource: invalid blob bounds while building the cache complement";
                 release();
                 return false;
@@ -839,12 +922,27 @@ bool FileExpertSource::plan_cache_complement(
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
     // The GPU cache's experts kept here for the prompt path's loan are counted by its fill; experts left on the file are
     // not placed at all.
-    const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
+    const int load_file = ext_maps_.empty() ? (fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_)) : -1;   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
     for (int64_t layer = 0; layer < n_layers_; ++layer)
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
+            if (!ext_maps_.empty()) {   // EXL3: each role is read from its checkpoint file into its place of the copy
+                FilePiece roles[3];
+                const int np = pieces(layer, expert, roles);
+                for (int p = 0; p < np; ++p) {
+                    LoadItem it;
+                    it.file = load_plan.file_fd(roles[p].fd);
+                    it.off = roles[p].offset;
+                    it.bytes = roles[p].bytes;
+                    it.host = (uint8_t*) host + offsets[index] + roles[p].dst;
+                    it.count = on_gpu[index] ? 0 : it.bytes;
+                    read_bytes += it.bytes;
+                    load_plan.add(it);
+                }
+                continue;
+            }
             LoadItem it;
             it.file = load_file;
             it.off = file_off_ + layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
@@ -970,7 +1068,10 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
-    if (!unbuffered) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+    if (!unbuffered) {
+        if (base_ != nullptr) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        for (const ExtMap& m : ext_maps_) basalt::platform::advise_dontneed(m.fd, 0, m.bytes);
+    }
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
@@ -1168,7 +1269,7 @@ uint64_t FileExpertSource::homes_bytes() const {
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
                                   const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count) {
     count = 0;
-    if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
+    if (!complement_ready_ || !ext_maps_.empty() || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
     const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
     if (avail == 0) return 0;
@@ -1409,7 +1510,7 @@ int64_t FileExpertSource::commit_exchanges() {
 }
 
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
-    if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    if ((base_ == nullptr && ext_maps_.empty()) || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint8_t* result = nullptr;
     bool from_files = true;
@@ -1425,10 +1526,15 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
-        result = mapped_blob(layer, expert);
-        if (result != nullptr)
-            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
-        if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (!ext_maps_.empty()) {
+            result = staged_blob(layer, expert);   // EXL3: the three roles assembled into a staging slot
+            if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            result = mapped_blob(layer, expert);
+            if (result != nullptr)
+                file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+            if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (result != nullptr) ++reads_;
     return result;
@@ -1474,7 +1580,7 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    if ((base_ == nullptr && ext_maps_.empty()) || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {

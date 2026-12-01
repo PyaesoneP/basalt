@@ -211,7 +211,29 @@ void test_exl3_in_place() {
     FileExpertSource source;
     require(source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
             "could not open the safetensors in place: " + err);
-    require(source.blob(0, 0) == nullptr, "an in-place source produced a blob pointer");
+    // blob() assembles the three roles into a staging slot, gate | up | down, as copy_blob gives them
+    const uint8_t* staged = source.blob(0, 0);
+    require(staged != nullptr && staged[0] == 'g' && staged[rb] == 'u' && staged[2 * rb] == 'd',
+            "the in-place blob is not gate | up | down");
+    int in_place_fd = -1;
+    uint64_t in_place_off = 0;
+    require(!source.file_extent(0, 0, in_place_fd, in_place_off), "an in-place blob is one file range");
+    FilePiece pieces[3];
+    require(source.file_pieces(1, 2, pieces) == 3, "an in-place blob does not report its three roles");
+    const uint64_t region = 6400 + 0;   // layer 1, expert 2: shard 1, its region at 6400 (0 = down)
+    require(pieces[0].bytes == rb && pieces[0].dst == 0 && pieces[0].offset == region + rb && pieces[0].mapped[0] == 'g' &&
+                pieces[1].bytes == rb && pieces[1].dst == rb && pieces[1].offset == region + 2 * rb &&
+                pieces[1].mapped[0] == 'u' && pieces[2].bytes == rb && pieces[2].dst == 2 * rb &&
+                pieces[2].offset == region && pieces[2].mapped[0] == 'd',
+            "the in-place role ranges are wrong");
+    // each blob() result holds its own roles when it is returned, across several layer changes
+    for (int round = 0; round < 4; ++round)
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e) {
+                const uint8_t* b = source.blob(l, e);
+                require(b != nullptr && b[0] == 'g' && b[rb] == 'u' && b[2 * rb] == 'd',
+                        "a staged in-place blob is not its roles");
+            }
     std::vector<uint8_t> buf(blob, 0);
     require(source.copy_blob(0, 0, buf.data()) && buf[0] == 'g' && buf[rb] == 'u' && buf[2 * rb] == 'd',
             "the in-place blob is not gate | up | down");

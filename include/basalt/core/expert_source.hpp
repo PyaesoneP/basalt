@@ -122,6 +122,16 @@ struct ExpertFiles {
     }
 };
 
+/// One range of a blob that the model file holds in pieces (EXL3: each role is a range of a checkpoint file): `bytes` at
+/// `offset` of the open file `fd`, placed at byte `dst` of the blob.  `mapped` is the same range in the mapping.
+struct FilePiece {
+    int fd = -1;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    uint64_t dst = 0;
+    const uint8_t* mapped = nullptr;
+};
+
 /// Where one routed expert's bytes come from.
 ///
 /// The interface lets a test supply an in-memory source without a multi-GB artifact; the implementations are the
@@ -171,6 +181,13 @@ public:
     /// `offset` of the open file `fd`, so they can be read with pread.  False by default.
     virtual bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
         (void) layer; (void) expert; (void) fd; (void) offset; return false;
+    }
+
+    /// Whether the file holds `blob(layer, expert)` in pieces rather than one range (EXL3): fills `out` with its three
+    /// roles and returns 3; 0 otherwise.  Unlike blob(), the ranges name the file and not a staging slot, so a batch
+    /// of them can be read after later blob() calls.
+    virtual int file_pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const {
+        (void) layer; (void) expert; (void) out; return 0;
     }
 
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
@@ -389,6 +406,7 @@ public:
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
+    int file_pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     uint64_t places_generation() const override { return places_gen_; }
     bool pcie_layer(int64_t layer) const override;
@@ -404,6 +422,22 @@ private:
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// The EXL3 blob's three roles as file ranges, in blob order (3 of them), or 0 for a contiguous blob or an index out
+    /// of range.  The roles lie one after another in the blob; the bytes after them are its padding (under 256 B).
+    int pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const;
+    /// The EXL3 blobs are assembled into a pool of blob-sized slots: `blob()` returns the slot that holds the (layer,
+    /// expert) blob.  A slot is reused only once `kStageAge` generations have passed since its blob was last asked for
+    /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
+    /// the next two.  A caller that keeps a layer's pointers uses them within that window (the CPU jobs of a layer end
+    /// at its combine); a batch that spans layers reads the file ranges (file_pieces) instead.
+    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; };
+    static constexpr uint64_t kStageAge = 3;
+    std::vector<StageSlot> stage_;
+    std::unordered_map<int64_t, size_t> stage_of_;   ///< (layer, expert) -> the slot holding its blob
+    int64_t stage_layer_ = -1;
+    uint64_t stage_gen_ = 0;                         ///< advances at each layer change of `blob()`
+    uint64_t stage_bytes_ = 0;                       ///< the largest blob
+    const uint8_t* staged_blob(int64_t layer, int64_t expert);
     // ---- EXL3 packs (expert layout v8): the experts stay in the checkpoint's safetensors files, read in place.
     // Maps every file the layout's index names; a blob is then its three roles' ranges, one after another, and
     // there is no contiguous blob in any file (mapped_blob stays null).  Linux only, like the packs.
