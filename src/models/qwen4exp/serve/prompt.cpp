@@ -73,12 +73,24 @@ bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
-    for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
-        if (assign) runtime_.host_res[(size_t) i] = slot;
+    // each layer's lent experts produced together (a file-backed source reads them side by side), then queued
+    const int64_t NE = runtime_.g.n_expert;
+    std::vector<int32_t> ids;
+    std::vector<const uint8_t*> blobs;
+    for (size_t a = 0; a < p.lent.size();) {
+        const int64_t l = p.lent[a].first / NE;
+        size_t b = a;
+        ids.clear();
+        while (b < p.lent.size() && p.lent[b].first / NE == l) ids.push_back((int32_t) (p.lent[b++].first % NE));
+        blobs.assign(ids.size(), nullptr);
+        if (!runtime_.srcp->layer_blobs(l, ids.data(), (int) ids.size(), blobs.data())) return false;
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l);
+        for (size_t q = a; q < b; ++q) {
+            const auto& [i, slot] = p.lent[q];
+            if (!p.cache->fill_slot_queued(slot, blobs[q - a], e, nb)) return false;
+            if (assign) runtime_.host_res[(size_t) i] = slot;
+        }
+        a = b;
     }
     return true;
 }
