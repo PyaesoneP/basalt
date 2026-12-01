@@ -1,9 +1,10 @@
 // src/kernels/cpu/exl3_expert.cpp - EXL3 routed experts in the CPU pool (include/basalt/kernels/cpu/exl3_expert.hpp).
 #include "basalt/kernels/cpu/exl3_expert.hpp"
 
+#include "basalt/log.hpp"
+
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <vector>
 
@@ -87,11 +88,11 @@ void exl3_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 #else
 bool exl3_cpu_available() noexcept { return false; }
 void exl3_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    std::fprintf(stderr, "EXL3 experts: this engine was built without BASALT_EXL3\n");
+    basalt::log::error("basalt", "EXL3 experts: this engine was built without BASALT_EXL3");
     std::abort();
 }
 void exl3_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    std::fprintf(stderr, "EXL3 experts: this engine was built without BASALT_EXL3\n");
+    basalt::log::error("basalt", "EXL3 experts: this engine was built without BASALT_EXL3");
     std::abort();
 }
 #endif
