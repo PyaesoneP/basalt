@@ -13,9 +13,12 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <vector>
 #include <stdexcept>
 #include "basalt/log.hpp"
@@ -103,7 +106,58 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 };
+enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
+
+static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_EXL3_MAX, "row buffers too small");
+
+namespace {
+// the mul1 codebook, one fp16 FMA rounded once (exllamav3 decode_3inst<2>; tools/exl3_ref.py mul1_table): all 65536 states
+const float* exl3_mul1_table() {
+    static const std::vector<float> t = [] {
+        std::vector<float> v(65536);
+        const double kinv = f32_from_f16(0x1eee), kbias = f32_from_f16(0xc931);
+        for (uint32_t st = 0; st < 65536; ++st) {
+            const uint32_t x = st * 0x83DCD12Du;
+            const double h = 1024.0 + (double) ((x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24));
+            const double exact = h * kinv + kbias;   // exact in double; rounded once to fp16 below
+            uint16_t c = f16_from_f32((float) exact);
+            // (the float step can round to an fp16 tie; pick the nearest of c and its neighbours, ties to even)
+            double best = std::fabs(exact - f32_from_f16(c));
+            for (int d : {-1, 1}) {
+                const uint16_t n = (uint16_t) (c + d);
+                const double e = std::fabs(exact - f32_from_f16(n));
+                if (e < best || (e == best && (n & 1) == 0)) { best = e; c = n; }
+            }
+            v[st] = f32_from_f16(c);
+        }
+        return v;
+    }();
+    return t.data();
+}
+// one ring of 160 K-bit steps (exllamav3 modules/quant/exl3_lib/ngram_codec.py unpack_rows): word 0 the fp16 scale, then
+// the stream - bits [i K, (i + 1) K) are the low K bits of step i's state, its higher bits the preceding steps' (mod 160)
+void exl3_ngram_row(const uint8_t* row, int K, const float* bias, float* out160) {
+    uint16_t w[1 + PLE_HEAD_DIM / 2];
+    const int words = PLE_HEAD_DIM * K / 16;
+    std::memcpy(w, row, (size_t) (1 + words) * 2);
+    const float scale = f32_from_f16(w[0]);
+    const uint16_t* st = w + 1;
+    uint32_t sym[PLE_HEAD_DIM];
+    const uint32_t mask = (1u << K) - 1u;
+    for (int i = 0; i < PLE_HEAD_DIM; ++i) {
+        const int bit = i * K, wi = bit >> 4;
+        const uint32_t win = (uint32_t) st[wi] | ((uint32_t) st[(wi + 1) % words] << 16);
+        sym[i] = (win >> (bit & 15)) & mask;
+    }
+    const float* cb = exl3_mul1_table();
+    const int span = (15 + K) / K;
+    for (int i = 0; i < PLE_HEAD_DIM; ++i) {
+        uint32_t state = 0;
+        for (int j = 0; j < span; ++j) state |= sym[(i - j + PLE_HEAD_DIM) % PLE_HEAD_DIM] << (j * K);
+        out160[i] = cb[state & 0xFFFFu] * scale + bias[i];
+    }
+}
+}  // namespace
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
@@ -130,28 +184,38 @@ struct PleTable::Impl {
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    void decode(const uint8_t* row, float* out160) const {
+    // EXL3 (open_exl3): bits per step, each head's bias and first row
+    int exl3_k = 0;
+    float exl3_bias[PLE_N_HEADS][PLE_HEAD_DIM] = {};
+    uint64_t exl3_head0[PLE_N_HEADS] = {};
+    void decode(const uint8_t* raw, float* out160, uint32_t row) const {
+        if (fmt == PleFormat::EXL3) {
+            int h = PLE_N_HEADS - 1;
+            while (h > 0 && row < exl3_head0[h]) --h;
+            exl3_ngram_row(raw, exl3_k, exl3_bias[h], out160);
+            return;
+        }
         switch (fmt) {
         case PleFormat::Q5_0:
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_0(raw + (size_t) b * 22, out160 + b * 32);
             break;
         case PleFormat::Q5_1:
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_1(row + (size_t) b * 24, out160 + b * 32);
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_1(raw + (size_t) b * 24, out160 + b * 32);
             break;
         case PleFormat::Q8_0:
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q8_0(row + (size_t) b * 34, out160 + b * 32);
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q8_0(raw + (size_t) b * 34, out160 + b * 32);
             break;
         case PleFormat::BF16:
             for (int j = 0; j < PLE_HEAD_DIM; ++j) {
                 uint16_t u;
-                std::memcpy(&u, row + 2 * (size_t) j, 2);
+                std::memcpy(&u, raw + 2 * (size_t) j, 2);
                 const uint32_t w = (uint32_t) u << 16;
                 float f;
                 std::memcpy(&f, &w, 4);
                 out160[j] = f;
             }
             break;
-        default: iq4nl_dequant_row(row, out160); break;
+        default: iq4nl_dequant_row(raw, out160); break;
         }
     }
 };
@@ -165,6 +229,19 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
     close();
+    // An EXL3 n-gram index is a text file whose first line names it; a .basalt model pack starts with the container
+    // magic, so the content decides (both use .basalt as an extension).
+    {
+        std::ifstream in(gguf_path, std::ios::binary);
+        char head[19];
+        if (in.read(head, sizeof head) && std::memcmp(head, "basalt exl3 ngram v", sizeof head) == 0) {
+            in.clear();
+            in.seekg(0);
+            std::stringstream text;
+            text << in.rdbuf();
+            return open_exl3(text.str(), gguf_path, err, io);
+        }
+    }
     try {
         impl_->file = new GgufFile(gguf_path);
     } catch (const std::exception& e) {
@@ -270,6 +347,74 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
+// turboderp's n-gram table in place (tools/exl3_pack.py ngram wrote the text: the safetensors file, its rows' offset
+// and size, the bias and head offsets).  Direct reads only: the rows come through PleReader as any table's.
+bool PleTable::open_exl3(const std::string& index_text, const std::string& source, std::string& err,
+                         const PleIoOptions& io) {
+    close();
+    std::istringstream in(index_text);
+    std::string line, file;
+    uint64_t size = 0, rows = 0, table_off = 0, bias_off = 0, head[PLE_N_HEADS] = {};
+    int K = 0, rb = 0, version = 0;
+    while (std::getline(in, line)) {
+        if (line.rfind("basalt exl3 ngram v", 0) == 0) {
+            version = std::atoi(line.c_str() + 19);
+            continue;
+        }
+        std::istringstream is(line);
+        std::string key;
+        if (!(is >> key)) continue;
+        if (key == "path") std::getline(is >> std::ws, file);
+        else if (key == "size") is >> size;
+        else if (key == "K") is >> K;
+        else if (key == "rows") is >> rows;
+        else if (key == "row_bytes") is >> rb;
+        else if (key == "table_offset") is >> table_off;
+        else if (key == "bias_offset") is >> bias_off;
+        else if (key == "head_offsets") for (auto& h : head) is >> h;
+    }
+    const PleConsts c = ple_artifact_consts();
+    bool heads_ok = true;
+    for (int h = 0; h < PLE_N_HEADS; ++h) heads_ok = heads_ok && head[h] == c.offset[h];
+    if (version != 1 || file.empty() || K < 1 || K > 8 || rb != 2 + PLE_HEAD_DIM * K / 8 || rows != PLE_TABLE_ROWS || !heads_ok) {
+        err = source + ": not an EXL3 n-gram index this engine reads (version 1, K 1..8, the model's 320001536 "
+                        "rows and head offsets)";
+        return false;
+    }
+    if (io.mode != PleIo::Direct) {
+        err = "the EXL3 n-gram table is read with --ple-io direct only";
+        return false;
+    }
+    std::ifstream f(file, std::ios::binary | std::ios::ate);
+    if (!f || (uint64_t) f.tellg() != size || table_off + rows * (uint64_t) rb > size) {
+        err = source + ": " + file + " is missing or not the file the index was made from";
+        return false;
+    }
+    std::vector<uint16_t> bias((size_t) PLE_N_HEADS * PLE_HEAD_DIM);
+    f.seekg((std::streamoff) bias_off);
+    if (!f.read((char*) bias.data(), (std::streamsize) (bias.size() * 2))) {
+        err = source + ": cannot read the head bias";
+        return false;
+    }
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+        impl_->exl3_head0[h] = head[h];
+        for (int j = 0; j < PLE_HEAD_DIM; ++j)
+            impl_->exl3_bias[h][j] = f32_from_f16(bias[(size_t) h * PLE_HEAD_DIM + j]);
+    }
+    impl_->fmt = PleFormat::EXL3;
+    impl_->exl3_k = K;
+    impl_->rb = (uint32_t) rb;
+    impl_->n_rows = rows;
+    if (!impl_->reader.open(file, table_off, rows, io.max_inflight, io.cache_rows, err, impl_->rb)) {
+        close();
+        return false;
+    }
+    impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+    impl_->mode = PleIo::Direct;
+    basalt::log::info("basalt", "n-gram table: EXL3 (K %d, %d-byte rows) read in place from %s", K, rb, file.c_str());
+    return true;
+}
+
 void PleTable::wait_prefetches() {
     basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
     size_t n = 0;
@@ -318,12 +463,16 @@ void PleTable::close() {
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = PleFormat::IQ4_NL;
+    impl_->exl3_k = 0;
+    std::memset(impl_->exl3_bias, 0, sizeof impl_->exl3_bias);
+    std::memset(impl_->exl3_head0, 0, sizeof impl_->exl3_head0);
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 const char* PleTable::format() const {
-    return impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
+    return impl_->fmt == PleFormat::EXL3 ? "EXL3"
+           : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
            : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
@@ -340,7 +489,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
             return;
         }
-        impl_->decode(raw, out160);
+        impl_->decode(raw, out160, row);
         impl_->bytes_read += impl_->rb;
         return;
     }
@@ -348,7 +497,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
         return;
     }
-    impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
+    impl_->decode(impl_->data + (size_t) row * impl_->rb, out160, row);
     impl_->bytes_read += impl_->rb;
 }
 
@@ -382,7 +531,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(t, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
-            impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+            impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM, impl_->rows[h]);
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
@@ -397,7 +546,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+        for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM, rows[i]);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -453,7 +602,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         if (!ok) return false;
         for (size_t t = 0; t < n_tokens; ++t)
             for (int h = 0; h < PLE_N_HEADS; ++h)
-                impl_->decode(impl_->prefetch_raw[t] + (size_t) h * impl_->rb, out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                impl_->decode(impl_->prefetch_raw[t] + (size_t) h * impl_->rb, out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM,
+                              rows[t * PLE_N_HEADS + (size_t) h]);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

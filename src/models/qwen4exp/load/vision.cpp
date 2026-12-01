@@ -37,7 +37,15 @@ int vision(Context& context) {
             pio.keepalive_window_s = 60.0;
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.model, err, pio)) {
+        if (!context.srcs->ngram_idx.empty()) {
+            // An EXL3 pack's n-gram table lives in the checkpoint's safetensors, not in the `gguf` section: the
+            // `ngram.idx` section names the file, its rows' offset and the head bias (PleTable::open_exl3).
+            std::vector<uint8_t> idx;
+            if (!basalt::core::read_range(context.srcs->ngram_idx, idx, err) ||
+                !ple_table.open_exl3(std::string(idx.begin(), idx.end()), "ngram.idx", err, pio)) {
+                return fatal_start_error(err);
+            }
+        } else if (!ple_table.open(o.model, err, pio)) {
             return fatal_start_error(err);
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {

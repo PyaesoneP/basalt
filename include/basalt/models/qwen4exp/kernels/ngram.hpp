@@ -6,8 +6,9 @@
 //     with 64-bit multiply/xor and no tensor op at all.  The source computes it on the host
 //     because "ggml has no int64 and no xor".
 //   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL in the official pack (a standalone table
-//     may also be Q5_0, Q5_1, Q8_0 or BF16) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
-//     read straight from the source GGUF section of the model file.
+//     may also be Q5_0, Q5_1, Q8_0 or BF16), or turboderp's EXL3 n-gram table read in place from its safetensors
+//     (`open_exl3`), and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is read straight from the
+//     source GGUF section of the model file.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
 // properties has a rival reading that produces a valid index in range:
@@ -49,6 +50,11 @@ inline constexpr int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // 110
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;       // 120: a Q5_1 row
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // 170: a Q8_0 row
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;                // 320: a BF16 row
+// EXL3 (turboderp's `exl3_ngram_trellis`, read in place from `ngram_embedding.safetensors` through the index
+// tools/exl3_pack.py ngram writes): an FP16 scale and a tail-biting trellis of 160 K-bit steps, K <= 8, so a row is at
+// most 2 + 160 bytes.  The values come from the mul1 codebook and the row's hash head adds its bias, which is why
+// `PleTable::decode` (not a format table) turns this row into floats.
+inline constexpr int PLE_ROW_BYTES_EXL3_MAX = 2 + PLE_HEAD_DIM;           // 162: an EXL3 n-gram row
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
 
 /// The artifact's own hash constants, transcribed from the GGUF metadata:
@@ -170,13 +176,20 @@ public:
     /// is 192 bytes.  Reading at 0 would silently decode the header plus 192 bytes of shifted rows - still
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
+    ///
+    /// A standalone EXL3 n-gram index (`<ngram_embedding.safetensors>.basalt`) is accepted here too: its first line
+    /// names it, and `open_exl3` below reads the table in place.
     bool open(const std::string& gguf_path, std::string& err);
+    /// Opens turboderp's EXL3 n-gram table from its index text (`ngram.idx` in a pack, or a standalone index file;
+    /// tools/exl3_pack.py ngram writes it).  `source` names the text in error messages ("ngram.idx" or the index's
+    /// path).  Direct reads only: the rows come through PleReader as any table's.
+    bool open_exl3(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
     uint64_t rows() const;
-    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0" or "BF16".
+    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
