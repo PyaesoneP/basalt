@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -375,7 +376,10 @@ void FileExpertSource::close() {
     file_off_ = 0;
     layer_offsets_.clear();
     layer_blob_bytes_.clear();
-    for (ExtMap& m : ext_maps_) platform::close_fd(m.fd);
+    for (ExtMap& m : ext_maps_) {
+        platform::close_fd(m.fd);
+        if (m.direct >= 0) platform::close_fd(m.direct);
+    }
     ext_maps_.clear();   // the views unmap with them
     reads_ = 0;
 }
@@ -407,6 +411,7 @@ bool FileExpertSource::open_extents(std::string& err) {
         m.view = std::move(*view);
         m.fd = platform::open_fd_utf8(path);
         if (m.fd < 0) { err = "FileExpertSource: cannot open " + path; return false; }
+        m.direct = platform::open_unbuffered(path);   // -1 where the file system refuses it: the span reads buffered
         ext_maps_.push_back(std::move(m));
     }
     for (int64_t l = 0; l < n_layers_; ++l) {
@@ -458,7 +463,7 @@ int FileExpertSource::pieces(int64_t layer, int64_t expert, FilePiece (&out)[3])
         if (i >= lay.role_n.size()) return 0;
         const uint64_t off = lay.ext_off[k] + lay.role_at[i], bytes = lay.role_n[i];
         if (off > m.bytes || bytes > m.bytes - off) return 0;
-        out[r] = FilePiece{m.fd, off, bytes, at, m.base + (size_t) off};
+        out[r] = FilePiece{m.fd, off, bytes, at, m.base + (size_t) off, m.direct};
         at += bytes;
     }
     return 3;
@@ -522,6 +527,51 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     stage_of_[key] = pick;
     file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
     return s.data;
+}
+
+namespace {
+// One thread's span buffer.  The stager's reader threads each keep one, so their span reads run side by side.
+struct SpanBuffer {
+    uint8_t* data = nullptr;
+    uint64_t cap = 0;
+    ~SpanBuffer() { basalt::platform::free_aligned(data); }
+};
+}  // namespace
+
+bool read_file_pieces(const FilePiece* parts, int n, uint8_t* dst) {
+    if (parts == nullptr || n <= 0 || dst == nullptr) return false;
+    uint64_t lo = ~0ull, hi = 0;
+    for (int p = 0; p < n; ++p) {
+        lo = std::min(lo, parts[p].offset);
+        hi = std::max(hi, parts[p].offset + parts[p].bytes);
+    }
+    // the span, rounded out to whole blocks for an unbuffered read
+    const uint64_t alo = lo & ~4095ull, ahi = (hi + 4095ull) & ~4095ull;
+    thread_local SpanBuffer span;
+    if (span.cap < ahi - alo) {
+        basalt::platform::free_aligned(span.data);
+        span.data = (uint8_t*) basalt::platform::alloc_aligned((size_t) (ahi - alo), 4096);
+        span.cap = span.data != nullptr ? ahi - alo : 0;
+    }
+    bool ok = span.data != nullptr;
+    if (ok) {
+        const int fd = parts[0].direct >= 0 ? parts[0].direct : parts[0].fd;
+        // a file that ends inside the span gives a short read; the roles are whole once what they lie in is read
+        uint64_t done = 0;
+        while (done < ahi - alo) {
+            const int64_t got = basalt::platform::pread(fd, span.data + done, (size_t) (ahi - alo - done), alo + done);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            done += (uint64_t) got;
+        }
+        ok = done >= hi - alo;
+    }
+    for (int p = 0; p < n; ++p) {
+        const FilePiece& x = parts[p];
+        if (ok) std::memcpy(dst + x.dst, span.data + (x.offset - alo), (size_t) x.bytes);
+        else std::memcpy(dst + x.dst, x.mapped, (size_t) x.bytes);   // the mapping, when the read failed
+    }
+    return ok;
 }
 
 bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,

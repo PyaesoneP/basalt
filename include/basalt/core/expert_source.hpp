@@ -123,14 +123,21 @@ struct ExpertFiles {
 };
 
 /// One range of a blob that the model file holds in pieces (EXL3: each role is a range of a checkpoint file): `bytes` at
-/// `offset` of the open file `fd`, placed at byte `dst` of the blob.  `mapped` is the same range in the mapping.
+/// `offset` of the open file `fd`, placed at byte `dst` of the blob.  `mapped` is the same range in the mapping, and
+/// `direct` is an unbuffered descriptor of that file (-1 when the file system refuses one).
 struct FilePiece {
     int fd = -1;
     uint64_t offset = 0;
     uint64_t bytes = 0;
     uint64_t dst = 0;
     const uint8_t* mapped = nullptr;
+    int direct = -1;
 };
+
+/// Reads the pieces of one blob (`n` ranges of one file) into `dst`.  The pieces are read as one span of the file: one
+/// unbuffered read where `direct` is open, through a per-thread aligned buffer, and each piece is copied from it.  A
+/// span the read cannot complete is copied from the mapping instead, and the call returns false.
+bool read_file_pieces(const FilePiece* parts, int n, uint8_t* dst);
 
 /// Where one routed expert's bytes come from.
 ///
@@ -447,6 +454,7 @@ private:
     struct ExtMap {
         platform::MappedFile view;
         int fd = -1;
+        int direct = -1;   ///< an unbuffered descriptor of the same file, or -1
         const uint8_t* base = nullptr;
         uint64_t bytes = 0;
     };

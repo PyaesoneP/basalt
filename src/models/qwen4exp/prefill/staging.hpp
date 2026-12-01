@@ -38,8 +38,8 @@ struct Stager {
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
     // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`.  An EXL3 blob is `np` ranges of the checkpoint files (`parts`), each read into its place of
-    // the buffer: the job then keeps no pointer into the source's staging slots, so it can wait for its turn.
+    // are copied from `src`.  An EXL3 blob is `np` ranges of the checkpoint files (`parts`), read as one span into its
+    // place of the buffer: the job then keeps no pointer into the source's staging slots, so it can wait for its turn.
     struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; int np = 0; core::FilePiece parts[3]; };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
@@ -118,12 +118,8 @@ struct Stager {
                 // was a ring entry the routing skipped (an event never recorded returns at once)
                 cudaEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
-                if (jb.np > 0) {
-                    for (int p = 0; p < jb.np; ++p) {
-                        const core::FilePiece& x = jb.parts[p];
-                        if (!read_range(x.fd, x.offset, (size_t) x.bytes, buf[b] + x.dst))
-                            std::memcpy(buf[b] + x.dst, x.mapped, (size_t) x.bytes);   // the mapping as the fallback
-                    }
+                if (jb.np > 0) {   // an EXL3 blob: its roles, read as one span of the file (the mapping when that fails)
+                    core::read_file_pieces(jb.parts, jb.np, buf[b]);
                 } else if (jb.fd >= 0) {
                     if (!read_range(jb.fd, jb.off, jb.bytes, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
                 } else {

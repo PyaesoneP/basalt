@@ -241,6 +241,16 @@ void test_exl3_in_place() {
     require(source.copy_blob(1, 2, buf.data()) && buf[0] == 'g' && buf[rb] == 'u' && buf[2 * rb] == 'd',
             "the last in-place expert's blob is wrong");
     require(!source.copy_blob(0, experts, buf.data()), "an out-of-range in-place copy was accepted");
+    // the roles read as one span of the file give the blob the mapping gives, for every expert
+    for (int64_t l = 0; l < layers; ++l)
+        for (int64_t e = 0; e < experts; ++e) {
+            FilePiece roles[3];
+            require(source.file_pieces(l, e, roles) == 3, "an in-place blob lost its roles");
+            std::vector<uint8_t> spanned(blob, 0xee), mapped(blob, 0xee);
+            require(read_file_pieces(roles, 3, spanned.data()) && source.copy_blob(l, e, mapped.data()) &&
+                        spanned == mapped,
+                    "the span read of an in-place blob is not the mapped blob");
+        }
     source.close();
 
     // A shard that moved since the pack: the table refuses it, by name.
