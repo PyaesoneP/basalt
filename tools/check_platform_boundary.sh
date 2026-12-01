@@ -28,7 +28,7 @@ while IFS=: read -r path count; do
     status=1
   fi
 done < <(git grep -cE "${pattern}" -- src include tools tests \
-           ':!src/platform' ':!include/basalt/platform' ':!tests/platform' ':!src/kernels/cpu/ggml' ':!*stb_image.h' \
+           ':!src/platform' ':!include/basalt/platform' ':!tests/platform' ':!src/kernels/cpu/ggml' ':!src/kernels/vendor' ':!*stb_image.h' \
            ':!*.py' ':!tools/check_platform_boundary.sh' ':!tools/platform_boundary.allow' || true)
 
 for path in "${!allowed[@]}"; do
