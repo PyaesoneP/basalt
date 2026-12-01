@@ -22,17 +22,20 @@ int weights(Context& context) {
     uint64_t model_bytes = 0, expert_total_bytes = 0, cuda0_fixed_bytes = 0;   // the latter: all but the cache fill
     for (int64_t l = 0; l < g.n_layers; ++l)
         expert_total_bytes += (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l);
-    // The default expert mode copies every expert into RAM and keeps it there, so a machine that cannot hold them
-    // would swap until it froze.  Refuse before anything is allocated.  (A shared arena may already be in RAM.)
+    // The default expert mode copies every expert into RAM and keeps it there, so a machine that cannot hold them would
+    // swap until it froze.  When they do not fit, the experts are read from the file instead (the file tier, as
+    // --mmap-experts), and with an expert profile the RAM takes the hottest that fit beside the GPU cache.  (A shared
+    // arena may already be in RAM.)
     if (!o.mmap_experts && o.shared_expert_arena.empty()) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         if (known && expert_total_bytes > budget) {
-            basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB is available; use "
-                                 "--resident-experts or --mmap-experts",
+            basalt::log::info("basalt generate", "the experts need %.1f GiB of RAM, %.1f GiB is available: reading them "
+                                 "from the file, like --mmap-experts",
                          (double) expert_total_bytes / 1073741824.0,
                          (double) basalt::platform::available_memory() / 1073741824.0);
-            return 1;
+            o.mmap_experts = true;
+            if (!o.expert_profile.empty()) o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         }
     }
     uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
