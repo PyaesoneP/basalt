@@ -56,8 +56,8 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --check
 
 ## Flash-Next EXL3 pack
 
-From turboderp's EXL3 checkpoint (`quantization_config.quant_method` `exl3`, `mul1` codebook), with a base pack for the drafter,
-the vision tower and the tokenizer:
+From turboderp's EXL3 checkpoint (`quantization_config.quant_method` `exl3`, `mul1` codebook), with a base pack for the vision
+tower and the tokenizer:
 
 ```sh
 python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint Qwen3.8-Flash-Next-exl3 \
@@ -75,6 +75,10 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --check
 - **Rounding:** `--compat-bf16` is required. The indexer's fused projection is decoded to BF16, and an F16 tensor the engine reads
   as BF16 (the router, the hyper-connections, the GDN a and b rows) is rounded to nearest-even. `meta.conversions` records each one.
 
-The pack names the checkpoint's files by absolute path, so the checkpoint stays where it is. The experts are copied into the
-resident expert arena at start, so the start needs RAM for all of them (about 71 GiB for Flash-Next). `--mmap-experts` is refused
-for these packs.
+The pack names the checkpoint's files by absolute path, so the checkpoint stays where it is. A start whose experts fit in RAM
+copies them into the resident expert arena, as other packs do. Otherwise, and with `--mmap-experts`, each expert is read from
+those files as it is used: a blob is assembled from its three ranges. With an expert profile, the RAM takes the hottest experts
+that fit beside the GPU cache.
+
+The experts run in verify windows, so `--spec` defaults to 8 and must be 2 or more. The engine loads no drafter from this pack:
+its draft head is cut from the output head's rows, which an EXL3 head does not have.
