@@ -383,10 +383,6 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 }
 
 bool FileExpertSource::open_extents(std::string& err) {
-#if defined(_WIN32)
-    err = "FileExpertSource: EXL3 experts in place are Linux-only for now";
-    return false;
-#else
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.extents() || lay.role_n.size() != (size_t) (3 * n_layers_) ||
         lay.ext_off.size() != (size_t) ((int64_t) n_layers_ * n_expert_)) {
@@ -427,7 +423,6 @@ bool FileExpertSource::open_extents(std::string& err) {
     basalt::log::info("basalt generate", "EXL3 experts read in place from %zu safetensors files (experts.idx)",
                       lay.ext_paths.size());
     return true;
-#endif
 }
 
 const uint8_t* FileExpertSource::ext_role(int64_t layer, int64_t expert, int r, uint64_t& bytes) const {
@@ -1690,11 +1685,6 @@ ArenaExpertSource::~ArenaExpertSource() { close(); }
 // after another, the blob the layout describes.  The caller checked the index (expert_layout_load_index opened
 // the files and verified their sizes).
 bool load_experts_extents(uint8_t* dst, const basalt::kernels::cpu::ExpertLayout& lay, int threads, std::string& err) {
-#if defined(_WIN32)
-    err = "EXL3 experts in place are Linux-only for now";
-    (void) dst, (void) lay, (void) threads;
-    return false;
-#else
     if (lay.ext_off.size() != (size_t) (lay.n_layers * lay.n_expert)) {   // the expert_layout_load_index guard
         err = "the EXL3 expert regions are not loaded (the pack's experts.idx)";
         return false;
@@ -1745,7 +1735,6 @@ bool load_experts_extents(uint8_t* dst, const basalt::kernels::cpu::ExpertLayout
     for (int f : fds) basalt::platform::close_fd(f);
     if (bad) err = "a short read of an EXL3 expert region";
     return !bad;
-#endif
 }
 
 bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int64_t n_expert, int threads,

@@ -154,7 +154,6 @@ void test_native_variable_layout() {
 void test_exl3_in_place() {
     using namespace basalt::core;
     using namespace basalt::kernels::cpu;
-#if defined(__linux__)   // the in-place read is Linux-only for now
     constexpr int64_t layers = 2, experts = 3;
     constexpr uint64_t rb = 256, blob = 3 * rb;   // one assembled blob per role
     TempDirectory dir;
@@ -229,9 +228,6 @@ void test_exl3_in_place() {
                 err.find("model-00002.safetensors") != std::string::npos,
             "a moved safetensors shard was accepted: " + err);
     fs::resize_file(plan[1].first, sizes[1]);
-#else
-    (void) 0;
-#endif
 }
 
 void test_complement_plan() {
