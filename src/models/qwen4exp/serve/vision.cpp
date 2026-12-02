@@ -225,21 +225,19 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     }
     vis_enc.detach();
     const auto t_enc = Clock::now();
-    // the slots get their experts back from RAM, in the same slots, then the table goes up again
-    for (const auto& [i, slot] : p.lent) {
-        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
+    // the slots get their experts back, in the same slots, then the table goes up again
+    {
+        std::vector<int32_t> experts(p.lent.size()), slots(p.lent.size());
+        for (size_t q = 0; q < p.lent.size(); ++q) {
+            experts[q] = p.lent[q].first;
+            slots[q] = p.lent[q].second;
+        }
+        if (!p.sp->fill_slots(experts.data(), slots.data(), experts.size(), *p.cache, e)) {
             basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
             reply_err("refilling the expert cache failed: " + e, true);
             return;
         }
-        host_res[(size_t) i] = slot;
-    }
-    if (!p.cache->sync_queued(e)) {
-        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-        reply_err("refilling the expert cache failed: " + e, true);
-        return;
+        for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
     }
     const int64_t n_lent = (int64_t) p.lent.size();
     p.lent.clear();

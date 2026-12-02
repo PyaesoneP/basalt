@@ -71,6 +71,11 @@ public:
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0);
 
+    /// Copies the experts `experts[i]` (layer * n_expert + expert) into `cache`'s slots `slots[i]`: the ones held
+    /// page-locked straight from RAM, the others through the stager (read side by side, from the model file where they
+    /// live there).  Returns once every copy is done.  The stream must be idle (between prompts).
+    bool fill_slots(const int32_t* experts, const int32_t* slots, size_t n, core::ExpertCache& cache, std::string& err);
+
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
