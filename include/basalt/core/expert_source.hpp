@@ -153,12 +153,10 @@ public:
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
-    /// `blob()` for `n` distinct experts of one layer: out[i] = blob(layer, experts[i]), each pointer valid as long as
-    /// one `blob()` result of that layer.  A source that reads its blobs from a file reads them side by side.  False
-    /// when any of them cannot be produced (its out[i] is null).
-    bool layer_blobs(int64_t layer, const int32_t* experts, int n, const uint8_t** out);
-    /// layer_blobs() with the reads left running: out[i] is final at once, and when `pending[i]` is set its bytes are
-    /// there only once blob_wait(i) has returned.  Every pending blob is waited for before the next call.
+    /// `blob()` for `n` distinct experts of one layer, the reads left running: out[i] = blob(layer, experts[i]), final at
+    /// once and valid as long as one `blob()` result of that layer; when `pending[i]` is set its bytes are there only
+    /// once blob_wait(i) has returned.  A source that reads its blobs from a file reads them side by side.  Every
+    /// pending blob is waited for before the next call.  False when any of them cannot be produced (its out[i] is null).
     virtual bool layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out, bool* pending);
     /// Waits until blob i of the last layer_blobs_start() is read (at once when it was not pending).
     virtual void blob_wait(int i) { (void) i; }

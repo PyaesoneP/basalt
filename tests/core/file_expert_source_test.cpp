@@ -257,7 +257,10 @@ void test_exl3_in_place() {
         for (int64_t l = 0; l < layers; ++l) {
             const int32_t ids[experts] = {2, 0, 1};
             const uint8_t* got[experts] = {};
-            require(source.layer_blobs(l, ids, (int) experts, got), "a batch of in-place blobs failed");
+            bool pending[experts] = {};
+            require(source.layer_blobs_start(l, ids, (int) experts, got, pending), "a batch of in-place blobs failed");
+            for (int64_t i = 0; i < experts; ++i)
+                if (pending[i]) source.blob_wait((int) i);
             for (int64_t i = 0; i < experts; ++i) {
                 std::vector<uint8_t> want(blob, 0);
                 require(got[i] != nullptr && source.copy_blob(l, ids[i], want.data()) &&
@@ -271,7 +274,8 @@ void test_exl3_in_place() {
     {
         const int32_t bad[2] = {0, (int32_t) experts};
         const uint8_t* got[2] = {};
-        require(!source.layer_blobs(0, bad, 2, got) && got[0] != nullptr && got[1] == nullptr,
+        bool pending[2] = {};
+        require(!source.layer_blobs_start(0, bad, 2, got, pending) && got[0] != nullptr && got[1] == nullptr,
                 "an out-of-range expert in a batch was accepted");
     }
     source.close();

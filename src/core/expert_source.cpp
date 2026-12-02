@@ -474,14 +474,6 @@ bool ExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int 
     return ok;
 }
 
-bool ExpertSource::layer_blobs(int64_t layer, const int32_t* experts, int n, const uint8_t** out) {
-    std::vector<uint8_t> pending((size_t) n);
-    const bool ok = layer_blobs_start(layer, experts, n, out, (bool*) pending.data());
-    for (int i = 0; i < n; ++i)
-        if (pending[(size_t) i]) blob_wait(i);
-    return ok;
-}
-
 bool FileExpertSource::open_extents(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.extents() || lay.role_n.size() != (size_t) (3 * n_layers_) ||
