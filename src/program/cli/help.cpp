@@ -229,6 +229,8 @@ void usage() {
                  "                       docs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\n"
                  "                       The copy leaves --ram-reserve-mib free beside what the engine takes after it,\n"
                  "                       and the OS file cache's floor while some experts stay in the file.\n"
+                 "  --direct-cache-gib N  EXL3 packs: keep N GiB of RAM as an LRU cache of SSD experts, read unbuffered (no OS file\n"
+                 "                       cache, repeat experts are served in place; the tier's RAM floor for the file cache is dropped)\n"
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
                  "                       auto when not set: what fits);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"

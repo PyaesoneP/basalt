@@ -451,10 +451,27 @@ private:
     /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
     /// the next two.  A caller that keeps a layer's pointers uses them within that window (the CPU jobs of a layer end
     /// at its combine); a batch that spans layers reads the file ranges (file_pieces) instead.
-    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; };
+    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; int prev = -1, next = -1; };
+    // ---- the application cache (BASALT_DIRECT_CACHE_GIB): every slot of one arena, an LRU list (head: newest), misses
+    // read unbuffered.  stage_claim picks the oldest slot no blob is needed from any more.
+    uint8_t* direct_arena_ = nullptr;
+    std::vector<StageSlot> direct_slots_;
+    std::unordered_map<int64_t, size_t> direct_of_;
+    int64_t direct_layer_ = -1;
+    uint64_t direct_gen_ = 0;
+    StageSlot* direct_claim(int64_t layer, int64_t expert, bool& fill);
+    int lru_head_ = -1, lru_tail_ = -1;
+    uint64_t direct_hits_ = 0, direct_misses_ = 0, direct_blob_hits_ = 0, direct_blob_reads_ = 0;
+    void lru_unlink(int i);
+    void lru_push_front(int i);
+    bool direct_on() const { return direct_arena_ != nullptr; }
+    std::vector<std::pair<int64_t, size_t>> verify_pending_;   ///< (key, slot) filled by the last batch, checked after it (BASALT_DIRECT_VERIFY)
+    uint64_t verify_ok_ = 0, verify_bad_ = 0;
+    void direct_init();
     static constexpr uint64_t kStageAge = 3;
     /// The reader threads of layer_blobs_start().
     static constexpr int kRoleReaders = 8;
+    static constexpr int kDirectChunks = 3;   ///< unbuffered chunks one expert's span is read in
     std::vector<StageSlot> stage_;
     std::unordered_map<int64_t, size_t> stage_of_;   ///< (layer, expert) -> the slot holding its blob
     int64_t stage_layer_ = -1;

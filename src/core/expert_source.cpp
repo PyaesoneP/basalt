@@ -192,7 +192,46 @@ struct FileExpertSource::RoleReaders {
         FilePiece p;
         uint8_t* dst = nullptr;
         int blob = 0;
+        // direct form (the application cache): one aligned chunk [ca, cb) of the expert's span, read unbuffered and
+        // scattered into the blob's three roles
+        bool chunk = false;
+        uint64_t ca = 0, cb = 0;
+        FilePiece pc[3];
     };
+    struct ChunkBuf {
+        uint8_t* data = nullptr;
+        uint64_t cap = 0;
+        ~ChunkBuf() { basalt::platform::free_aligned(data); }
+    };
+    static inline std::atomic<uint64_t> chunks_ok{0}, chunks_fallback{0};
+    static void read_chunk(const Task& t) {
+        thread_local ChunkBuf cb;
+        const uint64_t len = t.cb - t.ca;
+        if (cb.cap < len) {
+            basalt::platform::free_aligned(cb.data);
+            cb.data = (uint8_t*) basalt::platform::alloc_aligned((size_t) len, 4096);
+            cb.cap = cb.data != nullptr ? len : 0;
+        }
+        uint64_t done = 0;
+        if (cb.data != nullptr) {
+            while (done < len) {
+                const int64_t got = basalt::platform::pread(t.p.direct, cb.data + done, (size_t) (len - done), t.ca + done);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                done += (uint64_t) got;
+            }
+        }
+        (done >= len ? chunks_ok : chunks_fallback)++;
+        if (done < len && chunks_fallback.load() <= 3)
+            basalt::log::warn("basalt", "direct chunk read short: %llu of %llu bytes at %llu (errno %d)", (unsigned long long) done,
+                              (unsigned long long) len, (unsigned long long) t.ca, errno);
+        for (const FilePiece& x : t.pc) {
+            const uint64_t s = std::max(t.ca, x.offset), e = std::min(t.cb, x.offset + x.bytes);
+            if (s >= e) continue;
+            if (cb.data != nullptr && e - t.ca <= done) std::memcpy(t.dst + x.dst + (s - x.offset), cb.data + (s - t.ca), (size_t) (e - s));
+            else std::memcpy(t.dst + x.dst + (s - x.offset), x.mapped + (s - x.offset), (size_t) (e - s));   // the mapping
+        }
+    }
     explicit RoleReaders(int n) {
         for (int i = 0; i < n; ++i) threads.emplace_back([this] { work(); });
     }
@@ -206,6 +245,7 @@ struct FileExpertSource::RoleReaders {
         for (auto& t : threads) t.join();
     }
     static void read(const Task& t) {
+        if (t.chunk) { read_chunk(t); return; }
         if (!basalt::platform::pread_all(t.p.fd, t.dst + t.p.dst, t.p.bytes, t.p.offset))
             std::memcpy(t.dst + t.p.dst, t.p.mapped, (size_t) t.p.bytes);   // the mapping, when the read fails
     }
@@ -367,6 +407,13 @@ void FileExpertSource::close() {
     for (StageSlot& s : stage_)
         if (s.data != nullptr) basalt::platform::free_aligned(s.data);
     stage_.clear();
+    if (direct_arena_ != nullptr) basalt::platform::free_aligned(direct_arena_);
+    direct_arena_ = nullptr;
+    direct_slots_.clear();
+    direct_of_.clear();
+    lru_head_ = lru_tail_ = -1;
+    direct_layer_ = -1;
+    direct_gen_ = 0;
     stage_of_.clear();
     stage_layer_ = -1;
     stage_gen_ = 0;
@@ -516,7 +563,56 @@ bool FileExpertSource::open_extents(std::string& err) {
     for (const uint64_t b : layer_blob_bytes_) stage_bytes_ = std::max(stage_bytes_, b);   // a staging slot holds any blob
     basalt::log::info("basalt generate", "EXL3 experts read in place from %zu safetensors files (experts.idx)",
                       lay.ext_paths.size());
+    direct_init();
     return true;
+}
+
+// The application cache: one arena of blob slots, an LRU over them, and no OS file cache: the files' cached pages are
+// dropped here and every read of the slots is unbuffered.
+void FileExpertSource::direct_init() {
+    const uint64_t want = basalt::core::direct_cache_bytes();
+    if (want == 0 || stage_bytes_ == 0) return;
+    for (const ExtMap& m : ext_maps_)
+        if (m.direct < 0) {
+            basalt::log::warn("basalt", "BASALT_DIRECT_CACHE_GIB: the file system refuses unbuffered reads; cache off");
+            return;
+        }
+    const uint64_t slot = (stage_bytes_ + 4095) & ~4095ull;
+    const uint64_t n = want / slot;
+    if (n < 16) return;
+    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned((size_t) (n * slot), 2u << 20);
+    if (arena == nullptr) {
+        basalt::log::warn("basalt", "BASALT_DIRECT_CACHE_GIB: %.1f GiB of RAM is not available; cache off", (double) want / 1073741824.0);
+        return;
+    }
+    std::memset(arena, 0, (size_t) (n * slot));   // commits the pages now; the padding after the roles reads as zeros
+    direct_arena_ = arena;
+    direct_slots_.assign((size_t) n, StageSlot{});
+    lru_head_ = lru_tail_ = -1;
+    for (size_t i = 0; i < direct_slots_.size(); ++i) {
+        direct_slots_[i].data = arena + i * slot;
+        lru_push_front((int) i);
+    }
+    direct_of_.reserve((size_t) n * 2);
+    for (const ExtMap& m : ext_maps_) basalt::platform::advise_dontneed(m.fd, 0, 0);
+    basalt::log::info("basalt generate", "application expert cache: %llu slots of %.2f MiB (%.2f GiB), unbuffered reads",
+                      (unsigned long long) n, (double) slot / 1048576.0, (double) (n * slot) / 1073741824.0);
+}
+
+void FileExpertSource::lru_unlink(int i) {
+    StageSlot& s = direct_slots_[(size_t) i];
+    if (s.prev >= 0) direct_slots_[(size_t) s.prev].next = s.next; else lru_head_ = s.next;
+    if (s.next >= 0) direct_slots_[(size_t) s.next].prev = s.prev; else lru_tail_ = s.prev;
+    s.prev = s.next = -1;
+}
+
+void FileExpertSource::lru_push_front(int i) {
+    StageSlot& s = direct_slots_[(size_t) i];
+    s.prev = -1;
+    s.next = lru_head_;
+    if (lru_head_ >= 0) direct_slots_[(size_t) lru_head_].prev = i;
+    lru_head_ = i;
+    if (lru_tail_ < 0) lru_tail_ = i;
 }
 
 const uint8_t* FileExpertSource::ext_role(int64_t layer, int64_t expert, int r, uint64_t& bytes) const {
@@ -610,13 +706,67 @@ FileExpertSource::StageSlot* FileExpertSource::stage_claim(int64_t layer, int64_
     return &s;
 }
 
+// The application cache's claim: a hit moves the slot to the front of the LRU; a miss takes the oldest slot no blob of
+// the last kStageAge layers is read from.  Only layer_blobs_start uses it (at most a layer's experts per generation).
+FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64_t expert, bool& fill) {
+    fill = false;
+    if (layer != direct_layer_) {
+        direct_layer_ = layer;
+        ++direct_gen_;
+    }
+    const int64_t key = layer * n_expert_ + expert;
+    const auto held = direct_of_.find(key);
+    if (held != direct_of_.end() && direct_slots_[held->second].key == key) {
+        StageSlot& h = direct_slots_[held->second];
+        h.gen = direct_gen_;
+        ++direct_hits_;
+        lru_unlink((int) held->second);
+        lru_push_front((int) held->second);
+        return &h;
+    }
+    int pick = lru_tail_;
+    while (pick >= 0 && direct_slots_[(size_t) pick].key >= 0 && direct_slots_[(size_t) pick].gen + kStageAge > direct_gen_)
+        pick = direct_slots_[(size_t) pick].prev;   // a fresh slot (no key) is free at any generation
+    if (pick < 0) return nullptr;
+    StageSlot& v = direct_slots_[(size_t) pick];
+    if (v.key >= 0) {
+        const auto old = direct_of_.find(v.key);
+        if (old != direct_of_.end() && old->second == (size_t) pick) direct_of_.erase(old);
+    }
+    v.key = key;
+    v.gen = direct_gen_;
+    direct_of_[key] = (size_t) pick;
+    lru_unlink(pick);
+    lru_push_front(pick);
+    ++direct_misses_;
+    fill = true;
+    return &v;
+}
+
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     if (role_readers_) role_readers_->finish();   // a slot of the last batch is whole when blob() returns it
+    if (direct_on()) {   // the application cache holds it: no read
+        const int64_t key = layer * n_expert_ + expert;
+        const auto h = direct_of_.find(key);
+        if (h != direct_of_.end() && direct_slots_[h->second].key == key) {
+            ++direct_blob_hits_;
+            return direct_slots_[h->second].data;
+        }
+        ++direct_blob_reads_;
+    }
     bool fill = false;
     StageSlot* s = stage_claim(layer, expert, fill);
     if (s == nullptr) return nullptr;
     if (fill) {
-        if (!copy_from_files(layer, expert, s->data)) {
+        FilePiece dp[3];
+        if (direct_on() && pieces(layer, expert, dp) == 3 && dp[0].direct >= 0 && dp[0].fd == dp[1].fd && dp[1].fd == dp[2].fd) {
+            // one unbuffered read of the span, the roles copied into blob order (no mapped pages, no OS file cache)
+            if (!read_file_pieces(dp, 3, s->data)) {
+                stage_of_.erase(s->key);
+                s->key = -1;
+                return nullptr;
+            }
+        } else if (!copy_from_files(layer, expert, s->data)) {
             stage_of_.erase(s->key);
             s->key = -1;
             return nullptr;
@@ -629,6 +779,19 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
 bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out,
                                          bool* pending) {
     if (role_readers_) role_readers_->finish();   // the last batch's slots may be reused below
+    if (!verify_pending_.empty()) {   // BASALT_DIRECT_VERIFY: each slot the last batch read against the mapped bytes
+        for (const auto& [key, slot] : verify_pending_) {
+            FilePiece vp[3];
+            if (direct_slots_[slot].key != key || pieces(key / n_expert_, key % n_expert_, vp) != 3) continue;
+            bool same = true;
+            for (const FilePiece& x : vp) same &= std::memcmp(direct_slots_[slot].data + x.dst, x.mapped, (size_t) x.bytes) == 0;
+            (same ? verify_ok_ : verify_bad_)++;
+        }
+        verify_pending_.clear();
+        if ((verify_ok_ + verify_bad_) % 500 < 8)
+            basalt::log::info("basalt", "application cache verify: %llu slots equal the file, %llu differ", (unsigned long long) verify_ok_,
+                              (unsigned long long) verify_bad_);
+    }
     if (ext_maps_.empty() || layer < 0 || layer >= n_layers_)
         return ExpertSource::layer_blobs_start(layer, experts, n, out, pending);
     if (!role_readers_) role_readers_.reset(new RoleReaders(kRoleReaders));
@@ -644,6 +807,7 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
             continue;
         }
         if (const uint8_t* r = resident_blob(layer, e)) {   // RAM: no read
+
             if (complement_offsets_[(size_t) layer * (size_t) n_expert_ + (size_t) e] != kNoComplement)
                 ram_reads_.fetch_add(1, std::memory_order_relaxed);
             out[i] = r;
@@ -651,10 +815,10 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
             continue;
         }
         bool fill = false;
-        StageSlot* s = stage_claim(layer, e, fill);
+        StageSlot* s = direct_on() ? direct_claim(layer, e, fill) : stage_claim(layer, e, fill);
         FilePiece p[3];
         if (s != nullptr && fill && pieces(layer, e, p) != 3) {
-            stage_of_.erase(s->key);
+            (direct_on() ? direct_of_ : stage_of_).erase(s->key);
             s->key = -1;
             s = nullptr;
         }
@@ -662,7 +826,32 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
             ok = false;
             continue;
         }
-        if (fill) {
+        if (fill && direct_on() && p[0].direct >= 0 && p[1].direct >= 0 && p[2].direct >= 0 &&
+            p[0].fd == p[1].fd && p[1].fd == p[2].fd) {
+            // one aligned span of the file holds the three roles: read it unbuffered in kDirectChunks parts side by
+            // side, each part scattered into the blob's role order
+            uint64_t lo = ~0ull, hi = 0;
+            for (const FilePiece& x : p) { lo = std::min(lo, x.offset); hi = std::max(hi, x.offset + x.bytes); }
+            const uint64_t alo = lo & ~4095ull, ahi = (hi + 4095ull) & ~4095ull;
+            const uint64_t per = (((ahi - alo) / kDirectChunks) + 4095ull) & ~4095ull;
+            int nchunk = 0;
+            for (uint64_t a = alo; a < ahi; a += per) {
+                RoleReaders::Task t;
+                t.p = p[0];
+                t.dst = s->data;
+                t.blob = i;
+                t.chunk = true;
+                t.ca = a;
+                t.cb = std::min(ahi, a + per);
+                t.pc[0] = p[0], t.pc[1] = p[1], t.pc[2] = p[2];
+                batch.push_back(t);
+                ++nchunk;
+            }
+            role_readers_->left_of[(size_t) i] = nchunk;
+            if (const char* v = std::getenv("BASALT_DIRECT_VERIFY"); v != nullptr && v[0] == '1') verify_pending_.emplace_back(layer * n_expert_ + e, (size_t) (s - direct_slots_.data()));
+            pending[i] = true;
+            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+        } else if (fill) {
             for (const FilePiece& x : p) batch.push_back({x, s->data, i});
             role_readers_->left_of[(size_t) i] = 3;
             pending[i] = true;
@@ -673,6 +862,11 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
         out[i] = s->data;
     }
     role_readers_->start();
+    if (direct_on() && direct_hits_ + direct_misses_ > 0 && (direct_hits_ + direct_misses_) / 9600 != (direct_hits_ + direct_misses_ - (uint64_t) n) / 9600)
+        basalt::log::info("basalt", "application cache: %llu hits, %llu misses (%.1f%% hit); GPU-cache fills: %llu from it, %llu read; chunks %llu ok, %llu short", (unsigned long long) direct_hits_,
+                          (unsigned long long) direct_misses_, 100.0 * (double) direct_hits_ / (double) (direct_hits_ + direct_misses_),
+                          (unsigned long long) direct_blob_hits_, (unsigned long long) direct_blob_reads_,
+                          (unsigned long long) RoleReaders::chunks_ok.load(), (unsigned long long) RoleReaders::chunks_fallback.load());
     return ok;
 }
 
@@ -1784,6 +1978,7 @@ struct FileExpertSource::AdviseWorker {
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if ((base_ == nullptr && ext_maps_.empty()) || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    if (direct_on()) return;   // no OS file cache to warm
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {

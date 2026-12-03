@@ -166,6 +166,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
+        else if (a == "--direct-cache-gib") {   // the application expert cache (include/basalt/core/ram_load.hpp)
+            const char* raw = next("--direct-cache-gib");
+            char* end = nullptr;
+            const double gib = std::strtod(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(gib) || gib < 0.0 || gib > 4096.0) {
+                basalt::log::error("basalt generate", "--direct-cache-gib needs a number of GiB, 0 or more");
+                return 2;
+            }
+            setenv("BASALT_DIRECT_CACHE_GIB", raw, 1);
+        }
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");
             char* end = nullptr;
