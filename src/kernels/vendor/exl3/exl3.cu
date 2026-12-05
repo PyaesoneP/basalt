@@ -843,6 +843,98 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K>) grp_down_kernel(const KGrp a) {
     }
 }
 
+// The device-planned tail's experts in one persistent launch, the IQ / Q tail's structure (dm_experts): the grid's blocks
+// take items off a stride. First the gate/up items, (group, 128-row band): both projections of the band for the group's
+// entries, SwiGLU in the epilogue into h, each item counted in done[group] when it finishes. Then the down items, (group,
+// 128-column band), each waiting for its group's gate/up items. A block never waits in the gate/up items, so with every
+// block resident (persist_blocks) every wait ends. The last block to leave zeroes the counters for the next launch.
+__device__ __forceinline__ void rotated_band(const float* red, float (&v)[4], int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = red[lane * 4 + i];
+    had128(v, lane);
+}
+template <int K, int cb>
+__device__ __forceinline__ void persist_gu_item(const PersistArgs& a, int grp, int gb, BlockSmem<K>& sm) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* blob = (const uint8_t*) a.grp_ptr[grp];
+    const Q81* xq = (const Q81*) a.xq;
+    const int m0 = a.grp_start[grp], m1 = a.grp_start[grp + 1];
+    for (int mm = m0; mm < m1; mm += kTok) {
+        const int nc = min(kTok, m1 - mm);
+        Xin x;
+        if (warp < nc) x.q = xq + (size_t) a.ent_tok[mm + warp] * (a.n_embd / 32);
+        block_gemv<K, cb>((const uint32_t*) (blob + a.tr[0]), a.n_ff / 16, gb * 8, 0, a.n_embd, x,
+                          (const uint16_t*) (blob + a.suh[0]), nc, sm);
+        float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (warp < nc) rotated_band(sm.out + warp * kCols, gv, lane);
+        __syncthreads();
+        block_gemv<K, cb>((const uint32_t*) (blob + a.tr[1]), a.n_ff / 16, gb * 8, 0, a.n_embd, x,
+                          (const uint16_t*) (blob + a.suh[1]), nc, sm);
+        if (warp < nc) {
+            float uv[4];
+            rotated_band(sm.out + warp * kCols, uv, lane);
+            const uint16_t* sgs = (const uint16_t*) (blob + a.svh[0]) + gb * kCols;
+            const uint16_t* sus = (const uint16_t*) (blob + a.svh[1]) + gb * kCols;
+            float* h = a.h + (size_t) (mm + warp) * a.n_ff + gb * kCols;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = lane * 4 + i;
+                h[c] = swiglu(__fmul_rn(gv[i], h2f(sgs[c])), __fmul_rn(uv[i], h2f(sus[c])), 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+}
+template <int K, int cb>
+__device__ __forceinline__ void persist_down_item(const PersistArgs& a, int grp, int db, BlockSmem<K>& sm) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* blob = (const uint8_t*) a.grp_ptr[grp];
+    const int m0 = a.grp_start[grp], m1 = a.grp_start[grp + 1];
+    for (int mm = m0; mm < m1; mm += kTok) {
+        const int nc = min(kTok, m1 - mm);
+        Xin x;
+        if (warp < nc) x.f = a.h + (size_t) (mm + warp) * a.n_ff;
+        block_gemv<K, cb>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, db * 8, 0, a.n_ff, x,
+                          (const uint16_t*) (blob + a.suh[2]), nc, sm);
+        if (warp < nc)
+            block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[2]) + db * kCols,
+                      a.out + (size_t) a.ent_dst[mm + warp] * a.n_embd + db * kCols);
+        __syncthreads();
+    }
+}
+template <int K, int cb>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K>) persist_experts_kernel(const PersistArgs a) {
+    __shared__ __align__(16) BlockSmem<K> sm;
+    const int tid = threadIdx.x;
+    const int ng = *a.n_groups;
+    const int nu = a.n_ff / kCols, nd = a.n_embd / kCols;
+    const int nb = (int) gridDim.x, b = (int) blockIdx.x;
+    unsigned int* done = a.sync + 1;
+    for (int it = b; it < ng * nu; it += nb) {
+        const int grp = it / nu;
+        persist_gu_item<K, cb>(a, grp, it - grp * nu, sm);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) atomicAdd(done + grp, 1u);
+    }
+    for (int it = b; it < ng * nd; it += nb) {
+        const int grp = it / nd;
+        if (tid == 0) {
+            while (*(volatile unsigned int*) (done + grp) < (unsigned int) nu) __nanosleep(20);
+            __threadfence();
+        }
+        __syncthreads();
+        persist_down_item<K, cb>(a, grp, it - grp * nd, sm);
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0 && atomicAdd(a.sync, 1u) + 1u == (unsigned int) nb) {
+        for (int g = 0; g < ng; ++g) done[g] = 0u;
+        a.sync[0] = 0u;
+        __threadfence();
+    }
+}
+
 // ---------------------------------------------------------------- reconstruction
 // grid (n / 128, k / 128): the 128 x 128 block of W = diag(suh) H W' H diag(svh), written transposed (dst[c][r])
 template <int K, int cb>
@@ -1250,6 +1342,31 @@ template <int K, int cb> struct RunGrpGU {
 template <int K, int cb> struct RunGrpDown {
     static void run(const KGrp& a, int gy, cudaStream_t s) {
         basalt_exl3_launch(grp_down_kernel<K, cb>, dim3((unsigned) (a.n_embd / kCols), (unsigned) gy), kThreads, 0, s, a);
+    }
+};
+// The grid: every block resident (the waits need all of them), all but an eighth of the SMs' capacity, as the IQ / Q tail's.
+template <int K, int cb> int persist_blocks() {
+    static int blocks[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (blocks[dev] == 0) {
+        int sms = 0, per = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, persist_experts_kernel<K, cb>, kThreads, 0) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        const int n = (sms - sms / 8) * per;
+        blocks[dev] = n > 1 ? n : 1;
+    }
+    return blocks[dev];
+}
+template <int K, int cb> struct RunPersist {
+    static void run(const PersistArgs& a, cudaStream_t s) {
+        basalt_exl3_launch(persist_experts_kernel<K, cb>, dim3((unsigned) persist_blocks<K, cb>()), kThreads, 0, s, a);
     }
 };
 template <int K, int cb> struct RunMv {
@@ -1682,6 +1799,18 @@ bool grp_experts(const GrpArgs& a, cudaStream_t s) {
     basalt_exl3_launch(grp_swiglu_kernel, dim3((unsigned) ((k.nh + 255) / 256)), 256, 0, s, k);
     if (!dispatch<RunGrpDown>(a.lay.K[2], a.lay.cb, k, gy, s)) return false;
     launch_check("grp_experts");
+    return true;
+}
+
+// The device-planned tail's experts: one persistent launch (persist_experts_kernel), K and cb of the layer's type.
+bool persist_experts(const PersistArgs& a, int K, int cb, cudaStream_t s) {
+    if (a.n_groups == nullptr || a.grp_ptr == nullptr || a.xq == nullptr || a.h == nullptr || a.out == nullptr ||
+        a.sync == nullptr || a.n_embd % kCols != 0 || a.n_ff % kCols != 0) {
+        std::fprintf(stderr, "exl3 persist_experts: unsupported call (n_embd %d n_ff %d K %d)\n", a.n_embd, a.n_ff, K);
+        return false;
+    }
+    if (!dispatch<RunPersist>(K, cb, a, s)) return false;
+    launch_check("persist_experts");
     return true;
 }
 

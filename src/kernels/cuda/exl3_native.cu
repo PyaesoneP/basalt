@@ -117,6 +117,17 @@ void grouped(int t, const size_t (&suh)[3], const size_t (&svh)[3], const size_t
     a.n_embd = n_embd, a.n_ff = n_ff;
     if (!x3::grp_experts(a, (cudaStream_t) stream)) throw std::runtime_error("exl3: grouped experts failed");
 }
+void persistent_experts(int t, const size_t (&suh)[3], const size_t (&svh)[3], const size_t (&tr)[3], int n_embd, int n_ff,
+                        const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                        const int32_t* ent_dst, const int32_t* ent_tok, const void* x_q8_1, float* h, float* out,
+                        unsigned int* sync, void* stream) {
+    x3::PersistArgs a;
+    a.grp_ptr = grp_ptr, a.grp_start = grp_start, a.n_groups = n_groups, a.ent_dst = ent_dst, a.ent_tok = ent_tok;
+    a.xq = x_q8_1, a.h = h, a.out = out, a.sync = sync;
+    for (int r = 0; r < 3; ++r) a.suh[r] = suh[r], a.svh[r] = svh[r], a.tr[r] = tr[r];
+    a.n_embd = n_embd, a.n_ff = n_ff;
+    if (!x3::persist_experts(a, code_of(t), 2, (cudaStream_t) stream)) throw std::runtime_error("exl3: persistent experts failed");
+}
 void dequant_expert_f16(int t, const size_t (&suh)[3], const size_t (&svh)[3], const size_t (&tr)[3], const void* blob,
                         int n_embd, int n_ff, uint16_t* gu16, uint16_t* d16, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
@@ -184,6 +195,9 @@ void mmvq(int, const void*, const void*, float*, int, int, int, void*) { throw s
 void gemv_f32(int, const void*, const float*, float*, int, int, int, void*) { throw std::runtime_error(why_not()); }
 void dequant_rows(int, const void*, uint16_t*, bool, int, int, int, int, void*) { throw std::runtime_error(why_not()); }
 void dequant_rows_any(const void*, uint16_t*, bool, int64_t, int64_t, int64_t, void*) { throw std::runtime_error(why_not()); }
+void persistent_experts(int, const size_t (&)[3], const size_t (&)[3], const size_t (&)[3], int, int,
+                        const unsigned long long*, const int32_t*, const int32_t*, const int32_t*, const int32_t*,
+                        const void*, float*, float*, unsigned int*, void*) { throw std::runtime_error(why_not()); }
 void dequant_expert_f16(int, const size_t (&)[3], const size_t (&)[3], const size_t (&)[3], const void*, int, int,
                         uint16_t*, uint16_t*, void*) { throw std::runtime_error(why_not()); }
 void grouped(int, const size_t (&)[3], const size_t (&)[3], const size_t (&)[3], int, int, const unsigned long long*,

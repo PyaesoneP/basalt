@@ -226,6 +226,20 @@ struct GrpArgs {
     int n_embd = 0, n_ff = 0;
 };
 bool grp_experts(const GrpArgs& a, cudaStream_t s);
+/// The device-planned tail's experts in one persistent launch (persist_experts): the groups' lists on the device, h (cap x
+/// n_ff floats) for the SwiGLU rows, out the down rows at ent_dst. sync: 1 + cap counter words, zero on entry (the launch
+/// leaves them zeroed).
+struct PersistArgs {
+    const unsigned long long* grp_ptr;
+    const int32_t *grp_start, *n_groups, *ent_dst, *ent_tok;
+    const void* xq;   // the route's q8_1 rows
+    float* h;
+    float* out;
+    unsigned int* sync;
+    size_t suh[3], svh[3], tr[3];
+    int n_embd, n_ff;
+};
+bool persist_experts(const PersistArgs& a, int K, int cb, cudaStream_t s);
 
 /// Launch failures of this family since the process started (each is also printed).
 int launch_errors();

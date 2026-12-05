@@ -69,6 +69,12 @@ void grouped(int t, const size_t (&suh)[3], const size_t (&svh)[3], const size_t
              const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
              const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
              int64_t grid_groups, const void* x_q8_1, float* g, float* u, float* out, void* stream);
+/// The device-planned tail's experts as one persistent launch (the IQ / Q tail's structure): gate/up with SwiGLU into h (cap x
+/// n_ff floats), then the down rows into out at ent_dst. sync: 1 + cap counter words, zero on entry.
+void persistent_experts(int t, const size_t (&suh)[3], const size_t (&svh)[3], const size_t (&tr)[3], int n_embd, int n_ff,
+                        const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                        const int32_t* ent_dst, const int32_t* ent_tok, const void* x_q8_1, float* h, float* out,
+                        unsigned int* sync, void* stream);
 /// One expert of an EXL3 layer (the parts at these offsets in `blob`, a device pointer) as the prompt path's FP16
 /// matrices: gu16 [2 n_ff][n_embd] interleaved (row 2r gate row r, row 2r + 1 up row r; iq_dequant_gu_f16's layout)
 /// and d16 [n_embd][n_ff].
