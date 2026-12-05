@@ -110,6 +110,10 @@ def model_file_problems(settings) -> list[str]:
     """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
     engine is given: relative ones are already resolved against the config file)."""
     out = []
+    for i, (m, *_rest) in enumerate(settings):          # the engine a model runs must be there
+        if m.engine_bin and not m.mock_engine and not os.path.isfile(m.engine_bin):
+            who = f"model '{m.alias}'" if m.alias else (f"models[{i}]" if m.config else "model")
+            out.append(f"{who}: engine binary not found: {m.engine_bin}")
     for i, (m, *_rest) in enumerate(settings):
         if not m.model or not m.engine_bin or (m.mock_engine and m.config):
             continue
@@ -381,10 +385,9 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
 
 def main() -> int:
     ap = build_parser()
-    engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
     try:
-        settings = model_settings(ap, sys.argv[1:], (lambda path, group: flag_refused(engine_bin, path, group))
-                                  if engine_bin else None)
+        settings = model_settings(ap, sys.argv[1:],
+                                  lambda engine, path, group: bool(engine) and flag_refused(engine, path, group))
     except ValueError as e:
         fail(f"--config: {e}")
     a = settings[0][0]                                  # the options every model shares read the same in each
@@ -399,8 +402,12 @@ def main() -> int:
         print(f"[server] error: {line}", file=sys.stderr)
     if problems:
         return 2
-    known = engine_flags_of(a.engine_bin) if a.engine_bin else None
-    cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
+    flags = {}                                          # each model's engine has its own flags
+    def known_of(engine):
+        if engine not in flags:
+            flags[engine] = engine_flags_of(engine) if engine else None
+        return flags[engine]
+    cfgs = [check_model(m, file_engine, cli_engine, used_argv, known_of(m.engine_bin))
             for m, used_argv, file_engine, cli_engine in settings]
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
@@ -419,7 +426,7 @@ def main() -> int:
         print(tagged("engine", line), flush=True)
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
+    services = [build_model(m[0], cfg, logs, multi, known_of(m[0].engine_bin)) for m, cfg in zip(settings, cfgs)]
     check_models(services)
     router = Router(services, *model_cache_plan(a, services))
     svc = router.front

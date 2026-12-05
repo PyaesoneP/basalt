@@ -188,7 +188,7 @@ class ConfigFile(unittest.TestCase):
         p = conf({"engine": {"kv": "int8", "spec": 7, "pool-workers": 8},
                   "models": [{"model": "a.basalt"}, {"model": "b.basalt", "route-prior": 1}]})
 
-        def refused(path, group):
+        def refused(engine, path, group):
             return path.endswith("b.basalt") and group[0] in ("--spec", "--route-prior")
         (a, _, afile, _), (b, _, bfile, _) = model_settings(build_parser(), ["--config", p], refused)
         self.assertEqual(afile, ["--kv", "int8", "--spec", "7", "--pool-workers", "8"])
@@ -196,6 +196,20 @@ class ConfigFile(unittest.TestCase):
         # an entry's own flag is not asked here: the engine's check refuses it at start
         self.assertEqual(bfile, ["--kv", "int8", "--pool-workers", "8", "--route-prior", "1"])
         self.assertEqual(b.skipped, ["--spec"])
+
+    def test_each_entry_can_name_its_own_engine_binary(self):
+        p = conf({"engine": {"kv": "int8"}, "models": [{"model": "a.basalt", "engine-bin": "bin-a/basalt"}, {"model": "b.basalt"}]})
+        asked = []
+
+        def refused(engine, path, group):
+            asked.append((engine, path, group[0]))
+            return False
+        (a, _, _, _), (b, _, _, _) = model_settings(build_parser(), ["--config", p, "--engine-bin", "bin/basalt"], refused)
+        self.assertEqual(a.engine_bin, str(Path(p).resolve().parent / "bin-a" / "basalt"))   # relative to the config file
+        self.assertEqual(b.engine_bin, "bin/basalt")
+        # each model's shared flag is asked of the engine that model runs
+        self.assertEqual(asked, [(a.engine_bin, str(Path(p).resolve().parent / "a.basalt"), "--kv"),
+                                 ("bin/basalt", str(Path(p).resolve().parent / "b.basalt"), "--kv")])
 
     def test_model_and_alias_do_not_go_with_a_config(self):
         p = conf({"models": [{"model": "a.basalt"}]})

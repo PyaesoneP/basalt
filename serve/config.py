@@ -99,6 +99,7 @@ class ModelEntry:
     argv: list[str] = field(default_factory=list)
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
+    engine_bin: str | None = None           # the entry's own engine binary ("engine-bin"); None: basalt serve's own
 
 
 @dataclass
@@ -208,7 +209,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
     shared_engine: dict[str, list[str]] = {}
     for key, value in shared.items():
         name = config_name(key)
-        if name in ENTRY_OPTIONS:
+        if name in ENTRY_OPTIONS or name == "engine-bin":
             raise ValueError(f"engine.{key}: set it in a model entry")
         if name in MODEL_OPTIONS:
             shared_model[name] = option_words("engine", key, value, known[name], here)
@@ -223,9 +224,14 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
             raise ValueError(f'{where}: "model" names the model file')
         entry_model: dict[str, list[str]] = {}
         entry_engine: dict[str, list[str]] = {}
+        entry_bin = None
         for key, value in entry.items():
             name = config_name(key)
-            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+            if name == "engine-bin":                    # this model's engine binary, not one of its flags
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f'{where}.{key}: "engine-bin" names the engine binary')
+                entry_bin = str(here / os.path.expanduser(value))
+            elif name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                 entry_model[name] = option_words(where, key, value, known[name], here)
             elif name in known:
                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
@@ -235,14 +241,14 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words))
+        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, entry_bin))
     return ConfigFile(server_argv, models)
 
 
 def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) -> list[tuple]:
     """parse_settings() for each model the server runs: the --config file's entries, else the command line's one.
-    `refused(path, group)` says a model has no such engine flag; a top-level setting it refuses is left out of that model's
-    words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
+    `refused(engine, path, group)` says the model's engine has no such flag; a top-level setting it refuses is left out of
+    that model's words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
         return [parse_settings(ap, cli)]
@@ -254,13 +260,16 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     out = []
     for entry in cfg.models:
         kept, skipped = [], []
+        engine = entry.engine_bin or a_cli.engine_bin       # the engine this model runs
         for group in engine_groups(entry.shared_words):
-            if refused is not None and refused(entry.path, group):
+            if refused is not None and refused(engine, entry.path, group):
                 skipped.append(group[0])
             else:
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         settings[0].skipped = skipped
+        if entry.engine_bin:                                 # basalt serve's --engine-bin is only the default
+            settings[0].engine_bin = entry.engine_bin
         out.append(settings)
     return out
 
