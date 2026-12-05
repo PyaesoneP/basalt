@@ -1,0 +1,58 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "alias": "Qwen3.8-Flash-Next EXL3 5.05bpw",
+      "model": "models/Qwen3.8-FN-EXL3-5.05bpw.basalt",
+      "gpu": "0",
+      "spec": 0,
+      "resident-budget-gib": 11,
+      "max-context": 131072,
+      "kv": "int8",
+      "vision": "dynamic",
+      "temperature": 1.0,
+      "top-p": 0.95,
+      "top-k": 20,
+      "min-p": 0.0,
+      "reasoning-effort": "xhigh",
+      "prefill-cpu-share": 0
+    },
+    {
+      "alias": "Qwen3.8-Flash-Next UD-Q4_K_XL",
+      "model": "models/Qwen3.8-FN-UD-Q4_K_XL.basalt",
+      "gpu": "0",
+      "spec": 0,
+      "max-context": 131072,
+      "kv": "int8",
+      "vision": "dynamic",
+      "temperature": 1.0,
+      "top-p": 0.95,
+      "top-k": 20,
+      "min-p": 0.0,
+      "reasoning-effort": "xhigh",
+      "prefill-cpu-share": 0,
+      "expert-profile-save": "/home/pyaesonep/.cache/basalt/qwen4exp-48x512-udq4-learned.prof"
+    },
+    {
+      "model": "models/Inkling-2-Mini-NVFP4-DQ8.basalt",
+      "gpu": "0",
+      "max-context": 262144,
+      "kv": "fp8",
+      "vision": "dynamic",
+      "temperature": 1.0,
+      "top-p": 1.0,
+      "top-k": 0,
+      "min-p": 0.0,
+      "reasoning-effort": "max"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8090
+  },
+  "engine": {
+    "fit-max-tokens": true,
+    "expert-profile-save": "/home/pyaesonep/.cache/basalt/qwen4exp-48x512-exl3-learned.prof",
+    "expert-profile-save-every": 10
+  }
+}
