@@ -1070,6 +1070,10 @@ def main():
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "qwen4_moe":
+            import checkpoint_qwen4moe as Q4
+            Q4.build(a, Job, fingerprint, die)
+            return
         import checkpoint_exl3 as X
         if X.is_exl3(json.loads((Path(a.checkpoint) / "config.json").read_text(encoding="utf-8"))):
             ap.error("an EXL3 checkpoint takes --sections-from BASE.basalt (its tokenizer, drafter and vision come from BASE)")

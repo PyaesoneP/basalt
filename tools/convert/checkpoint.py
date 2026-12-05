@@ -322,7 +322,7 @@ GLOBAL = {
 }
 # read for the metadata or written elsewhere (experts, the n-gram table); the drafter and vision come from the base pack
 SKIP = re.compile(r"^(mtp\.|model\.visual\.|model\.language_model\.layers\.\d+\.(mlp\.experts\.|ple\.ple_embedding\.))")
-QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|input_scale|weight_global_scale|input_global_scale)$")
+QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|weight_scale_inv|input_scale|weight_global_scale|input_global_scale)$")
 METHODS = {
     "id": "as stored",
     "norm": "bf16 + 1 in f32 (exact)",
@@ -376,11 +376,18 @@ class CheckpointDense:
     `bytes(name)` the stored bytes of a float tensor and `chunks(name, pool)` the streamed bytes of a quantized one.
     `where` and `bytes` are what model_sections.Dense reads."""
 
-    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True, compat_bf16: bool = False):
+    def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True, compat_bf16: bool = False,
+                 v_heads: int = S.GDN_V_HEADS, mat_bf16: bool = False, native_dtype: bool = False):
+        """`v_heads`: the GDN value heads the checkpoint has (the GGUF order's reorder uses it; 48 for Flash-Next)."""
         tc = ck.text
         self.ck, self.q6k, self.compat_bf16 = ck, q6k, compat_bf16
+        self.v_heads = v_heads
+        self.mat_bf16 = mat_bf16     # every projection and the head/embedding stay BF16 (no requantisation)
+        # a BF16 checkpoint tensor stays BF16 in the pack: no F32 or F16 widening; the arithmetic of its table row (the
+        # RMSNorm's +1, the -exp of A) is applied by the engine at load, not stored
+        self.native_dtype = native_dtype
         self.exl3 = X.is_exl3(ck.config)
-        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != S.GDN_V_HEADS \
+        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != v_heads \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
         self.qk_rows = int(tc["indexer_n_heads"]) * int(tc["indexer_head_dim"])
@@ -421,6 +428,10 @@ class CheckpointDense:
                 raise S.ConvertError(f"{k} is {dt}; an EXL3 checkpoint stores its projections as EXL3")
             qsrc, how = self._source(k, dt, shape, f32=rule[1] == "F32", mat=rule[1] == "MAT")
             ty, transform = (X.FORM.get(name, rule[1]) if self.exl3 else rule[1]), rule[2]
+            if self.native_dtype and dt == "BF16" and ty in ("F32", "F16"):
+                ty = "BF16"
+                # the RMSNorm's +1 and the -exp of A are the engine's (applied at load); the value-head order stays
+                transform = {"norm": "id", "negexp": "heads"}.get(transform, transform)
             if transform in ("conv", "gconv"):
                 if len(shape) != 3 or shape[1] != 1:
                     raise S.ConvertError(f"{k}: a conv weight of shape {shape}")
@@ -431,6 +442,8 @@ class CheckpointDense:
                     else list(reversed(shape))
             if self.exl3 and len(ne) == 2 and ne[1] == 1:    # a 1-row vector (the shared expert's gate) is 1-D, as GGUF has it
                 ne = ne[:1]
+            if self.mat_bf16 and (ty == "MAT" or ty == "Q8_0" and name in ("output.weight", "token_embd.weight")):
+                ty = "BF16"
             if ty == "MAT":
                 ty = "Q6_K" if q6k and ne[0] % S.Q6K_BLOCK == 0 else "Q8_0"
             if ty in ("Q8_0", "Q6_K") and (len(ne) != 2 or ne[0] % 32):
@@ -611,6 +624,7 @@ class CheckpointDense:
         t = self.extra.get(name) or self.tensors[name]
         if t.qsrc is not None and t.qsrc["kind"] in ("exl3_scale", "exl3_split"):
             return self._exl3_values(t)
+        v_heads = self.v_heads
         if t.qsrc is None:
             x = self.ck.values(t.src)
         else:
@@ -627,9 +641,12 @@ class CheckpointDense:
             x = x + np.float32(1)
         if t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
-        idx = _index(t.how, x.shape[0], 2 * S.GDN_K_HEADS * S.GDN_HEAD)
-        if idx is not None:
-            x = x[idx]
+        if t.how == "vcols":
+            x = x[:, S.gdn_index(x.shape[1], 0, v_heads)]
+        else:
+            idx = _index(t.how, x.shape[0], 2 * S.GDN_K_HEADS * S.GDN_HEAD, v_heads)
+            if idx is not None:
+                x = x[idx]
         return np.ascontiguousarray(x, dtype=np.float32)
 
     def bytes(self, name) -> np.ndarray:
@@ -665,7 +682,7 @@ class CheckpointDense:
         src = t.qsrc if t.qsrc is not None else {"kind": "bf16", "path": str(self.ck.t[t.src][0]),
                                                  "off": self.ck.t[t.src][1]}
         for r in range(0, ne1, step):
-            yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name)
+            yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name, self.v_heads)
 
     def chunks(self, name, pool, depth: int = 64):
         for b in bounded_imap(pool, _mat_job, self.jobs(name), depth):
@@ -703,13 +720,13 @@ def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
 
 def _mat_job(args):
     """Rows [row0, row0 + rows) of a matrix [ne1, ne0] (rows or columns in the GGUF order) as Q6_K or Q8_0."""
-    src, ne0, ne1, row0, rows, kind, first, ty = args
+    src, ne0, ne1, row0, rows, kind, first, ty, v_heads = args
     idx = np.arange(row0, row0 + rows)
     if kind == "rows":
-        idx = S.gdn_index(ne1, first)[idx]
+        idx = S.gdn_index(ne1, first, v_heads)[idx]
     x = _source_rows(src, ne0, ne1, idx)
     if kind == "cols":
-        x = x[:, S.gdn_index(ne0, 0)]
+        x = x[:, S.gdn_index(ne0, 0, v_heads)]
     x = np.ascontiguousarray(x, dtype=np.float32).reshape(-1)
     if not np.isfinite(x).all():
         return "a non-finite value"
@@ -742,13 +759,15 @@ def f32(v) -> float:
 
 
 def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_HF_SPLIT,
-                 n_vocab: int | None = None) -> dict:
+                 n_vocab: int | None = None, vocab_dir: pathlib.Path | None = None) -> dict:
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
-    for it; `n_vocab` the ids kept (default the config's vocab_size)."""
+    for it; `n_vocab` the ids kept (default the config's vocab_size). `vocab_dir` holds tokenizer.json and the chat
+    template when they are not in the checkpoint's root (default: the root)."""
     d = ck.dir
-    tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
+    vd = pathlib.Path(vocab_dir) if vocab_dir is not None else d
+    tj = json.loads((vd / "tokenizer.json").read_text(encoding="utf-8"))
     tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
     model = tj.get("model", {})
     if model.get("type") != "BPE":
@@ -796,7 +815,9 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         if v is not None:
             kv[f"tokenizer.ggml.{k}_token_id"] = int(v)
     kv["tokenizer.ggml.add_bos_token"] = bool(tcfg.get("add_bos_token", False))
-    tpl = d / "chat_template.jinja"
+    tpl = vd / "chat_template.jinja"
+    if not tpl.is_file():
+        tpl = d / "chat_template.jinja"
     template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
     if template:
         kv["tokenizer.chat_template"] = template
