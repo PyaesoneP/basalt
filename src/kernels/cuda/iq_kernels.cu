@@ -5,6 +5,7 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/exl3_native.hpp"
+#include "basalt/kernels/fp8block.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
@@ -3463,6 +3464,9 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+    // FP8 block-128 blobs (fp8block.hpp): one type for the three projections, whole 128-value blocks
+    if (basalt::kernels::fp8b::is_expert_type(gu_type) || basalt::kernels::fp8b::is_expert_type(d_type))
+        return gu_type == d_type && (up_type < 0 || up_type == gu_type) && n_embd % 128 == 0 && n_ff % 128 == 0;
     // EXL3: one code for all three parts, whole 128-row rotations, in a BASALT_EXL3 build (exl3_native.hpp)
     if (basalt::kernels::exl3n::is_type(gu_type) || basalt::kernels::exl3n::is_type(d_type))
         return gu_type == d_type && (up_type < 0 || up_type == gu_type) && basalt::kernels::exl3n::enabled() &&
@@ -3488,6 +3492,15 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+    if (basalt::kernels::fp8b::is_expert_type(gu_type)) {   // FP8 block-128: codes one byte per value, then the scale grids
+        L.fp8 = true;
+        L.gu_row = L.up_row = (size_t) n_embd;
+        L.d_row = (size_t) n_ff;
+        L.up_off = (size_t) n_ff * n_embd;
+        L.down_off = 2 * L.up_off;
+        L.bytes = basalt::kernels::fp8b::moe_blob_bytes(n_embd, n_ff);
+        return L;
+    }
     L.gu_row = iq_row_bytes(gu_type, n_embd);
     L.up_row = iq_row_bytes(L.up_type, n_embd);
     L.d_row = iq_row_bytes(d_type, down_k(d_type, n_ff));
@@ -3716,6 +3729,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    if (L.fp8) {   // FP8 block-128: x_q8_1 holds float activation rows; the SwiGLU rows go to scratch (cap_entries x FF)
+        if (L.swiglu_limit > 0.0f || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.gelu) {
+            basalt::log::error("basalt", "native_expert_grouped: FP8 experts run the plain SwiGLU only");
+            std::exit(1);
+        }
+        basalt::kernels::fp8b::grouped_native(L.n_embd, L.n_ff, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                              grid_groups > 0 ? grid_groups : cap_groups, (const float*) x_q8_1,
+                                              (float*) scratch, out, stream);
+        return;
+    }
     if (basalt::kernels::exl3n::is_type(L.gu_type)) {   // EXL3 (exl3_native.hpp): its own kernels, the same contract
         if (L.swiglu_limit > 0.0f || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.gelu) {
             basalt::log::error("basalt", "native_expert_grouped: EXL3 experts run the plain SwiGLU only");

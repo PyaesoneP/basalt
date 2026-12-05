@@ -206,6 +206,61 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_QWEN4MOE)
+add_library(model_qwen4moe STATIC src/models/qwen4moe/adapter.cpp src/models/qwen4moe/flags.cpp
+  src/models/qwen4moe/load/engine_local.cpp
+  src/models/qwen4moe/load/peers.cpp
+  src/models/qwen4moe/load/split.cpp
+  src/models/qwen4moe/serve/probe_peer.cpp
+  src/models/qwen4moe/load/helpers.cpp
+  src/models/qwen4moe/load/model.cpp
+  src/models/qwen4moe/load/layer_plan.cpp
+  src/models/qwen4moe/load/weights.cpp
+  src/models/qwen4moe/load/vision.cpp
+  src/models/qwen4moe/load/sessions.cpp
+  src/models/qwen4moe/load/sources.cpp
+  src/models/qwen4moe/load/cache_size.cpp
+  src/models/qwen4moe/load/cache_fill.cpp
+  src/models/qwen4moe/load/token_path.cpp
+  src/models/qwen4moe/load/resident_plan.cpp
+  src/models/qwen4moe/load/resident_load.cpp
+  src/models/qwen4moe/load/prompt_split.cpp
+  src/models/qwen4moe/load/dispatch.cpp
+  src/models/qwen4moe/load/prefill.cpp
+  src/models/qwen4moe/load/decode.cpp
+  src/models/qwen4moe/serve/batch.cpp
+  src/models/qwen4moe/serve/qfn_commands.cpp
+  src/models/qwen4moe/serve/qfn_restore.cpp
+  src/models/qwen4moe/serve/qfn_image.cpp
+  src/models/qwen4moe/serve/qfn_prompt.cpp
+  src/models/qwen4moe/serve/qfn_finish.cpp
+  src/models/qwen4moe/serve/conversation.cpp
+  src/models/qwen4moe/serve/kv.cpp
+  src/models/qwen4moe/serve/loans.cpp
+  src/models/qwen4moe/serve/loan_moves.cpp
+  src/models/qwen4moe/serve/memory.cpp
+  src/models/qwen4moe/serve/prompt.cpp
+  src/models/qwen4moe/serve/prompt_read.cpp
+  src/models/qwen4moe/serve/prompt_split.cpp
+  src/models/qwen4moe/serve/prompt_windows.cpp
+  src/models/qwen4moe/serve/qfn_decode.cpp
+  src/models/qwen4moe/serve/slot_session.cpp
+  src/models/qwen4moe/serve/slots.cpp
+  src/models/qwen4moe/serve/tier_profile.cpp
+  src/models/qwen4moe/serve/tiers.cpp
+  src/models/qwen4moe/serve/verify.cpp
+  src/models/qwen4moe/serve/vision.cpp
+  src/models/qwen4moe/measure/gpu_modes.cpp
+  src/models/qwen4moe/measure/dump_set.cpp
+  src/models/qwen4moe/cli/options.cpp
+  src/models/qwen4moe/cli/control_vectors.cpp
+  src/models/qwen4moe/cli/report.cpp
+  src/models/qwen4moe/load/qfn_run.cpp)
+target_include_directories(model_qwen4moe PRIVATE ${_gpu_include_directories})
+target_include_directories(model_qwen4moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+target_link_libraries(model_qwen4moe PUBLIC model tokenizer serve_shared model_qwen4moe_engine engine_session grammar model_qwen4moe_prefill spec ${_gpu_runtime_target})
+endif()
+
 if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu
   src/models/hy4flash/kernels/indexer.cu)
@@ -801,6 +856,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
+                        src/kernels/cuda/fp8block.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
@@ -879,6 +935,26 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+if(BASALT_MODEL_QWEN4MOE)
+set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+    src/kernels/cuda/q80_screen.cu
+    src/models/qwen4moe/kernels/native_gr_norm.cu
+    src/models/qwen4moe/kernels/native_moe.cu
+    src/models/qwen4moe/kernels/native_gdn.cu
+    src/models/qwen4moe/kernels/native_gr_postops.cu
+    src/models/qwen4moe/kernels/native_router.cu
+    src/models/qwen4moe/kernels/native_gdn_preprocess.cu
+    src/models/qwen4moe/kernels/native_qsa.cu
+    src/models/qwen4moe/kernels/native_rope.cu
+    src/models/qwen4moe/kernels/native_ple_postops.cu
+    src/models/qwen4moe/kernels/native_qsa_indexer.cu
+    src/models/qwen4moe/kernels/qsa_dec_fused.cu
+    src/models/qwen4moe/kernels/q5k_head.cu
+    src/models/qwen4moe/kernels/q6k_head.cu
+    src/models/qwen4moe/kernels/q80_proxy.cu
+    src/models/qwen4moe/kernels/q80_vhead.cu
+    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+endif()
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
@@ -895,6 +971,9 @@ target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
+endif()
+if(BASALT_MODEL_QWEN4MOE)
+include(src/models/qwen4moe/qwen4moe.cmake)
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
@@ -1126,6 +1205,9 @@ basalt_ship_to_bin(basalt-bench)
 add_subdirectory(tools/vision)
 if(BASALT_MODEL_QWEN4EXP)
 target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
+endif()
+if(BASALT_MODEL_QWEN4MOE)
+target_link_libraries(model_qwen4moe PUBLIC vision_cuda)
 endif()
 target_link_libraries(serve_shared PUBLIC vision_core)
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
@@ -2109,6 +2191,8 @@ target_include_directories(kernels_cpu PUBLIC include)
 set_source_files_properties(src/kernels/cpu/expert.cpp
                             PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+# the FP8 block matvec: its AVX2 + FMA path (the scalar one is kept for a CPU without them, see fp8block.cpp)
+set_source_files_properties(src/kernels/cpu/fp8block.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 find_package(Threads REQUIRED)
@@ -2138,7 +2222,7 @@ foreach(_isa avx2 avx512)
 endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
-target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
+target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/fp8block.cpp src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
@@ -2218,6 +2302,16 @@ target_compile_options(model_qwen4exp_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUD
 target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 endif()
+if(BASALT_MODEL_QWEN4MOE)
+target_link_libraries(model_qwen4moe_prefill PUBLIC mmq peer_share)
+# the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
+# the fused prompt experts: on the MMQ device code, with its flags
+add_library(model_qwen4moe_moe_fused STATIC src/models/qwen4moe/prefill/moe_fused.cu src/models/qwen4moe/prefill/moe_fused_iq.cu)
+target_include_directories(model_qwen4moe_moe_fused PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(model_qwen4moe_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+target_link_libraries(model_qwen4moe_moe_fused PUBLIC mmq ${_gpu_runtime_target})
+target_link_libraries(model_qwen4moe_prefill PUBLIC model_qwen4moe_moe_fused)
+endif()
 # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)
 add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
 set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the block-scaled mma
@@ -2272,6 +2366,9 @@ if(BUILD_TESTING)
 endif()
 if(BASALT_MODEL_QWEN4EXP)
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)
+endif()
+if(BASALT_MODEL_QWEN4MOE)
+  target_link_libraries(model_qwen4moe_prefill PUBLIC prefill_fp4)
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)

@@ -46,6 +46,9 @@ struct NativeFmt {
     bool exl3 = false;
     size_t x3_suh[3] = {0, 0, 0}, x3_svh[3] = {0, 0, 0}, x3_tr[3] = {0, 0, 0};
     int row_unit = 1;                   ///< rows of a pool task come in multiples of this (EXL3: 128)
+    /// FP8 block-128 blob (fp8block.hpp, kExpertType): the codes sit at gu_row/up_off/down_off as in the other layouts
+    /// (one byte per value), the FP32 scale grids follow down; the activations are float rows (act_bytes, h_bytes).
+    bool fp8 = false;
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

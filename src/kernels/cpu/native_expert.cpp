@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include "basalt/kernels/fp8block.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -118,11 +119,67 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
     }
 }
 
+// FP8 block-128 rows (fp8block.hpp): the layer's gate and up rows r in [r0, r1) for nt tokens through the block matvec
+// (AVX2 on this CPU, scalar otherwise), then the layer's SwiGLU. The tokens' float activations are gathered first.
+void fp8_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    const int64_t H = f.n_embd, FF = f.n_ff, nsc = (FF / 128) * (H / 128);
+    thread_local std::vector<float> xb, yb;
+    xb.resize((size_t) nt * H);
+    yb.resize((size_t) 2 * nt * FF);
+    for (int t = 0; t < nt; ++t) std::memcpy(xb.data() + (size_t) t * H, act[t], (size_t) H * sizeof(float));
+    const float* sc = reinterpret_cast<const float*>(blob + 3 * H * FF);
+    float* g = yb.data();
+    float* u = yb.data() + (size_t) nt * FF;
+    basalt::kernels::fp8b::matvec_cpu(blob, sc, FF, H, xb.data(), nt, g, r0, r1);
+    basalt::kernels::fp8b::matvec_cpu(blob + f.up_off, sc + nsc, FF, H, xb.data(), nt, u, r0, r1);
+    const SwiGlu glu = glu_of(f);
+    for (int t = 0; t < nt; ++t)
+        for (int r = r0; r < r1; ++r)
+            ff[t][r] = swiglu(glu, g[(size_t) t * FF + r], u[(size_t) t * FF + r]);
+}
+
+// out[t][r] = down_r . h[t] for r in [r0, r1): the down codes [H][FF] with their scale grid [H/128][FF/128].
+void fp8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
+                   int r1) {
+    const int64_t H = f.n_embd, FF = f.n_ff, nsc = (FF / 128) * (H / 128);
+    thread_local std::vector<float> hb, yb;
+    hb.resize((size_t) nt * FF);
+    yb.resize((size_t) nt * H);
+    for (int t = 0; t < nt; ++t) std::memcpy(hb.data() + (size_t) t * FF, hq[t], (size_t) FF * sizeof(float));
+    const float* sc = reinterpret_cast<const float*>(blob + 3 * H * FF) + 2 * nsc;
+    basalt::kernels::fp8b::matvec_cpu(blob + f.down_off, sc, H, FF, hb.data(), nt, yb.data(), r0, r1);
+    for (int t = 0; t < nt; ++t)
+        for (int r = r0; r < r1; ++r) out[t][r] = yb[(size_t) t * H + r];
+}
+
 }  // namespace
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    // FP8 block-128 (fp8block.hpp): one type for the three projections; codes one byte per value, then the scale grids
+    if (basalt::kernels::fp8b::is_expert_type(gu_type) || basalt::kernels::fp8b::is_expert_type(d_type)) {
+        if (gu_type != d_type || up_type != gu_type || n_embd % 128 || n_ff % 128) {
+            err = "native experts: an FP8 layer needs one type for gate, up and down and widths in whole 128 blocks";
+            return false;
+        }
+        f = NativeFmt{};
+        f.fp8 = true;
+        f.gu_type = gu_type, f.d_type = d_type, f.up_type = up_type;
+        f.n_embd = n_embd, f.n_ff = n_ff, f.n_ffk = n_ff;
+        f.swiglu_limit = swiglu_limit;
+        f.gu_row = f.up_row = (size_t) n_embd;
+        f.d_row = (size_t) n_ff;
+        f.up_off = (size_t) n_ff * n_embd;
+        f.down_off = 2 * f.up_off;
+        f.bytes = basalt::kernels::fp8b::moe_blob_bytes(n_embd, n_ff);
+        f.act_bytes = (size_t) n_embd * sizeof(float), f.h_bytes = (size_t) n_ff * sizeof(float);
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     // EXL3 (tools/exl3_pack.py, expert layout v8): no ggml type and no rows - the blob is the checkpoint's region of
     // the expert, and the parts' offsets (x3_*) are filled by expert_layout_load_text from the layout's EXL3 columns.
     if (basalt::kernels::exl3n::is_type(gu_type)) {
@@ -231,12 +288,12 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
-    if (f.exl3) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }   // the vendor kernels rotate x per expert
+    if (f.exl3 || f.fp8) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }   // (FP8 and EXL3 keep floats)
     quantize_act(f.gu_act, x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
-    if (f.exl3) { std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
+    if (f.exl3 || f.fp8) { std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
     if (f.n_ffk > f.n_ff) {   // the padded columns' zeros
         thread_local std::vector<float> hk;
         hk.assign((size_t) f.n_ffk, 0.f);
@@ -249,6 +306,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.fp8) { fp8_gu_rows(f, blob, act, nt, ff, r0, r1); return; }
     if (f.exl3) { exl3_gu_rows(f, blob, act, nt, ff, r0, r1); return; }   // (the same per-token result at any width)
     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
@@ -327,6 +385,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.fp8) { fp8_down_rows(f, blob, hq, nt, out, r0, r1); return; }
     if (f.exl3) { exl3_down_rows(f, blob, hq, nt, out, r0, r1); return; }   // (the same per-token result at any width)
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.

@@ -66,6 +66,9 @@ struct NativeExpertLayout {
     // EXL3 blobs (exl3_native.hpp): the byte offsets inside the blob of each part's suh, svh and trellis - gate, up,
     // down.  Set by the caller from the layer's NativeFmt (native_expert_layout knows the types only).
     size_t x3_suh[3] = {0, 0, 0}, x3_svh[3] = {0, 0, 0}, x3_tr[3] = {0, 0, 0};
+    /// FP8 block-128 blob (kExpertType, fp8block.hpp): codes at the layout's offsets, the FP32 scale grids after down,
+    /// and the activation rows are float ([T][n_embd]) instead of Q8_1.
+    bool fp8 = false;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
