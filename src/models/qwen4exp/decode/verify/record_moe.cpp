@@ -58,6 +58,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (f.exl3)
             for (int r = 0; r < 3; ++r) L.x3_suh[r] = f.x3_suh[r], L.x3_svh[r] = f.x3_svh[r], L.x3_tr[r] = f.x3_tr[r];
         DmPlan* P = v_.dm_->plan;
+        // the FP8 and EXL3 experts run the tail's own kernels on the plan's lists (dec_moe_tail.cuh); other layers
+        // without glue run the grouped kernels
+        auto tail = [&](const DmTailLists& ls) {
+            if (f.fp8) dec_moe_fp8_tail(ls, v_.nat_xf_, (float*) v_.hit_scratch_, parts_out, (int) N, (int) g.n_ff,
+                                        (int) cap, cs);
+            else dec_moe_exl3_tail(ls, L, v_.nat_xq_, (float*) v_.hit_scratch_, parts_out, v_.dm_->vsync, cs);
+        };
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
         const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
@@ -123,14 +130,16 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
-            native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
+            if (f.fp8 || f.exl3) tail(DmTailLists{P->ptr, P->start, P->counts, P->dst, P->tok});
+            else native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
+                                       v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
         }
         if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+            if (f.fp8 || f.exl3) tail(DmTailLists{P->sptr, P->sstart, P->scounts, P->sdst, P->stok});
+            else native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
+                                       v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
         }
         stamp(l, 20);
         stamp(l, 21);

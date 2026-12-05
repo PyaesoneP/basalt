@@ -38,9 +38,17 @@ bool Verifier::dm_init(std::string& err) {
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+    // A layer's CUDA0 share runs the persistent kernels where dec_moe_formats_ok covers it, and the tail's own EXL3 or
+    // FP8 kernels otherwise (dec_moe_tail_formats_ok). The peer cards' persistent kernels cover dec_moe_formats_ok only,
+    // so with a peer card those other layers keep the tail off.
+    bool peered = peer_ != nullptr && peer_->valid();
+    for (PeerExperts* xpe : xpeers_) peered = peered || (xpe != nullptr && xpe->valid());
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";
+        if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) continue;
+        if (peered) why = "a peer card's kernels do not cover an expert format";
+        else if (!dec_moe_tail_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type))
+            why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
         basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);

@@ -61,6 +61,7 @@ struct DmRouteArgs {
     long long blob = 0;
     DmPlan* plan = nullptr;          ///< device
     void* xq = nullptr;              ///< device: n_tok q8_1 rows (block_q8_1, n_embd / 32 per row)
+    float* xf = nullptr;             ///< device: n_tok float rows (n_embd each) of the FFN input, written with the plan; null: none
     DmRing* ring_m = nullptr;        ///< mapped: this ring's header
     float* x_m = nullptr;            ///< mapped: this ring's FFN input (written when the CPU has entries)
     void* xq_m = nullptr;            ///< mapped: this ring's q8_1 rows (written when the peer has entries, or `rows`)
@@ -128,6 +129,27 @@ struct DmGlueArgs {
     const unsigned int* landed_need = nullptr;
     const unsigned int* landed_stop = nullptr;   ///< mapped: UINT32_MAX ends the wait (a released window)
 };
+/// One tier's grouped lists on the device (the route's plan, or its staged share): group g's blob is ptr[g] and its entries
+/// are [start[g], start[g + 1]), each with its output row dst[e] and token tok[e]; *n_groups counts the groups.
+struct DmTailLists {
+    const unsigned long long* ptr;
+    const int32_t* start;
+    const int32_t* n_groups;
+    const int32_t* dst;
+    const int32_t* tok;
+};
+/// Whether the device-planned tail's own kernels (dec_moe_tail.cuh) cover a layer: FP8 block-128 experts of the Qwen4-35B-A3B
+/// shape (n_embd 2048, n_ff 512), or EXL3 experts with one type for the three projections (n_embd, n_ff multiples of 128).
+bool dec_moe_tail_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1);
+/// The FP8 experts of the device-planned tail: h ([cap][n_ff] floats) takes the SwiGLU rows, out the down rows at each
+/// entry's dst; xf: the FFN input's float rows.
+void dec_moe_fp8_tail(const DmTailLists& l, const float* xf, float* h, float* out, int n_embd, int n_ff, int cap,
+                      void* stream);
+/// The EXL3 experts of the device-planned tail, as one persistent launch (the same contract; xq: the route's q8_1 rows; sync:
+/// the tail's counter words, zero on entry).
+void dec_moe_exl3_tail(const DmTailLists& l, const NativeExpertLayout& L, const void* xq, float* h, float* out,
+                       unsigned int* sync, void* stream);
+
 /// Whether dec_moe_glue covers L (the DEC_GU2=2 chain's formats and settings).
 bool dec_moe_glue_ok(const NativeExpertLayout& L);
 /// `scratch` / `out` / `cap` as native_expert_grouped's (entries cap, rows into out at the entry's index).
