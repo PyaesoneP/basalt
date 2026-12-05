@@ -84,8 +84,9 @@ struct Options : CommonOptions {
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
-    /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
+    /// CPU computes the rest (host-planned verify windows).  Negative: set from the startup link probe; --pcie-frac sets it.
     double pcie_frac = -1.0;
+    bool pcie_frac_given = false;   // --pcie-frac on the command line: no probe sets the share
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into the VRAM tier in
     /// place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 4;
