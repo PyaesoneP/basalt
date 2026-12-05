@@ -83,6 +83,23 @@ constexpr int kChunkRows = 8192;
 
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
+// A projector tensor's values as F32: an F32 tensor (ggml type 0) as it is, or a BF16 one (type 30, the checkpoint's dtype)
+// widened, which is exact: a BF16 value is the high half of its F32. False when the type or the element count differs.
+bool f32_values(const TensorRef& t, int64_t count, float* dst) {
+    if (t.elems() != count) return false;
+    if (t.type == 0) {
+        std::memcpy(dst, t.data, (size_t) count * sizeof(float));
+        return true;
+    }
+    if (t.type != 30) return false;
+    const auto* src = (const uint16_t*) t.data;
+    for (int64_t i = 0; i < count; ++i) {
+        const uint32_t bits = (uint32_t) src[i] << 16;
+        std::memcpy(dst + i, &bits, sizeof bits);
+    }
+    return true;
+}
+
 }  // namespace
 
 struct CudaEncoder::Impl {
@@ -339,25 +356,36 @@ struct CudaEncoder::Impl {
             if (!t) { ok = false; return; }
             std::memcpy(image + off, t->data, (size_t) count * esize);
         };
-        auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
+        // F32 tensors come as F32 or as the checkpoint's BF16 (a pack keeps that dtype): widened here, exactly
+        auto f32 = [&](size_t off, const std::string& n, int64_t c) {
+            const TensorRef* t = m.find(n);
+            if (!t || !f32_values(*t, c, (float*) (image + off))) {
+                er = "the projector has no F32 or BF16 tensor " + n + " of the right size";
+                ok = false;
+            }
+        };
         auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
         if (hy4) {
             f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * 768);
             f32(o_newline, "v.image_newline", proj);
         } else {
-            const auto* w0 = m.need("v.patch_embd.weight", 0, (int64_t) E * 768, er);
-            const auto* w1 = m.need("v.patch_embd.weight.1", 0, (int64_t) E * 768, er);
-            if (w0 && w1) {
+            // the two temporal taps are summed (an image is two equal frames); a video group's taps stay apart
+            std::vector<float> tap0((size_t) E * 768), tap1((size_t) E * 768);
+            const TensorRef* w0 = m.find("v.patch_embd.weight");
+            const TensorRef* w1 = m.find("v.patch_embd.weight.1");
+            if (w0 && w1 && f32_values(*w0, (int64_t) E * 768, tap0.data()) && f32_values(*w1, (int64_t) E * 768, tap1.data())) {
                 float* w = (float*) (image + o_wpatch);
-                for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = ((const float*) w0->data)[i] + ((const float*) w1->data)[i];
-                // a video group's taps apart: per channel, tap 0's 256 weights then tap 1's
+                for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = tap0[i] + tap1[i];
                 float* w2 = (float*) (image + o_wpatch2);
                 for (size_t e = 0; e < (size_t) E; ++e)
                     for (size_t c = 0; c < 3; ++c) {
-                        std::memcpy(w2 + e * 1536 + c * 512, (const float*) w0->data + e * 768 + c * 256, 256 * sizeof(float));
-                        std::memcpy(w2 + e * 1536 + c * 512 + 256, (const float*) w1->data + e * 768 + c * 256, 256 * sizeof(float));
+                        std::memcpy(w2 + e * 1536 + c * 512, tap0.data() + e * 768 + c * 256, 256 * sizeof(float));
+                        std::memcpy(w2 + e * 1536 + c * 512 + 256, tap1.data() + e * 768 + c * 256, 256 * sizeof(float));
                     }
-            } else ok = false;
+            } else {
+                er = "the projector's patch embedding taps are not F32 or BF16 of the right size";
+                ok = false;
+            }
         }
         f32(o_bpatch, "v.patch_embd.bias", E);
         f32(o_pos, "v.position_embd.weight", hy4 ? (int64_t) E * edge * edge : (int64_t) E * 2304);
