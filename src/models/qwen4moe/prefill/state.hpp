@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common.hpp"
-#include "staging.hpp"
+#include "basalt/prefill/stager.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4moe/prefill/prefill.hpp"
 #include "basalt/models/qwen4moe/decode/mtp.hpp"

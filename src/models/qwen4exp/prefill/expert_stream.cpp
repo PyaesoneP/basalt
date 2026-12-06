@@ -43,7 +43,7 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             if (other_card(e) != nullptr) continue;
             if (m.src->pinned(l, e)) continue;
             job_of[j] = (int) js.size();
-            Stager::Job pj{nullptr, 0};
+            Stager::Job pj;
             if (make_piece_job(*m.src, l, e, pj)) {   // EXL3: the stager reads the expert's roles from the file
                 js.push_back(pj);
                 continue;

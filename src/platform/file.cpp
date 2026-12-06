@@ -231,6 +231,15 @@ int open_unbuffered(const std::string& path) {
         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
 }
 
+bool file_identity(int fd, uint64_t& dev, uint64_t& ino) {
+    if (fd < 0) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), &info)) return false;
+    dev = info.dwVolumeSerialNumber;
+    ino = ((uint64_t) info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return true;
+}
+
 int open_write_utf8(const std::string& path) {
     return _wopen(to_wide_path(path).c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 }
@@ -360,6 +369,15 @@ int open_unbuffered(const std::string& path) {
     // The same flag taken from the path directly. A file system that refuses it answers -1, and the caller reads the
     // bytes cached, which is the copy the flag exists to avoid.
     return ::open(path.c_str(), O_RDONLY | O_DIRECT);
+}
+
+bool file_identity(int fd, uint64_t& dev, uint64_t& ino) {
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0) return false;
+    dev = (uint64_t) st.st_dev;
+    ino = (uint64_t) st.st_ino;
+    return true;
 }
 
 int open_write_utf8(const std::string& path) {

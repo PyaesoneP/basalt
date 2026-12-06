@@ -74,7 +74,7 @@ bool Prefill::Run::Chunk::start_stream() {
                     // EXL3: the stager reads the expert's roles from the file, so no blob() is taken here (a staging slot
                     // would not outlive the layers this loop runs through).
                     const bool streamed = !m.src->pinned(l, e);
-                    Stager::Job pj{nullptr, 0};
+                    Stager::Job pj;
                     if (streamed && make_piece_job(*m.src, l, e, pj)) {
                         job = (int) js.size();
                         js.push_back(pj);

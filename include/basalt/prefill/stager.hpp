@@ -1,46 +1,51 @@
+// include/basalt/prefill/stager.hpp - the prompt path's host copies of the experts the arena did not pin.
+//
+// The experts the arena could not pin are copied into pinned buffers by these threads, ahead of the launches. Copied
+// in line by the launching thread they would leave the GPU without queued work while each memcpy runs. Job j - a
+// layer's j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of
+// job j - kRing (recorded by the launching thread, `issued`) is done.
 #pragma once
 
-#include "common.hpp"
-#include "basalt/models/qwen4moe/prefill/prefill.hpp"
-#include "basalt/models/qwen4moe/decode/mtp.hpp"
-#include "basalt/core/progress.hpp"
+#include "basalt/core/expert_source.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/models/qwen4moe/geometry.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/models/qwen4moe/decode/layer.hpp"
-#include "basalt/models/qwen4moe/decode/native_head.hpp"
-#include "basalt/core/peer_experts.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/log.hpp"
-#include <algorithm>
+#include "basalt/prefill/direct_fd_cache.hpp"
+
+#include <cuda_runtime.h>
+
 #include <atomic>
+#include <cerrno>
+#include <condition_variable>
 #include <cstring>
-#include <thread>
-#include <utility>
-#include <vector>
 #include <memory>
 #include <mutex>
-#include <condition_variable>
-#include <cerrno>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace basalt::prefill {
-using namespace detail;
 
-// The experts the arena could not pin are copied into pinned buffers by these threads, ahead of the launches.  Copied
-// in line by the launching thread they would leave the GPU without queued work while each memcpy runs.  Job j - a layer's
-// j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
-// j - kRing (recorded by the launching thread, `issued`) is done.
 struct Stager {
     // the pinned ring's depth: how far the host copies can run ahead of the DMAs of the unpinned experts' blobs
     int kRing = 32;
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
     // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`.  An EXL3 blob is `np` ranges of the checkpoint files (`parts`), read as one span into its
+    // are copied from `src`. An EXL3 blob is `np` ranges of the checkpoint files (`parts`), read as one span into its
     // place of the buffer: the job then keeps no pointer into the source's staging slots, so it can wait for its turn.
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; int np = 0; core::FilePiece parts[3]; };
+    // `entry` keeps a stable indirection to the current direct-or-buffered descriptor.
+    struct Job {
+        const uint8_t* src;
+        size_t bytes;
+        int fd = -1;
+        uint64_t off = 0;
+        int np = 0;
+        core::FilePiece parts[3];
+        DirectFdCache::Entry* entry = nullptr;
+    };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
     std::vector<uint8_t*> buf;
@@ -61,6 +66,7 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = -1;
+    DirectFdCache direct;
 
     bool init(size_t blob_bytes, int nthreads) {
         cudaGetDevice(&device);
@@ -121,7 +127,11 @@ struct Stager {
                 if (jb.np > 0) {   // an EXL3 blob: its roles, read as one span of the file (the mapping when that fails)
                     core::read_file_pieces(jb.parts, jb.np, buf[b]);
                 } else if (jb.fd >= 0) {
-                    if (!read_range(jb.fd, jb.off, jb.bytes, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
+                    const int fd = direct.read_fd(jb.entry, jb.fd);
+                    if (!read_file(jb, fd, buf[b])) {
+                        direct.mark_failed(jb.entry, fd);                // redirects unclaimed jobs in this batch
+                        std::memcpy(buf[b], jb.src, jb.bytes);           // the mapping as the fallback
+                    }
                 } else {
                     const size_t a = (size_t) j + kAhead;
                     if (a < jobs.size() && jobs[a].fd < 0 && jobs[a].np == 0)
@@ -133,11 +143,11 @@ struct Stager {
             }
         }
     }
-    static bool read_range(int fd, uint64_t off, size_t bytes, uint8_t* dst) {
+    static bool read_file(const Job& jb, int fd, uint8_t* dst) {
         size_t done = 0;
-        while (done < bytes) {
+        while (done < jb.bytes) {
             // One chunk per call, so a count short of the rest is normal and this loop picks up where it stopped.
-            const int64_t n = basalt::platform::pread(fd, dst + done, bytes - done, off + done);
+            const int64_t n = basalt::platform::pread(fd, dst + done, jb.bytes - done, jb.off + done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             done += (size_t) n;
@@ -164,9 +174,20 @@ struct Stager {
         }
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
         bool any_file = false;
+        // The same pack fd commonly backs many experts in a layer. Revalidate it once per batch, not once per job;
+        // the previous layer is finished before start(), so a descriptor reuse at a batch boundary is still caught.
+        std::unordered_map<int, DirectFdCache::Entry*> entries_this_batch;
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (jobs[i].fd >= 0 || jobs[i].np > 0) any_file = true;
-            else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
+            if (jobs[i].np > 0) {
+                any_file = true;
+            } else if (jobs[i].fd >= 0) {
+                auto [it, inserted] = entries_this_batch.emplace(jobs[i].fd, nullptr);
+                if (inserted) it->second = direct.get(jobs[i].fd);
+                jobs[i].entry = it->second;
+                any_file = true;
+            } else if (i < kAhead) {
+                basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
+            }
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
@@ -192,16 +213,23 @@ struct Stager {
         while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     }
 };
-// A stager job for the expert's blob `b`: read from the model file when that is where it lives.
+
+/// A stager job for the expert's blob `b`: read from the model file when that is where it lives.
 inline Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const uint8_t* b, size_t bytes) {
-    Stager::Job j{b, bytes};
+    Stager::Job j;
+    j.src = b;
+    j.bytes = bytes;
     int fd = -1;
     uint64_t off = 0;
-    if (src.file_extent(l, e, fd, off)) { j.fd = fd; j.off = off; }
+    if (src.file_extent(l, e, fd, off)) {
+        j.fd = fd;
+        j.off = off;
+    }
     return j;
 }
-// A stager job for an expert the file holds in pieces (EXL3): the stager reads its roles itself, so no blob() call is
-// needed.  False, and no job, for any other expert.
+
+/// A stager job for an expert the file holds in pieces (EXL3): the stager reads its roles itself, so no blob() call is
+/// needed. False, and no job, for any other expert.
 inline bool make_piece_job(core::ExpertSource& src, int64_t l, int32_t e, Stager::Job& j) {
     const int np = src.file_pieces(l, e, j.parts);
     if (np <= 0) return false;
@@ -210,6 +238,5 @@ inline bool make_piece_job(core::ExpertSource& src, int64_t l, int32_t e, Stager
     for (int p = 0; p < np; ++p) j.bytes += j.parts[p].bytes;
     return true;
 }
-
 
 }  // namespace basalt::prefill
