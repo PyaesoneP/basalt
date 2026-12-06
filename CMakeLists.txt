@@ -2125,6 +2125,15 @@ target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels cor
 basalt_embed_manifest(ple_reader_test)
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 endif()
+if(BASALT_MODEL_QWEN4MOE)
+# the same selftest against qwen4moe's table and its batched window prefetch
+add_executable(ple_reader_qwen4moe_test tests/ngram/ple_reader_test.cpp)
+target_compile_definitions(ple_reader_qwen4moe_test PRIVATE BASALT_PLE_QWEN4MOE)
+target_include_directories(ple_reader_qwen4moe_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(ple_reader_qwen4moe_test PRIVATE model_qwen4moe_kernels kernels kernels_cpu core ${_gpu_runtime_target})
+basalt_embed_manifest(ple_reader_qwen4moe_test)
+basalt_gpu_test(NAME ple_reader_qwen4moe_selftest COMMAND ple_reader_qwen4moe_test --selftest)
+endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
