@@ -52,6 +52,12 @@ void prepare(void* stream);
 void prepare_pool(int n);
 /// y[c][r] = (x_c W)[r] for ncols activations given as the engine's q8_1 blocks (n_in / 32 a column), y_c n_out apart.
 void mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Two projections of one q8_1 input in one mv launch (dense_tc_pair's EXL3): y0 and y1 for the same ncols
+/// activations, each output bitwise the same for every ncols and column as mmvq's.  A job's input split counts the
+/// call's jobs of its K and codebook together where an SM keeps three or more of mv's blocks (the vendored
+/// mv_split's call_groups): there a job's order can be the call's own rather than its matrix's.
+void mmvq_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+               const void* x_q8_1, int n_in, int ncols, void* stream);
 /// The same from F32 activations (x_c n_in floats apart).
 void gemv_f32(int t, const void* w, const float* x, float* y, int n_in, int n_out, int ncols, void* stream);
 /// The loaders register each device blob with its shape: the row-slice dequantizers (dequant_f16 / dequant_bf16, the

@@ -13,6 +13,7 @@
 // weights are constant).  The q8_1 columns are read through L1.
 #include "basalt/models/qwen4moe/kernels/dense_tc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -1109,15 +1110,19 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
+    // EXL3 (162..176): the vendored kernels' mv runs the trellis (exl3n::mmvq), on % 128 shapes
+    if (exl3n::is_type(t)) return exl3n::enabled() && n_in > 0 && n_in % 128 == 0;
     return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
+    if (exl3n::is_type(t)) return dense_tc_supported(t, n_in) && n_out > 0 && n_out % 128 == 0;
     if (t == 21) return n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
     return dense_tc_supported(t, n_in);
 }
 
 bool dense_tc_type_on(int t) noexcept {
+    if (exl3n::is_type(t)) return true;   // dense_tc_supported gates those on the build running EXL3
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
 }
@@ -1129,6 +1134,9 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
+    if (exl3n::is_type(type)) {   // the trellis: the vendored kernels' mv, the call native_mmvq makes for EXL3
+        exl3n::mmvq(type, w, x, y, n_in, n_out, ncols, s);
+    } else {
     switch (type) {
         case 12: launch<12>(w, x, y, n_in, n_out, ncols, s); break;
         case 13: launch<13>(w, x, y, n_in, n_out, ncols, s); break;
@@ -1139,6 +1147,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         case 8: launch<8>(w, x, y, n_in, n_out, ncols, s); break;
         default: launch<23>(w, x, y, n_in, n_out, ncols, s); break;
     }
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dense_tc: %s", cudaGetErrorString(e));
@@ -1147,6 +1156,11 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+    if (exl3n::is_type(t0) || exl3n::is_type(t1)) {
+        // one family per call: mv takes the two EXL3 matrices as its jobs.  n_out's % 128 is the loaders' - a
+        // registered blob's shape - so the gate checks the input alone
+        return exl3n::is_type(t0) && exl3n::is_type(t1) && exl3n::enabled() && n_in > 0 && n_in % 128 == 0;
+    }
     auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
@@ -1159,6 +1173,15 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
         std::exit(1);
+    }
+    if (exl3n::is_type(t0)) {   // both EXL3 (the gate admits one family): one mv launch, the two matrices its jobs
+        exl3n::mmvq_pair(t0, w0, y0, n_out0, t1, w1, y1, n_out1, x_q8_1, n_in, ncols, (cudaStream_t) stream);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
     }
     int smem = 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     static std::atomic<bool> attr[64];

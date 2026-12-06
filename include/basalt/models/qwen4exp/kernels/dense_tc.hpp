@@ -15,6 +15,10 @@
 //
 // Weights are the GGUF row-major blocks; x_q8_1 holds ncols (1..8) columns of n_in / 32 q8_1 blocks.  n_in must be a
 // multiple of 512, x_q8_1 16-byte aligned.  Needs thread-block clusters.
+//
+// The EXL3 types (162..176) run on the vendored kernels' mv instead (exl3n::mmvq, and exl3n::mmvq_pair for the pair -
+// the calls native_mmvq makes for them, so a column's bits are native_mmvq's): % 128 shapes, the mv's own blob layout,
+// no clusters.  A pair's two matrices are one mv launch's two jobs, each output bitwise its own.
 #pragma once
 
 #include <cstddef>
@@ -47,7 +51,8 @@ void dense_tc_l2_prefetch(const void* w, std::size_t bytes, void* stream);
 /// Which verify projections take dense_tc for every window width (bits): 1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q,
 /// 16 QSA out, 32 QSA k/v.
 int dense_tc_mask();
-/// The weight types dense_tc takes: Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0.
+/// The weight types dense_tc takes: Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0, and the EXL3 types 162..176
+/// (dense_tc_supported gates those on the build running EXL3).
 bool dense_tc_type_on(int ggml_type) noexcept;
 
 }  // namespace basalt::kernels

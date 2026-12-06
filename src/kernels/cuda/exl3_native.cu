@@ -94,6 +94,24 @@ void prepare_pool(int n) {
 void mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     run(mat_of(t, w, n_in, n_out), nullptr, x_q8_1, y, ncols, (cudaStream_t) stream);
 }
+void mmvq_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+               const void* x_q8_1, int n_in, int ncols, void* stream) {
+    const x3::Mat m0 = mat_of(t0, w0, n_in, n_out0), m1 = mat_of(t1, w1, n_in, n_out1);
+    // in runs of kMaxMvCols activations (each column's bits do not depend on the others)
+    for (int c0 = 0; c0 < ncols; c0 += x3::kMaxMvCols) {
+        x3::MvJob j[2];
+        const int nc = ncols - c0 < x3::kMaxMvCols ? ncols - c0 : x3::kMaxMvCols;
+        for (int p = 0; p < 2; ++p) {
+            const x3::Mat& m = p == 0 ? m0 : m1;
+            j[p].m = &m;
+            j[p].ncol = nc;
+            j[p].xq = (const char*) x_q8_1 + (size_t) c0 * (m.k / 32) * 36, j[p].xq_cs = (size_t) (m.k / 32) * 36;
+            j[p].y = (p == 0 ? y0 : y1) + (size_t) c0 * m.n, j[p].y_cs = (size_t) m.n;
+        }
+        if (!x3::mv(j, 2, (cudaStream_t) stream))
+            throw std::runtime_error("exl3: mv failed (a stream without exl3n::prepare inside a capture?)");
+    }
+}
 void gemv_f32(int t, const void* w, const float* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     run(mat_of(t, w, n_in, n_out), x, nullptr, y, ncols, (cudaStream_t) stream);
 }
@@ -192,6 +210,8 @@ const char* why_not() {
 void prepare(void*) {}
 void prepare_pool(int) {}
 void mmvq(int, const void*, const void*, float*, int, int, int, void*) { throw std::runtime_error(why_not()); }
+void mmvq_pair(int, const void*, float*, int, int, const void*, float*, int, const void*, int, int,
+               void*) { throw std::runtime_error(why_not()); }
 void gemv_f32(int, const void*, const float*, float*, int, int, int, void*) { throw std::runtime_error(why_not()); }
 void dequant_rows(int, const void*, uint16_t*, bool, int, int, int, int, void*) { throw std::runtime_error(why_not()); }
 void dequant_rows_any(const void*, uint16_t*, bool, int64_t, int64_t, int64_t, void*) { throw std::runtime_error(why_not()); }
