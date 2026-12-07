@@ -1,6 +1,6 @@
-// The prompt stager's direct descriptor cache: a read through the unbuffered handle gets the file's bytes, a failure
-// demotes the file to the source descriptor, and a reused descriptor number is revalidated before its old handle is
-// trusted.
+// The prompt stager's direct descriptor cache: a read through the unbuffered handle gets the file's bytes, a blob on
+// the pack's 256-byte grid is read from an aligned span and handed back at its shift, a failure demotes the file to
+// the source descriptor, and a reused descriptor number is revalidated before its old handle is trusted.
 #include "basalt/prefill/stager.hpp"
 
 #include "basalt/platform/direct_file.hpp"
@@ -82,6 +82,30 @@ int main() {
         for (size_t i = 0; i < kBytes; ++i) same = same && buf[i] == (uint8_t) (i * 31 + 7);
         check("read bytes", same);
         basalt::platform::DirectFile::free_aligned(buf);
+    }
+
+    // A pack places its blobs on a 256-byte grid, so a blob's offset and length are not on the block grid an
+    // unbuffered read requires. The read must fetch the aligned span, leave the blob at its shift, and not demote
+    // the file.
+    {
+        constexpr size_t kShift = 256, kSpanBytes = 769;
+        uint8_t* span = (uint8_t*) basalt::platform::DirectFile::alloc_aligned(kBytes);
+        check("span buffer", span != nullptr);
+        if (span != nullptr && entry != nullptr) {
+            const bool was_unbuffered = entry->unbuffered;
+            basalt::prefill::Stager::Job job;
+            job.bytes = kSpanBytes;
+            job.fd = fd;
+            job.off = kShift;
+            job.entry = entry;
+            check("256-grid read", basalt::prefill::Stager::read_file(job, cache.read_fd(entry, fd), span));
+            bool same = true;
+            for (size_t i = 0; i < kSpanBytes; ++i)
+                same = same && span[kShift + i] == (uint8_t) ((kShift + i) * 31 + 7);
+            check("256-grid read bytes", same);
+            check("256-grid read stays direct", !was_unbuffered || (entry->unbuffered && !entry->degraded));
+        }
+        if (span != nullptr) basalt::platform::DirectFile::free_aligned(span);
     }
 
     // A direct failure changes the entry seen by jobs that have not begun their read. The old descriptor stays in

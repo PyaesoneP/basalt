@@ -4,6 +4,10 @@
 // in line by the launching thread they would leave the GPU without queued work while each memcpy runs. Job j - a
 // layer's j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of
 // job j - kRing (recorded by the launching thread, `issued`) is done.
+//
+// A pack places its expert blobs on a 256-byte grid, while an unbuffered read wants its file offset and its length on
+// the device's block grid. A file-backed job therefore reads the aligned span that holds its blob and keeps the blob
+// at that span's shift; wait() hands the caller the blob, not the span's start.
 #pragma once
 
 #include "basalt/core/expert_source.hpp"
@@ -48,6 +52,10 @@ struct Stager {
     };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
+    // An unbuffered read's offset and length must sit on the device's block grid. 4 KiB covers a 512e and a 4Kn drive
+    // without asking the volume, and every buffer is allocated with kSpanPad so a blob fits after its span's shift.
+    static constexpr size_t kDirectAlign = 4096;
+    static constexpr size_t kSpanPad = 2 * kDirectAlign;
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
@@ -75,10 +83,10 @@ struct Stager {
         dma_done.assign((size_t) kRing, nullptr);
         pageable.resize(kRing);
         for (int i = 0; i < kRing; ++i) {
-            pinned[i] = cudaHostAlloc((void**) &buf[i], blob_bytes, cudaHostAllocDefault) == cudaSuccess;
+            pinned[i] = cudaHostAlloc((void**) &buf[i], blob_bytes + kSpanPad, cudaHostAllocDefault) == cudaSuccess;
             if (!pinned[i]) {
                 cudaGetLastError();
-                pageable[(size_t) i].resize(blob_bytes);
+                pageable[(size_t) i].resize(blob_bytes + kSpanPad);
                 buf[i] = pageable[(size_t) i].data();
             }
             if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
@@ -127,10 +135,12 @@ struct Stager {
                 if (jb.np > 0) {   // an EXL3 blob: its roles, read as one span of the file (the mapping when that fails)
                     core::read_file_pieces(jb.parts, jb.np, buf[b]);
                 } else if (jb.fd >= 0) {
-                    const int fd = direct.read_fd(jb.entry, jb.fd);
+                    int fd = direct.read_fd(jb.entry, jb.fd);
+                    // A pageable buffer is not on the direct read's grid: only the file cache can fill it.
+                    if (((std::uintptr_t) buf[b] & (kDirectAlign - 1)) != 0) fd = jb.fd;
                     if (!read_file(jb, fd, buf[b])) {
                         direct.mark_failed(jb.entry, fd);                // redirects unclaimed jobs in this batch
-                        std::memcpy(buf[b], jb.src, jb.bytes);           // the mapping as the fallback
+                        std::memcpy(buf[b] + direct_shift(jb), jb.src, jb.bytes);   // the mapping as the fallback
                     }
                 } else {
                     const size_t a = (size_t) j + kAhead;
@@ -143,14 +153,24 @@ struct Stager {
             }
         }
     }
+    /// Where the blob sits in its aligned span; 0 for the jobs that are not read from the model file.
+    static size_t direct_shift(const Job& jb) {
+        return jb.np == 0 && jb.fd >= 0 ? (size_t) (jb.off & (kDirectAlign - 1)) : 0;
+    }
     static bool read_file(const Job& jb, int fd, uint8_t* dst) {
+        // The span starts at the aligned offset below the blob and covers the blob's bytes plus its shift, rounded up
+        // to the grid. Its tail can run past EOF by that rounding: a short read is complete once the blob's own bytes
+        // are in. A direct read through a 256-grid blob would otherwise fail with EINVAL and demote the file.
+        const size_t shift = direct_shift(jb);
+        const uint64_t off = jb.off - shift;
+        const size_t want = (shift + jb.bytes + kDirectAlign - 1) & ~(kDirectAlign - 1);
         size_t done = 0;
-        while (done < jb.bytes) {
-            // One chunk per call, so a count short of the rest is normal and this loop picks up where it stopped.
-            const int64_t n = basalt::platform::pread(fd, dst + done, jb.bytes - done, jb.off + done);
+        while (done < want) {
+            const int64_t n = basalt::platform::pread(fd, dst + done, want - done, off + done);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return false;
+            if (n <= 0) return done >= shift + jb.bytes;
             done += (size_t) n;
+            if (done >= shift + jb.bytes) return true;
         }
         return true;
     }
@@ -199,7 +219,7 @@ struct Stager {
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
         while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
-        return buf[j % kRing];
+        return buf[j % kRing] + direct_shift(jobs[(size_t) j]);
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
