@@ -132,6 +132,11 @@ struct FilePiece {
     uint64_t dst = 0;
     const uint8_t* mapped = nullptr;
     int direct = -1;
+    /// The file's unbuffered descriptor as it stands now: -1 once a read through it failed, so later pieces of the
+    /// file read buffered instead of retrying a read the file system refuses. The pieces of one file share it; a
+    /// reader takes `direct` from here, right before the read, rather than from a value a task captured earlier.
+    /// Not const: a reader that fails a read through the descriptor demotes it here, once, for every piece.
+    std::atomic<int>* direct_live = nullptr;
 };
 
 /// Reads the pieces of one blob (`n` ranges of one file) into `dst`.  The pieces are read as one span of the file: one
@@ -493,6 +498,9 @@ private:
         platform::MappedFile view;
         int fd = -1;
         int direct = -1;   ///< an unbuffered descriptor of the same file, or -1
+        /// `direct` as the readers see it: -1 once a read through the descriptor failed. Shared with the pieces cut
+        /// from this file, so a demotion stops every later task, not only the one that failed.
+        std::shared_ptr<std::atomic<int>> direct_live;
         const uint8_t* base = nullptr;
         uint64_t bytes = 0;
     };

@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -725,6 +726,50 @@ void test_host_memory_namespaced() {
 
 }  // namespace
 
+// A FilePiece whose unbuffered descriptor cannot deliver the bytes (here, the descriptor of an empty file) reads
+// the mapping once, then demotes the file: the next piece of the same file takes its buffered descriptor even though
+// the task still carries the old number.  This is the pf-reread demotion, on the EXL3 span reader.
+void test_direct_demotion() {
+    using namespace basalt::core;
+    constexpr uint64_t rb = 256, blob = 3 * rb;
+    TempDirectory dir;
+    const fs::path good = dir.path / "good.bin", empty = dir.path / "empty.bin";
+    {
+        std::vector<uint8_t> bytes(blob, 0);
+        std::fill(bytes.begin(), bytes.begin() + (ptrdiff_t) rb, 'g');
+        std::fill(bytes.begin() + (ptrdiff_t) rb, bytes.begin() + (ptrdiff_t) (2 * rb), 'u');
+        std::fill(bytes.begin() + (ptrdiff_t) (2 * rb), bytes.end(), 'd');
+        std::ofstream out(good, std::ios::binary | std::ios::trunc);
+        out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+        require((bool) out, "could not create the demotion test file");
+        std::ofstream empty_out(empty, std::ios::binary | std::ios::trunc);
+        require((bool) empty_out, "could not create the empty demotion file");
+    }
+    std::vector<uint8_t> mapped(blob, 0);
+    {
+        std::ifstream in(good, std::ios::binary);
+        in.read((char*) mapped.data(), (std::streamsize) mapped.size());
+        require((bool) in, "could not read the demotion test file");
+    }
+    const int fd = basalt::platform::open_fd_utf8(good.string());
+    const int bad = basalt::platform::open_fd_utf8(empty.string());
+    require(fd >= 0 && bad >= 0, "could not open the demotion test descriptors");
+    std::atomic<int> live{bad};
+    FilePiece pieces[3];
+    for (int r = 0; r < 3; ++r)
+        pieces[r] = FilePiece{fd, (uint64_t) r * rb, rb, (uint64_t) r * rb, mapped.data() + (size_t) r * rb, bad, &live};
+    std::vector<uint8_t> got(blob, 0);
+    require(!read_file_pieces(pieces, 3, got.data()), "a short unbuffered read was reported as complete");
+    require(got == mapped, "the short read did not fall back to the mapping");
+    require(live.load() == -1, "the failed unbuffered descriptor was not demoted");
+    // the same pieces, still naming the old descriptor, now read through the buffered one
+    std::fill(got.begin(), got.end(), 0);
+    require(read_file_pieces(pieces, 3, got.data()) && got == mapped,
+            "a demoted piece did not read through its buffered descriptor");
+    basalt::platform::close_fd(bad);
+    basalt::platform::close_fd(fd);
+}
+
 int main() {
     try {
         test_home_regions();
@@ -740,6 +785,7 @@ int main() {
         test_host_memory_namespaced();
         test_native_variable_layout();
         test_exl3_in_place();
+        test_direct_demotion();
             std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

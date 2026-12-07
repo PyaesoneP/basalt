@@ -123,4 +123,8 @@ void matvec_cpu(const uint8_t* codes, const float* scales, int64_t rows, int64_t
     }
 }
 
+// The blob layout's byte counts (moe_blob_bytes / moe_workspace_bytes): host-side layout arithmetic
+// inline in fp8block.hpp, so CPU-only targets size blobs without linking CUDA and kernels-only
+// targets link without kernels_cpu.
+
 }  // namespace basalt::kernels::fp8b

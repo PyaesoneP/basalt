@@ -179,6 +179,16 @@ bool available_memory_bytes(uint64_t& bytes) {
     return bytes > 0;
 }
 
+/// `p`'s unbuffered descriptor could not deliver the bytes it was asked for: the file reads buffered from now on.
+/// One failure is enough, because retrying the same descriptor on every job is what turns a refused read into a
+/// per-job mapping copy. The descriptor stays open (it is the map's file); only the readers stop choosing it.
+void demote_direct(const FilePiece& p, const char* why) {
+    if (p.direct < 0 || p.direct_live == nullptr) return;
+    int expected = p.direct;
+    if (p.direct_live->compare_exchange_strong(expected, -1))
+        basalt::log::warn("basalt", "EXL3 direct read failed (%s): descriptor %d reads buffered from now on", why, p.direct);
+}
+
 }  // namespace
 
 // ================================ THE FILE-BACKED SOURCE ================================
@@ -204,31 +214,56 @@ struct FileExpertSource::RoleReaders {
         ~ChunkBuf() { basalt::platform::free_aligned(data); }
     };
     static inline std::atomic<uint64_t> chunks_ok{0}, chunks_fallback{0};
+    /// The pieces' bytes read through the buffered descriptors, each from the mapping when its read fails.
+    static void read_roles(const FilePiece* pc, int n, uint8_t* dst) {
+        for (int i = 0; i < n; ++i) {
+            const FilePiece& x = pc[i];
+            if (!basalt::platform::pread_all(x.fd, dst + x.dst, x.bytes, x.offset))
+                std::memcpy(dst + x.dst, x.mapped, (size_t) x.bytes);   // the mapping, when the read fails
+        }
+    }
     static void read_chunk(const Task& t) {
-        thread_local ChunkBuf cb;
+        // the bytes the roles need; the span may be rounded past them to a block, and past the file's end
+        uint64_t need = 0;
+        for (const FilePiece& x : t.pc) {
+            const uint64_t s = std::max(t.ca, x.offset), e = std::min(t.cb, x.offset + x.bytes);
+            if (s >= e) continue;   // a piece outside this chunk contributes nothing
+            need = std::max(need, e - t.ca);
+        }
         const uint64_t len = t.cb - t.ca;
+        thread_local ChunkBuf cb;
         if (cb.cap < len) {
             basalt::platform::free_aligned(cb.data);
             cb.data = (uint8_t*) basalt::platform::alloc_aligned((size_t) len, 4096);
             cb.cap = cb.data != nullptr ? len : 0;
         }
+        // one task may see a descriptor another task demoted between this batch's planning and its read
+        const int fd = t.p.direct_live != nullptr ? t.p.direct_live->load(std::memory_order_relaxed) : t.p.direct;
+        if (fd < 0) {
+            read_roles(t.pc, 3, t.dst);
+            return;
+        }
         uint64_t done = 0;
         if (cb.data != nullptr) {
             while (done < len) {
-                const int64_t got = basalt::platform::pread(t.p.direct, cb.data + done, (size_t) (len - done), t.ca + done);
+                const int64_t got = basalt::platform::pread(fd, cb.data + done, (size_t) (len - done), t.ca + done);
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) break;
                 done += (uint64_t) got;
             }
         }
-        (done >= len ? chunks_ok : chunks_fallback)++;
-        if (done < len && chunks_fallback.load() <= 3)
-            basalt::log::warn("basalt", "direct chunk read short: %llu of %llu bytes at %llu (errno %d)", (unsigned long long) done,
-                              (unsigned long long) len, (unsigned long long) t.ca, errno);
+        const bool whole = done >= need;   // a read that stops at the file's last block still delivers every role byte
+        (whole ? chunks_ok : chunks_fallback)++;
+        if (!whole) {
+            demote_direct(t.p, "short chunk read");
+            if (chunks_fallback.load() <= 3)
+                basalt::log::warn("basalt", "direct chunk read short: %llu of %llu bytes at %llu (errno %d)", (unsigned long long) done,
+                                  (unsigned long long) need, (unsigned long long) t.ca, errno);
+        }
         for (const FilePiece& x : t.pc) {
             const uint64_t s = std::max(t.ca, x.offset), e = std::min(t.cb, x.offset + x.bytes);
             if (s >= e) continue;
-            if (cb.data != nullptr && e - t.ca <= done) std::memcpy(t.dst + x.dst + (s - x.offset), cb.data + (s - t.ca), (size_t) (e - s));
+            if (e - t.ca <= done) std::memcpy(t.dst + x.dst + (s - x.offset), cb.data + (s - t.ca), (size_t) (e - s));
             else std::memcpy(t.dst + x.dst + (s - x.offset), x.mapped + (s - x.offset), (size_t) (e - s));   // the mapping
         }
     }
@@ -246,8 +281,7 @@ struct FileExpertSource::RoleReaders {
     }
     static void read(const Task& t) {
         if (t.chunk) { read_chunk(t); return; }
-        if (!basalt::platform::pread_all(t.p.fd, t.dst + t.p.dst, t.p.bytes, t.p.offset))
-            std::memcpy(t.dst + t.p.dst, t.p.mapped, (size_t) t.p.bytes);   // the mapping, when the read fails
+        read_roles(&t.p, 1, t.dst);
     }
     void work() {
         std::unique_lock<std::mutex> lk(mu);
@@ -541,6 +575,21 @@ bool FileExpertSource::open_extents(std::string& err) {
         m.fd = platform::open_fd_utf8(path);
         if (m.fd < 0) { err = "FileExpertSource: cannot open " + path; return false; }
         m.direct = platform::open_unbuffered(path);   // -1 where the file system refuses it: the span reads buffered
+        m.direct_live = std::make_shared<std::atomic<int>>(m.direct);
+        if (m.direct >= 0) {
+            // The mapping, the buffered descriptor and the unbuffered one are three opens of one path. A file
+            // replaced between them leaves the readers on different bytes; the checks below are the only thing
+            // that notices, and the unbuffered one is the one that can be dropped without losing the run.
+            uint64_t dev = 0, ino = 0, ddev = 0, dino = 0;
+            if (!platform::file_identity(m.fd, dev, ino) || !platform::file_identity(m.direct, ddev, dino) ||
+                dev != ddev || ino != dino) {
+                platform::close_fd(m.direct);
+                m.direct = -1;
+                m.direct_live->store(-1);
+                basalt::log::warn("basalt", "FileExpertSource: the unbuffered descriptor of %s is not the open file; its reads stay buffered",
+                                  path.c_str());
+            }
+        }
         ext_maps_.push_back(std::move(m));
     }
     for (int64_t l = 0; l < n_layers_; ++l) {
@@ -641,7 +690,9 @@ int FileExpertSource::pieces(int64_t layer, int64_t expert, FilePiece (&out)[3])
         if (i >= lay.role_n.size()) return 0;
         const uint64_t off = lay.ext_off[k] + lay.role_at[i], bytes = lay.role_n[i];
         if (off > m.bytes || bytes > m.bytes - off) return 0;
-        out[r] = FilePiece{m.fd, off, bytes, at, m.base + (size_t) off, m.direct};
+        out[r] = FilePiece{m.fd, off, bytes, at, m.base + (size_t) off,
+                           m.direct_live != nullptr ? m.direct_live->load(std::memory_order_relaxed) : m.direct,
+                           m.direct_live.get()};
         at += bytes;
     }
     return 3;
@@ -901,8 +952,9 @@ bool read_file_pieces(const FilePiece* parts, int n, uint8_t* dst) {
         span.cap = span.data != nullptr ? ahi - alo : 0;
     }
     bool ok = span.data != nullptr;
+    const int direct = parts[0].direct_live != nullptr ? parts[0].direct_live->load(std::memory_order_relaxed) : parts[0].direct;
     if (ok) {
-        const int fd = parts[0].direct >= 0 ? parts[0].direct : parts[0].fd;
+        const int fd = direct >= 0 ? direct : parts[0].fd;
         // a file that ends inside the span gives a short read; the roles are whole once what they lie in is read
         uint64_t done = 0;
         while (done < ahi - alo) {
@@ -912,6 +964,7 @@ bool read_file_pieces(const FilePiece* parts, int n, uint8_t* dst) {
             done += (uint64_t) got;
         }
         ok = done >= hi - alo;
+        if (!ok) demote_direct(parts[0], "short span read");
     }
     for (int p = 0; p < n; ++p) {
         const FilePiece& x = parts[p];

@@ -44,10 +44,17 @@ struct MoeDecodeArgs {
     void* stream = nullptr;
 };
 
-/// Bytes of one expert's blob.
-size_t moe_blob_bytes(int64_t H, int64_t FF);
+/// Bytes of one expert's blob. Host-side layout arithmetic, inline so any target that sizes blobs
+/// resolves it without linking whichever kernels library happens to define it.
+inline size_t moe_blob_bytes(int64_t H, int64_t FF) {
+    const size_t codes = (size_t) 3 * H * FF;
+    const size_t scales = 4 * (size_t) (2 * (FF / kBlock) * (H / kBlock) + (H / kBlock) * (FF / kBlock));
+    return codes + scales;
+}
 /// Bytes of the workspace the routed-expert call needs for T tokens of K experts.
-size_t moe_workspace_bytes(int T, int K, int64_t H, int64_t FF);
+inline size_t moe_workspace_bytes(int T, int K, int64_t H, int64_t FF) {
+    return (size_t) T * K * (FF + H) * sizeof(float);
+}
 /// The routed experts of a decode window on the GPU (three launches: gate/up with SwiGLU, down, weighted combine).
 void moe_decode_gpu(const MoeDecodeArgs& a);
 

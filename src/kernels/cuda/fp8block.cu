@@ -262,15 +262,8 @@ dequant_expert_d_kernel(const uint8_t* __restrict__ blob, int64_t H, int64_t FF,
 
 }  // namespace
 
-size_t moe_blob_bytes(int64_t H, int64_t FF) {
-    const size_t codes = (size_t) 3 * H * FF;
-    const size_t scales = 4 * (size_t) (2 * (FF / kBlock) * (H / kBlock) + (H / kBlock) * (FF / kBlock));
-    return codes + scales;
-}
-
-size_t moe_workspace_bytes(int T, int K, int64_t H, int64_t FF) {
-    return (size_t) T * K * (FF + H) * sizeof(float);
-}
+// moe_blob_bytes / moe_workspace_bytes are host-side layout arithmetic, inline in fp8block.hpp:
+// every target that sizes blobs resolves them without linking a particular kernels library.
 
 void moe_decode_gpu(const MoeDecodeArgs& a) {
     cudaStream_t st = static_cast<cudaStream_t>(a.stream);
