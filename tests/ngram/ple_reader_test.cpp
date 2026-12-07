@@ -656,6 +656,140 @@ int window_prefetch_check(const std::string& dir) {
     std::printf("PleTable::prefetch_batch: %s\n", g_fail != fail0 ? "FAILED" : "OK");
     return g_fail != fail0 ? 1 : 0;
 }
+
+// The FP8 table read both ways from the same files: rows through one PleReader per segment file (the Direct
+// open, what the engine uses) against rows from read-only mappings of those files (the Mmap open, the A/B arm).
+// The synthetic index mirrors the real one's shape - segment offsets that are not multiples of the page or of
+// the row size, so rows start mid-page and some straddle into the next page; rows no segment holds; and a
+// batch whose rows land in every segment - so a wrong bucket, offset or straddle handling shows as a float
+// mismatch rather than as plausible data.
+int fp8_table_check(const std::string& dir) {
+    const int fail0 = g_fail;
+    std::mt19937 rng(11);
+    constexpr uint32_t rb = (uint32_t) k::PLE_ROW_BYTES_FP8;   // 128
+    struct Seg { uint64_t rows, off, size; std::string path; };
+    std::vector<Seg> segs = {
+        { 5000, 1984, 0, dir + "/ple_fp8_selftest_a.bin" },   // the real index's first segment offset
+        { 5000, 2106, 0, dir + "/ple_fp8_selftest_b.bin" },
+        { 4000, 3133, 0, dir + "/ple_fp8_selftest_c.bin" },
+    };
+    {   // each file: padding to the segment's offset, then random rows
+        std::vector<uint8_t> row(rb);
+        for (Seg& s : segs) {
+            std::ofstream f(s.path, std::ios::binary);
+            std::vector<uint8_t> head((size_t) s.off, 0xAB);
+            f.write((const char*) head.data(), (std::streamsize) head.size());
+            for (uint64_t i = 0; i < s.rows; ++i) {
+                for (auto& b : row) b = (uint8_t) rng();
+                f.write((const char*) row.data(), rb);
+            }
+            s.size = s.off + s.rows * rb;
+            f.close();
+        }
+    }
+    uint64_t rows = 0;
+    for (const Seg& s : segs) rows += s.rows;
+    std::ostringstream idx;
+    idx << "basalt fp8 ngram v1\n"
+        << "rows " << rows << "\n"
+        << "row_bytes " << rb << "\n"
+        << "dim " << k::PLE_HEAD_DIM << "\n"
+        << "scale_bits 16256\n"                                            // 0x3F80 << 16: the scale is 1.0
+        << "mult 6364136223846793005 -7046029254386353131 4700650253090706772\n"
+        << "head_offsets";
+    {   // 16 heads of 875 rows each, continuing from 0
+        uint64_t run = 0;
+        for (int h = 0; h < k::PLE_N_HEADS; ++h) { idx << " " << run; run += rows / k::PLE_N_HEADS; }
+        idx << "\nhead_vocab_sizes";
+        for (int h = 0; h < k::PLE_N_HEADS; ++h) idx << " " << rows / k::PLE_N_HEADS;
+        idx << "\n";
+    }
+    idx << "segments " << segs.size() << "\n";
+    for (const Seg& s : segs) idx << "seg " << s.rows << " " << s.off << " " << s.size << " " << s.path << "\n";
+
+    std::string err;
+    k::PleTable direct, mapped;
+    k::PleIoOptions dio, mio;
+    dio.max_inflight = 33;          // split across the three readers: 11 page reads in flight each
+    dio.cache_rows = 65536;
+    mio.mode = k::PleIo::Mmap;
+    CHECK(direct.open_fp8(idx.str(), "selftest", err, dio), "fp8 direct open: %s", err.c_str());
+    CHECK(mapped.open_fp8(idx.str(), "selftest", err, mio), "fp8 mmap open: %s", err.c_str());
+    CHECK(direct.is_open() && mapped.is_open(), "table not open");
+    CHECK(!std::strcmp(direct.format(), "FP8"), "format is %s", direct.format());
+    CHECK(direct.rows() == rows, "rows: %llu", (unsigned long long) direct.rows());
+    // the Direct arm's rows come from readers: the row cache is the sum of theirs, the mapped arm has none
+    CHECK(direct.cache_rows() > 0, "the Direct arm opened no readers");
+    CHECK(mapped.cache_rows() == 0, "the mapped arm has a row cache");
+
+    // single rows: every segment's first and last, a straddler of each segment, out-of-range, and random
+    std::vector<uint32_t> probe = { 0u, 4999u, 5000u, 9999u, 10000u, 13999u,
+                                    (uint32_t) rows, (uint32_t) rows + 1u, 0xFFFFFFFEu };
+    {
+        uint64_t row0 = 0;
+        for (const Seg& s : segs) {
+            for (uint64_t i = 0; i < s.rows; ++i) {
+                const uint64_t a = s.off + i * rb;
+                if (a / 4096 != (a + rb - 1) / 4096) { probe.push_back((uint32_t) (row0 + i)); break; }
+            }
+            row0 += s.rows;
+        }
+    }
+    for (int t = 0; t < 200; ++t) probe.push_back(rng() % (uint32_t) (rows + 64));   // random, some out-of-range
+    std::vector<float> ra(k::PLE_HEAD_DIM), rb2(k::PLE_HEAD_DIM);
+    for (uint32_t r : probe) {
+        direct.read_row(r, ra.data());
+        mapped.read_row(r, rb2.data());
+        CHECK(!std::memcmp(ra.data(), rb2.data(), ra.size() * sizeof(float)), "read_row %u differs", r);
+    }
+
+    auto rows_of = [&](size_t T) {
+        std::vector<uint32_t> r(T * k::PLE_N_HEADS);
+        for (auto& x : r) x = (rng() & 7) == 0 ? (uint32_t) rows + rng() % 64 : rng() % (uint32_t) rows;
+        return r;
+    };
+    auto same = [&](const std::vector<uint32_t>& rws, size_t T, const std::vector<float>& got, const char* what) {
+        std::vector<float> want(T * k::NG_N_EMBD);
+        std::string e;
+        CHECK(mapped.gather_rows(rws.data(), T, want.data(), e), "mapped gather: %s", e.c_str());
+        CHECK(!std::memcmp(want.data(), got.data(), T * k::NG_N_EMBD * sizeof(float)), "%s (T=%zu) differs from the mapped table",
+              what, T);
+    };
+    // batches: the rows land in every segment, in more than one per request
+    for (const size_t T : {1, 3, 17, 64, 300}) {
+        const std::vector<uint32_t> rws = rows_of(T);
+        std::vector<float> got(T * k::NG_N_EMBD);
+        std::string e;
+        CHECK(direct.gather_batch(rws.data(), T, got.data(), e), "gather_batch: %s", e.c_str());
+        same(rws, T, got, "fp8 batch");
+    }
+    // the decode shape: issue one token, collect before the next layer; gather() of the same rows agrees
+    {
+        const std::vector<uint32_t> tok = rows_of(1);
+        std::vector<float> got(k::NG_N_EMBD), want(k::NG_N_EMBD), g2(k::NG_N_EMBD);
+        std::string e;
+        CHECK(direct.issue(tok.data()), "issue");
+        CHECK(direct.collect(got.data(), e), "collect: %s", e.c_str());
+        CHECK(mapped.issue(tok.data()) && mapped.collect(want.data(), e), "mapped issue/collect: %s", e.c_str());
+        CHECK(!std::memcmp(got.data(), want.data(), got.size() * sizeof(float)), "decode token differs");
+        direct.gather(tok.data(), g2.data());
+        CHECK(!std::memcmp(g2.data(), want.data(), g2.size() * sizeof(float)), "gather differs");
+    }
+    // warming fetches into the readers' caches without decoding: the gathered values must not change
+    {
+        const std::vector<uint32_t> rws = rows_of(16);
+        std::vector<float> got(16 * k::NG_N_EMBD);
+        std::string e;
+        CHECK(direct.warm_rows(rws.data(), 16, e), "warm_rows: %s", e.c_str());
+        CHECK(direct.gather_batch(rws.data(), 16, got.data(), e), "gather after warm: %s", e.c_str());
+        same(rws, 16, got, "after warm");
+    }
+    direct.close();
+    mapped.close();
+    for (const Seg& s : segs) std::filesystem::remove(s.path);
+    std::printf("PleTable::open_fp8 readers: %s\n", g_fail != fail0 ? "FAILED" : "OK");
+    return g_fail != fail0 ? 1 : 0;
+}
 #endif
 
 }  // namespace
@@ -695,11 +829,14 @@ int main(int argc, char** argv) {
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
         int window = 0;
+        int fp8 = 0;
 #if defined(BASALT_PLE_QWEN4MOE)
         window = window_prefetch_check(dir);
+        fp8 = fp8_table_check(dir);
 #endif
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm
+               : window != 0 ? window : fp8;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

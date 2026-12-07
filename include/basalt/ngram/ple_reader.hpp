@@ -59,8 +59,11 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `workers`: issuing threads for the file (0 = the platform default, which suits one reader owning the
+    /// drive). A table spread over several files gives each its own reader; those pass a pool sized to their
+    /// in-flight depth instead, so eleven readers do not start eleven defaults' worth of threads.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, uint32_t workers = 0);
     /// Opens the table through a read-only memory map (`--ple-io ram`) instead of unbuffered SSD reads. With `lock`
     /// true, calls `lock_ram()` immediately; with `lock` false, maps the range so callers can account for `ram_bytes()`
     /// while sizing other host tiers and call `lock_ram()` afterwards. `issue` copies straight from the map.

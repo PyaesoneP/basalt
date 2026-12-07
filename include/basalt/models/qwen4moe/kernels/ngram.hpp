@@ -194,8 +194,9 @@ public:
     bool open_exl3(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
     /// Opens the FP8 n-gram table from its index text (`ngram.idx` of a qwen4moe pack, tools/convert/checkpoint_qwen4moe.py):
     /// "basalt fp8 ngram v1", the row count, the scale, the hash vectors (mult, head_offsets, head_vocab_sizes) and one
-    /// `seg <rows> <offset> <size> <path>` line per run of shards in a file. Each file is mapped read-only; the io options
-    /// do not apply (the rows are read from the mapping).
+    /// `seg <rows> <offset> <size> <path>` line per run of shards in a file. In Direct mode (the default) each file gets
+    /// one PleReader and the rows arrive as 4 KiB page reads; a filesystem without unbuffered reads falls back to the
+    /// read-only mappings (`Mmap`, `--ple-io ram`), which serve the same rows.
     bool open_fp8(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
     /// The hash constants of the open table: the index's for an FP8 table, the artifact's otherwise.
     PleConsts consts() const;
@@ -225,6 +226,11 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+    /// FP8 rows through the per-segment readers (open_fp8, unbuffered): the rows are bucketed by segment -
+    /// the segments are contiguous row ranges - each bucket goes out as one reader request, and the decoded
+    /// values land at their input position in `out` (PLE_HEAD_DIM floats per row).  False on an I/O error;
+    /// rows no segment holds decode to zeros.  Const: the readers are the table's I/O state.
+    bool fp8_gather(const uint32_t* rows, size_t n_rows, float* out, std::string& err) const;
 };
 
 

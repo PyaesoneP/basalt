@@ -19,6 +19,7 @@
 #include <cstring>
 #include <atomic>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -208,6 +209,11 @@ struct PleTable::Impl {
         uint64_t row0 = 0, rows = 0;
     };
     std::vector<Fp8Seg> fp8;
+    // With an unbuffered open (the default): one reader per segment file, so rows arrive as 4 KiB page reads
+    // instead of page faults on a mapping of the whole table.  `fp8` then holds the segments' row ranges only
+    // (no mapping), and `fp8_direct` says the rows come from `fp8_readers`.
+    std::vector<std::unique_ptr<basalt::ngram::PleReader>> fp8_readers;
+    bool fp8_direct = false;
     float fp8_scale = 1.0f;
     PleConsts fp8_consts{};
     /// The mapped bytes of row `r` (FP8), or null when no segment holds it.
@@ -450,7 +456,6 @@ bool PleTable::open_exl3(const std::string& index_text, const std::string& sourc
 // The FP8 n-gram table (tools/convert/checkpoint_qwen4moe.py writes the index). The rows are E4M3 codes times the
 // table's BF16 scale, read from each run of shards where the checkpoint's file holds them.
 bool PleTable::open_fp8(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io) {
-    (void) io;   // the rows are read from the mappings; the reader's I/O options do not apply
     close();
     std::istringstream in(index_text);
     std::string line;
@@ -508,6 +513,69 @@ bool PleTable::open_fp8(const std::string& index_text, const std::string& source
         err = source + ": the heads address " + std::to_string(run) + " rows, the table has " + std::to_string(rows);
         return false;
     }
+    uint32_t bits = (uint32_t) scale_bits << 16;
+    float scale = 0.f;
+    std::memcpy(&scale, &bits, sizeof scale);
+    impl_->fp8_scale = scale;
+    impl_->fp8_consts = PleConsts{};
+    for (int j = 0; j < 3; ++j) impl_->fp8_consts.mult[j] = (uint64_t) mult[j];
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+        impl_->fp8_consts.vocab[h] = (uint64_t) vocab[h];
+        impl_->fp8_consts.offset[h] = (uint64_t) offs[h];
+    }
+    impl_->fmt = PleFormat::FP8;
+    impl_->rb = (uint32_t) rb;
+    impl_->n_rows = rows;
+    impl_->data = nullptr;
+    impl_->mode = PleIo::Mmap;   // the rows come from the readers below or from the mappings; never the GGUF reader
+
+    if (io.mode == PleIo::Direct) {
+        // The rows arrive as 4 KiB page reads through one reader per segment file - the reader every other
+        // table format uses - instead of page faults on a mapping of the whole table, which a machine under
+        // memory pressure turns into milliseconds per token.  The configured in-flight depth and row cache
+        // are split across the segments, so the totals stay as asked.
+        const uint32_t per_inflight = std::max<uint32_t>(1, io.max_inflight / (uint32_t) segs.size());
+        const uint64_t per_cache = io.cache_rows / segs.size();
+        // One reader per segment, each with its own file: the readers' in-flight depths are what the drive sees
+        // at once, so each file's issuing pool is sized to its reader's depth rather than the platform default
+        // (which suits a single reader owning the drive) - eleven defaults' pools would be thousands of threads.
+        const uint32_t per_workers = std::min<uint32_t>(256, per_inflight + 8);
+        std::vector<std::unique_ptr<basalt::ngram::PleReader>> readers;
+        std::vector<Impl::Fp8Seg> ranges;
+        readers.reserve(segs.size());
+        uint64_t row0 = 0;
+        bool ok = true;
+        for (const Seg& s : segs) {
+            auto rd = std::make_unique<basalt::ngram::PleReader>();
+            if (!rd->open(s.path, s.off, s.rows, per_inflight, per_cache, err, (uint32_t) rb, per_workers)) {
+                err = source + ": " + s.path + ": " + err;
+                ok = false;
+                break;
+            }
+            rd->set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+            Impl::Fp8Seg seg;
+            seg.row0 = row0;
+            seg.rows = s.rows;
+            ranges.push_back(std::move(seg));
+            readers.push_back(std::move(rd));
+            row0 += s.rows;
+        }
+        if (ok) {
+            impl_->fp8 = std::move(ranges);
+            impl_->fp8_readers = std::move(readers);
+            impl_->fp8_direct = true;
+            basalt::log::info("basalt", "n-gram table: FP8 (%llu rows of %d bytes, scale %g) read from %zu files "
+                             "through unbuffered readers (%u page reads in flight each)",
+                             (unsigned long long) rows, rb, (double) scale, segs.size(), per_inflight);
+            return true;
+        }
+        // The readers close with `readers`.  The table falls back to the mappings below: a filesystem
+        // without unbuffered reads still serves the same rows, only slower under memory pressure.
+        basalt::log::warn("basalt", "FP8 n-gram table: unbuffered readers unavailable (%s); rows are read from "
+                         "mappings instead", err.c_str());
+        err.clear();
+    }
+
     std::vector<Impl::Fp8Seg> maps;
     maps.reserve(segs.size());
     uint64_t row0 = 0;
@@ -530,22 +598,7 @@ bool PleTable::open_fp8(const std::string& index_text, const std::string& source
         maps.push_back(std::move(seg));
         row0 += s.rows;
     }
-    uint32_t bits = (uint32_t) scale_bits << 16;
-    float scale = 0.f;
-    std::memcpy(&scale, &bits, sizeof scale);
     impl_->fp8 = std::move(maps);
-    impl_->fp8_scale = scale;
-    impl_->fp8_consts = PleConsts{};
-    for (int j = 0; j < 3; ++j) impl_->fp8_consts.mult[j] = (uint64_t) mult[j];
-    for (int h = 0; h < PLE_N_HEADS; ++h) {
-        impl_->fp8_consts.vocab[h] = (uint64_t) vocab[h];
-        impl_->fp8_consts.offset[h] = (uint64_t) offs[h];
-    }
-    impl_->fmt = PleFormat::FP8;
-    impl_->rb = (uint32_t) rb;
-    impl_->n_rows = rows;
-    impl_->data = nullptr;
-    impl_->mode = PleIo::Mmap;
     basalt::log::info("basalt", "n-gram table: FP8 (%llu rows of %d bytes, scale %g) read in place from %zu files",
                  (unsigned long long) rows, rb, (double) scale, segs.size());
     return true;
@@ -620,6 +673,8 @@ void PleTable::close() {
     impl_->fmt = PleFormat::IQ4_NL;
     impl_->exl3_k = 0;
     impl_->fp8.clear();
+    impl_->fp8_readers.clear();
+    impl_->fp8_direct = false;
     impl_->fp8_scale = 1.0f;
     impl_->fp8_consts = PleConsts{};
     std::memset(impl_->exl3_bias, 0, sizeof impl_->exl3_bias);
@@ -653,6 +708,12 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         return;
     }
     if (impl_->fmt == PleFormat::FP8) {
+        if (impl_->fp8_direct) {
+            std::string e;
+            if (!fp8_gather(&row, 1, out160, e))
+                std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
         const uint8_t* p = row < impl_->n_rows ? impl_->fp8_row(row) : nullptr;
         if (p == nullptr) {
             std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
@@ -704,7 +765,50 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
+    if (impl_->fp8_direct) return fp8_gather(impl_->rows, PLE_N_HEADS, out2560, err);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    return true;
+}
+
+// `out` may be null: the rows are fetched (and land in the readers' row caches) but not decoded, which is what
+// `warm_rows` wants.  Rows no segment holds decode to zeros, the mapped path's behaviour.
+bool PleTable::fp8_gather(const uint32_t* rows, size_t n_rows, float* out, std::string& err) const {
+    const size_t nseg = impl_->fp8_readers.size();
+    std::vector<std::vector<uint32_t>> vals(nseg), pos(nseg);
+    for (size_t i = 0; i < n_rows; ++i) {
+        const uint64_t r = rows[i];
+        int s = -1;
+        for (size_t j = 0; j < nseg; ++j)
+            if (r >= impl_->fp8[j].row0 && r - impl_->fp8[j].row0 < impl_->fp8[j].rows) { s = (int) j; break; }
+        if (s < 0) {
+            if (out) std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            continue;
+        }
+        // segment-local: each reader's table_offset is its segment's byte offset and its n_rows the segment's
+        vals[s].push_back((uint32_t) (r - impl_->fp8[s].row0));
+        pos[s].push_back((uint32_t) i);
+    }
+    // Every segment's request goes out before any is collected: the readers run concurrently, so the drive sees
+    // the whole table's page reads at once (each reader keeps its configured share in flight) instead of one
+    // segment at a time.  `issue` only plans and queues; it never blocks on I/O.
+    std::vector<std::vector<uint8_t>> raws(nseg);
+    std::vector<basalt::ngram::PleReader::Ticket> tickets(nseg);
+    std::vector<char> issued(nseg, 0);
+    for (size_t s = 0; s < nseg; ++s) {
+        if (vals[s].empty()) continue;
+        raws[s].resize(vals[s].size() * impl_->rb);
+        tickets[s] = impl_->fp8_readers[s]->issue(vals[s].data(), vals[s].size(), raws[s].data());
+        issued[s] = 1;
+    }
+    for (size_t s = 0; s < nseg; ++s) {
+        if (!issued[s]) continue;
+        if (!impl_->fp8_readers[s]->collect(tickets[s], err)) return false;
+        if (out == nullptr) continue;   // warming: the fetch filled the cache, the values are not needed
+        for (size_t j = 0; j < vals[s].size(); ++j)
+            // the decode sees the table's row index, not the segment-local one the reader asked for
+            impl_->decode(raws[s].data() + j * impl_->rb, out + (size_t) pos[s][j] * PLE_HEAD_DIM, rows[pos[s][j]]);
+    }
+    impl_->bytes_read += (uint64_t) n_rows * impl_->rb;
     return true;
 }
 
@@ -719,6 +823,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
+    if (impl_->fp8_direct) return fp8_gather(rows, n, out, err);
     constexpr size_t kStep = 256;
     for (size_t i0 = 0; i0 < n; i0 += kStep) {
         const size_t k = std::min(kStep, n - i0);
@@ -732,13 +837,19 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
 }
 
 bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err) {
-    if (impl_->mode != PleIo::Direct) return true;
+    if (impl_->mode != PleIo::Direct) {
+        if (impl_->fp8_direct) return fp8_gather(rows, n_tokens * (size_t) PLE_N_HEADS, nullptr, err);  // no decode
+        return true;
+    }
     std::vector<uint8_t> raw(n_tokens * (size_t) PLE_N_HEADS * impl_->rb);
     return impl_->reader.collect(impl_->reader.issue(rows, n_tokens * (size_t) PLE_N_HEADS, raw.data()), err);
 }
 
 uint64_t PleTable::cache_rows() const {
-    return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
+    if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) return impl_->reader.cache_capacity();
+    uint64_t total = 0;
+    for (const auto& rd : impl_->fp8_readers) total += rd->cache_capacity();
+    return total;
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
@@ -775,8 +886,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return gather_rows(rows, n_tokens, out, err);
 }
 
-void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
-void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
+void PleTable::set_injected_delay_us(double us) {
+    impl_->reader.set_injected_delay_us(us);
+    for (const auto& rd : impl_->fp8_readers) rd->set_injected_delay_us(us);
+}
+void PleTable::rearm_keepalive() {
+    impl_->reader.rearm_keepalive();
+    for (const auto& rd : impl_->fp8_readers) rd->rearm_keepalive();
+}
 
 std::string PleTable::io_report() const {
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
@@ -819,6 +936,15 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
+    if (impl_->fp8_direct) {
+        // the FP8 rows go through the segment readers, which fetch the sixteen in parallel across the files
+        std::string err;
+        if (!fp8_gather(rows16, PLE_N_HEADS, out2560, err)) {
+            basalt::log::error("basalt", "PleTable::gather: %s", err.empty() ? "a row read failed" : err.c_str());
+            std::memset(out2560, 0, (size_t) NG_N_EMBD * sizeof(float));
+        }
+        return;
+    }
     if (!impl_->locked && impl_->data)
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);

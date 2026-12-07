@@ -295,3 +295,109 @@ Share 0 / 0.25 / 0.5 / 0.75 / 1 at 16K/32K/64K (all with `--max-context 66661`, 
 - **Odd-number note:** the first A/B attempt, without a settle or memory sampling, had a 2x spread in both arms (fix 7.5-14.3 s, base 8.4-17.0 s). `vmstat` shows the cause: the buffered arm drives free RAM to ~0.22 GiB and blocks 15-22 threads on disk with 3.5-52 MB/s swap-in; the next engine inherits that state. After a settle and memory sampling, the fixed arm's spread is 0.8%, the base arm's 57%. The spread was run state, not the stager.
 - **Not yet closed:** the bench at 139K is 1,772-1,972 tok/s while the live engine was 366-369 tok/s; the live FP8 engine (`bin-qwen4moe/basalt`, `992f9e22-dirty`) used the learned profile with a 17.44 GiB RAM tier, 1,960 GPU slots and adaptive swaps on, demoted at 13:09:20, and ran with 1.1 GiB swap / 7.5M major faults on the box. The bench with the live flag set (learned profile, `--adapt-every 1`, `--vision`) auto-placed at 13.91 GiB / 3,633 spilled experts and read 1,578 tok/s, so profile and flags are not the whole gap. The fixed binary has to serve a real request before the live gap is explained. Raw JSON/logs: `/tmp/opencode/p1mem-ab/`, `/tmp/opencode/p1long/`, `/tmp/opencode/p1fix-strace/`.
 - **Binary provenance:** `build-qwen4moe/bin/basalt` is the fixed qwen4moe engine. Building `build-qwen4exp` relinked `bin/basalt` (the qwen4exp target's output is `bin/`), so `bin/basalt` is now `5a977f4f` + this stager fix, not the earlier `c7f2ad37`; the stager change is inert for EXL3's piece jobs, so the P4 verdict stands. `bin-qwen4exp/basalt` still holds the no-P4 baseline and must be restored from the new `bin/basalt`.
+
+# Live FP8 stall diagnosis: the PLE table, not the experts (2026-12-07 15:45)
+
+- **What happened after the P1 fix was deployed:** every live FP8 request of ~17K tokens
+  dies with "no progress for 60 s ... layer 1 of the prompt chunk from token 0" (watchdog,
+  `protocol.cpp:384`, hardcoded `limit = 60`). Four engine kills between 14:58 and 15:17.
+- **The stall is the PLE, proven four ways.** At the stall: the expert pool had 0 of 0 jobs
+  (15 workers sleeping), the GPU had been rung 0 times ("the GPU finished in 48 ms" at
+  release), one thread sat in D on `folio_wait_bit_common`, major page faults grew
+  1,150-2,650/s, and `rchar` was frozen (no read() traffic). Layer 1 is where `ple_land()`
+  waits on the chunk's `ple_gather` (`inputs.cpp:72` issues it async at chunk start;
+  `layer.cpp:20` waits at layer 1).
+- **Why the gather is slow:** FP8 is the only PLE format that does not use `PleReader`.
+  `PleTable::open_fp8` does `(void) io` and maps the table's 11 shard files
+  (`models/Qwen4-35B-A3B-FP8/model-00001..11-of-00033.safetensors`, 160,003,584 rows of
+  128 B = 20.48 GB); rows are then read by `read_row` -> `fp8_row` -> a pointer dereference,
+  i.e. **one synchronous random 4 KiB page fault per row**, single-threaded, with no
+  readahead (`impl_->data == nullptr` skips `prefetch_mapped_rows`) and no row cache.
+  EXL3 is the opposite: `open_exl3` demands `--ple-io direct` and reads through `PleReader`
+  (4 KiB O_DIRECT page reads, up to `--ple-inflight` in flight, row cache).
+- **The arithmetic:** a 17,664-token chunk needs 282,624 rows on ~275K distinct pages
+  (~1.1 GB working set). `fincore` shows **0 pages resident** in the shard files right now,
+  with ~1.1 GB RAM available and 7.1 GB of swap in use: every fault is a cold read under
+  memory pressure at 0.4-0.9 ms, so one chunk takes > 60 s and the watchdog kills it.
+- **This is also the ~300 tok/s, and the bench-vs-live gap.** The old engine (13:09-13:25,
+  experts all in RAM, "no file reads") took 38.0 s for the 17,661-token prompt and 47.5 s
+  per 17.6K chunk at 139K (380 s) - the bench does the same chunk in 9.4 s. The bench ran
+  with the shard files in the page cache (machine had headroom, fixtures are random tokens
+  so the working set is real); live runs with the cache squeezed and the shards evicted.
+  The P1 fix is real for expert reads (+11% at 139K) but invisible live while PLE dominates
+  the chunk.
+- **Fix options (owner's call):**
+  - **A (engine, quality-neutral):** route FP8 rows through `PleReader` like every other
+    format - one reader per segment file (rows bucketed by the segments' row ranges), the
+    reader already handles the unaligned table offsets (1984/2106 B: `at / PAGE * PAGE`)
+    and rows crossing a page. Deterministic ~0.3-1 s per chunk regardless of memory state.
+    Needs a bit-compare test (reader rows vs mapped rows) and a live A/B.
+  - **B (config, no code):** the live FP8 entry sets no `--resident-budget-gib`, so the
+    engine pins 16.46 GiB of experts and leaves ~3 GB of cache. A smaller budget frees page
+    cache for the PLE working set at the cost of more SSD expert reads per request.
+  - **C (one line + rebuild):** raise the hardcoded 60 s watchdog limit. Stops the kills;
+    chunks still take 60-90+ s (~300 tok/s, the status quo ante).
+
+# PLE fix: FP8 rows through the readers (2026-12-07 16:10)
+
+Option A from the diagnosis above, implemented and unit-tested; deployed to
+`bin-qwen4moe/basalt` (old kept as `basalt.bak-20261207-160810`), awaiting the owner's
+server restart for the live A/B.
+
+- **The change** (`src/models/qwen4moe/kernels/ngram.cpp`, `include/.../ngram.hpp`,
+  `src/ngram/ple_reader.cpp` + hpp, `tests/ngram/ple_reader_test.cpp`):
+  - `open_fp8` in Direct mode (the default) opens **one `PleReader` per segment file** -
+    11 readers for the 11 shard files. `--ple-inflight` (256) and `--ple_row_cache` (1M
+    rows) split across the segments (~23 reads and ~95K rows each; ~253 reads and ~1.05M
+    rows in total, the totals stay as asked), keepalive per reader. The 20.48 GB mapping is
+    dropped when the readers open; any open failure falls back to today's mappings with a
+    warning. `--ple-io ram` keeps the mappings unchanged.
+  - `fp8_gather` buckets a request's rows by segment (segment-local indices), **issues all
+    segments' requests before collecting any** - the readers run concurrently, so the drive
+    sees the whole table's page reads at once - and decodes to the rows' original positions.
+    Prefill (`gather_rows`), decode (`collect`, `gather`, `read_row`) and `warm_rows` (fetch
+    without decode) all go through it. `close`, `cache_rows` (sums the readers),
+    `rearm_keepalive` and `set_injected_delay_us` follow the readers too.
+  - `PleReader::open` gained an optional `workers` argument (default 0 = the platform
+    default, so the GGUF/EXL3 paths are unchanged). Without it eleven readers would start
+    eleven defaults' issuing pools (2,816 threads); FP8 passes depth+8 per reader (~350
+    total). The reader's worker only submits with a free in-flight slot, so the pool size
+    only has to cover the reader's depth.
+- **The test** (`fp8_table_check` in `ple_reader_qwen4moe_test`): a synthetic 3-segment FP8
+  index with the real index's unaligned offsets (1984/2106/3133 B), rows that straddle a
+  4 KiB page, out-of-range rows and multi-segment batches; the reader arm and the mapped arm
+  are bit-compared across `read_row`, `gather_batch`, `issue`+`collect`, `gather` and
+  `warm_rows`. It caught a real bug on the first run - global row indices passed to readers
+  that expect segment-local ones, masked by segment 0 (failures started exactly at row
+  5000) - which is the evidence the comparison is not vacuous. All green; the qwen4exp tree
+  rebuilds and its selftest passes (the `PleReader` change is a no-op there).
+- **Expected:** a 17.6K chunk's PLE goes from > 60 s of cold page faults to ~0.2-1 s of
+  queued page reads regardless of memory state; decode PLE from ~8-14 ms/token of faults to
+  reader reads (mostly row-cache hits). Quality-neutral by construction: both arms call the
+  same `Impl::decode` on the same raw bytes.
+- **Pending:** the commit (owner's call), the bench A/B (`-p 16384`, shard cache dropped,
+  old vs new - needs the ~23 GB window the NVFP4 engine holds) and the live A/B after the
+  server restart: real ~17K/139K FP8 requests against the 464.2/365.7 tok/s records.
+
+## PLE fix live A/B (2026-12-07 16:20)
+
+Server restarted on the deployed binary; engine log at 16:10:15 confirms the new path:
+`n-gram table: FP8 (160003584 rows of 128 bytes, scale 0.00512695) read from 11 files
+through unbuffered readers (23 page reads in flight each)`.
+
+| prompt (0 reused) | old engine (mmap PLE) | new engine (readers) | speedup |
+|---|---|---|---|
+| 31,074 / 31,619 tok | 440.6 tok/s (70.5 s) | 1,511.2 tok/s (20.9 s) | 3.4x |
+| 138,970 / 145,006 tok | 365.7 tok/s (380 s) | 1,754.1 tok/s (82.7 s) | 4.8x |
+
+- **No watchdog kill since the deploy**: the last "no progress for 60 s" was 15:17 (old
+  engine). Prompts that used to be killed at >= 15K tokens now complete; 145K reads in 82.7 s.
+- The speedup grows with prompt size (3.4x at 31K, 4.8x at 145K): the old engine's per-chunk
+  PLE cost exploded under memory pressure as the prompt grew; the new one's is bounded.
+- **Odd number, suspected cause:** the first 145K request decoded at 14.7 tok/s (old engine's
+  139K decoded at 27.6). Not the PLE: this boot resident fewer expert GiB (14.71 vs 17.43 -
+  less free RAM at load), the request read 332K blobs from the file (vs 68K), and the elastic
+  KV grew mid-decode, squeezing the expert cache (1471 -> 1450 slots). The next request at the
+  same context decoded at 31.9 tok/s in the same engine state.
+- Quality: `17 * 23` -> `391`; the bit-compare test proves the reader and mapped arms return
+  identical bytes, and both arms call the same decode.
