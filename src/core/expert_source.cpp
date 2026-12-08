@@ -168,6 +168,41 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
     return false;
 }
 
+bool make_direct_cache_plan(const std::vector<uint64_t>& layer_blob_bytes, uint64_t budget, std::vector<int>& layer_class,
+                            std::vector<uint64_t>& class_bytes, std::vector<uint64_t>& class_slots, uint64_t& per_layer) {
+    layer_class.assign(layer_blob_bytes.size(), 0);
+    class_bytes.clear();
+    class_slots.clear();
+    per_layer = 0;
+    std::vector<uint64_t> class_layers;
+    uint64_t one_each = 0;   // one slot for every layer
+    bool empty_blob = layer_blob_bytes.empty();
+    for (size_t l = 0; l < layer_blob_bytes.size() && !empty_blob; ++l) {
+        const uint64_t b = (layer_blob_bytes[l] + 4095) & ~4095ull;
+        if (b == 0) {
+            empty_blob = true;
+            break;
+        }
+        size_t c = 0;
+        while (c < class_bytes.size() && class_bytes[c] != b) ++c;
+        if (c == class_bytes.size()) {
+            class_bytes.push_back(b);
+            class_layers.push_back(0);
+        }
+        ++class_layers[c];
+        layer_class[l] = (int) c;
+        one_each += b;
+    }
+    if (empty_blob || budget / one_each == 0) {
+        layer_class.clear();
+        class_bytes.clear();
+        return false;
+    }
+    per_layer = budget / one_each;
+    for (const uint64_t n : class_layers) class_slots.push_back(per_layer * n);
+    return true;
+}
+
 }  // namespace detail
 
 namespace {
@@ -445,7 +480,9 @@ void FileExpertSource::close() {
     direct_arena_ = nullptr;
     direct_slots_.clear();
     direct_of_.clear();
-    lru_head_ = lru_tail_ = -1;
+    lru_head_.clear();
+    lru_tail_.clear();
+    direct_class_.clear();
     direct_layer_ = -1;
     direct_gen_ = 0;
     stage_of_.clear();
@@ -616,8 +653,10 @@ bool FileExpertSource::open_extents(std::string& err) {
     return true;
 }
 
-// The application cache: one arena of blob slots, an LRU over them, and no OS file cache: the files' cached pages are
-// dropped here and every read of the slots is unbuffered.
+// The application cache: one arena of blob slots, and no OS file cache: the files' cached pages are dropped here and
+// every read of the slots is unbuffered.  A slot is the size of its layer's blob (rounded to a page), so a pack whose
+// layers have blobs of several sizes keeps a region per size, each with its own LRU, and no slot is padded to the
+// largest blob; every layer gets the same number of slots.
 void FileExpertSource::direct_init() {
     const uint64_t want = basalt::core::direct_cache_bytes();
     if (want == 0 || stage_bytes_ == 0) return;
@@ -626,42 +665,62 @@ void FileExpertSource::direct_init() {
             basalt::log::warn("basalt", "BASALT_DIRECT_CACHE_GIB: the file system refuses unbuffered reads; cache off");
             return;
         }
-    const uint64_t slot = (stage_bytes_ + 4095) & ~4095ull;
-    const uint64_t n = want / slot;
-    if (n < 16) return;
-    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned((size_t) (n * slot), 2u << 20);
+    std::vector<uint64_t> cls_bytes, cls_slots;
+    uint64_t k = 0;
+    if (!detail::make_direct_cache_plan(layer_blob_bytes_, want, direct_class_, cls_bytes, cls_slots, k)) return;
+    uint64_t n = 0, total = 0;
+    for (size_t c = 0; c < cls_bytes.size(); ++c) {
+        n += cls_slots[c];
+        total += cls_slots[c] * cls_bytes[c];
+    }
+    if (n < 16) { direct_class_.clear(); return; }
+    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned((size_t) total, 2u << 20);
     if (arena == nullptr) {
+        direct_class_.clear();
         basalt::log::warn("basalt", "BASALT_DIRECT_CACHE_GIB: %.1f GiB of RAM is not available; cache off", (double) want / 1073741824.0);
         return;
     }
-    std::memset(arena, 0, (size_t) (n * slot));   // commits the pages now; the padding after the roles reads as zeros
+    std::memset(arena, 0, (size_t) total);   // commits the pages now; the padding after the roles reads as zeros
     direct_arena_ = arena;
     direct_slots_.assign((size_t) n, StageSlot{});
-    lru_head_ = lru_tail_ = -1;
-    for (size_t i = 0; i < direct_slots_.size(); ++i) {
-        direct_slots_[i].data = arena + i * slot;
-        lru_push_front((int) i);
+    lru_head_.assign(cls_bytes.size(), -1);
+    lru_tail_.assign(cls_bytes.size(), -1);
+    std::string sizes;
+    uint8_t* at = arena;
+    size_t i = 0;
+    for (size_t c = 0; c < cls_bytes.size(); ++c) {
+        for (uint64_t j = 0; j < cls_slots[c]; ++j, ++i) {
+            direct_slots_[i].data = at;
+            direct_slots_[i].cls = (int) c;
+            at += cls_bytes[c];
+            lru_push_front((int) i);
+        }
+        char b[64];
+        std::snprintf(b, sizeof b, "%s%llu of %.2f MiB", c == 0 ? "" : ", ", (unsigned long long) cls_slots[c],
+                      (double) cls_bytes[c] / 1048576.0);
+        sizes += b;
     }
     direct_of_.reserve((size_t) n * 2);
     for (const ExtMap& m : ext_maps_) basalt::platform::advise_dontneed(m.fd, 0, 0);
-    basalt::log::info("basalt generate", "application expert cache: %llu slots of %.2f MiB (%.2f GiB), unbuffered reads",
-                      (unsigned long long) n, (double) slot / 1048576.0, (double) (n * slot) / 1073741824.0);
+    basalt::log::info("basalt generate", "application expert cache: %llu slots (%s; %llu per layer), %.2f GiB, unbuffered reads",
+                      (unsigned long long) n, sizes.c_str(), (unsigned long long) k, (double) total / 1073741824.0);
 }
 
 void FileExpertSource::lru_unlink(int i) {
     StageSlot& s = direct_slots_[(size_t) i];
-    if (s.prev >= 0) direct_slots_[(size_t) s.prev].next = s.next; else lru_head_ = s.next;
-    if (s.next >= 0) direct_slots_[(size_t) s.next].prev = s.prev; else lru_tail_ = s.prev;
+    if (s.prev >= 0) direct_slots_[(size_t) s.prev].next = s.next; else lru_head_[(size_t) s.cls] = s.next;
+    if (s.next >= 0) direct_slots_[(size_t) s.next].prev = s.prev; else lru_tail_[(size_t) s.cls] = s.prev;
     s.prev = s.next = -1;
 }
 
 void FileExpertSource::lru_push_front(int i) {
     StageSlot& s = direct_slots_[(size_t) i];
+    int& head = lru_head_[(size_t) s.cls];
     s.prev = -1;
-    s.next = lru_head_;
-    if (lru_head_ >= 0) direct_slots_[(size_t) lru_head_].prev = i;
-    lru_head_ = i;
-    if (lru_tail_ < 0) lru_tail_ = i;
+    s.next = head;
+    if (head >= 0) direct_slots_[(size_t) head].prev = i;
+    head = i;
+    if (lru_tail_[(size_t) s.cls] < 0) lru_tail_[(size_t) s.cls] = i;
 }
 
 const uint8_t* FileExpertSource::ext_role(int64_t layer, int64_t expert, int r, uint64_t& bytes) const {
@@ -775,7 +834,7 @@ FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64
         lru_push_front((int) held->second);
         return &h;
     }
-    int pick = lru_tail_;
+    int pick = lru_tail_[(size_t) direct_class_[(size_t) layer]];
     while (pick >= 0 && direct_slots_[(size_t) pick].key >= 0 && direct_slots_[(size_t) pick].gen + kStageAge > direct_gen_)
         pick = direct_slots_[(size_t) pick].prev;   // a fresh slot (no key) is free at any generation
     if (pick < 0) return nullptr;

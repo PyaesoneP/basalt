@@ -105,6 +105,13 @@ int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint6
 /// Whether any expert's place lies in the region.
 bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets);
 
+/// The application cache's slots for `budget` bytes: one size class per distinct page-rounded blob size, each layer in
+/// its blob's class (`layer_class`), and the same number of slots per layer (`per_layer`), so a class holds
+/// per_layer times its layers' count (`class_slots`, of `class_bytes` each).  False (outputs cleared) when a blob is
+/// empty or the budget does not give every layer a slot.
+bool make_direct_cache_plan(const std::vector<uint64_t>& layer_blob_bytes, uint64_t budget, std::vector<int>& layer_class,
+                            std::vector<uint64_t>& class_bytes, std::vector<uint64_t>& class_slots, uint64_t& per_layer);
+
 }  // namespace detail
 
 
@@ -456,16 +463,18 @@ private:
     /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
     /// the next two.  A caller that keeps a layer's pointers uses them within that window (the CPU jobs of a layer end
     /// at its combine); a batch that spans layers reads the file ranges (file_pieces) instead.
-    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; int prev = -1, next = -1; };
-    // ---- the application cache (BASALT_DIRECT_CACHE_GIB): every slot of one arena, an LRU list (head: newest), misses
-    // read unbuffered.  stage_claim picks the oldest slot no blob is needed from any more.
+    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; int prev = -1, next = -1; int cls = 0; };
+    // ---- the application cache (BASALT_DIRECT_CACHE_GIB): one arena cut into a region per blob size (a slot holds one
+    // blob of its size, so no layer pays for the largest one), an LRU list per region (head: newest), misses read
+    // unbuffered.  direct_claim picks the oldest slot of the layer's region no blob is needed from any more.
     uint8_t* direct_arena_ = nullptr;
     std::vector<StageSlot> direct_slots_;
     std::unordered_map<int64_t, size_t> direct_of_;
     int64_t direct_layer_ = -1;
     uint64_t direct_gen_ = 0;
     StageSlot* direct_claim(int64_t layer, int64_t expert, bool& fill);
-    int lru_head_ = -1, lru_tail_ = -1;
+    std::vector<int> lru_head_, lru_tail_;    ///< per size class
+    std::vector<int> direct_class_;           ///< per layer: its size class
     uint64_t direct_hits_ = 0, direct_misses_ = 0, direct_blob_hits_ = 0, direct_blob_reads_ = 0;
     void lru_unlink(int i);
     void lru_push_front(int i);

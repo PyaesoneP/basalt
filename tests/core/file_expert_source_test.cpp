@@ -290,6 +290,33 @@ void test_exl3_in_place() {
     fs::resize_file(plan[1].first, sizes[1]);
 }
 
+void test_direct_cache_plan() {
+    using basalt::core::detail::make_direct_cache_plan;
+    std::vector<int> cls;
+    std::vector<uint64_t> bytes, slots;
+    uint64_t per = 0;
+    // two outer layers of one size and three inner of a smaller one, unaligned: page-rounded classes, in first-seen order
+    const std::vector<uint64_t> blobs = {3091456, 2477056, 2477056, 2477056, 3091456};
+    const uint64_t big = 3092480, small = 2478080;   // rounded up to a page
+    const uint64_t budget = 10 * (2 * big + 3 * small) + 4096;   // ten slots for every layer, and a page over
+    require(make_direct_cache_plan(blobs, budget, cls, bytes, slots, per), "a plan with room for every layer failed");
+    require(per == 10, "the slots per layer are not the budget over one slot for every layer");
+    require(cls == std::vector<int>{0, 1, 1, 1, 0}, "a layer is in another size's class");
+    require(bytes == std::vector<uint64_t>{big, small}, "the class sizes are not the page-rounded blobs");
+    require(slots == std::vector<uint64_t>{20, 30}, "a class does not hold its layers' share");
+    require(slots[0] * bytes[0] + slots[1] * bytes[1] <= budget, "the plan is over the budget");
+    // one size for every layer: one class
+    require(make_direct_cache_plan({8192, 8192}, 5 * 8192, cls, bytes, slots, per) && bytes.size() == 1 && slots[0] == 4 &&
+                per == 2,
+            "a single-size plan is wrong");
+    // a budget short of one slot per layer, or an empty blob: no cache
+    require(!make_direct_cache_plan(blobs, 2 * big + 3 * small - 1, cls, bytes, slots, per) && cls.empty() &&
+                bytes.empty() && slots.empty() && per == 0,
+            "a budget below one slot per layer was accepted");
+    require(!make_direct_cache_plan({4096, 0}, 1u << 20, cls, bytes, slots, per), "an empty blob was accepted");
+    require(!make_direct_cache_plan({}, 1u << 20, cls, bytes, slots, per), "no layers was accepted");
+}
+
 void test_complement_plan() {
     using namespace basalt::core::detail;
     std::vector<uint64_t> offsets;
@@ -774,6 +801,7 @@ int main() {
     try {
         test_home_regions();
         test_complement_plan();
+        test_direct_cache_plan();
         test_resident_lend_region();
         test_resident_exchange();
         test_plan_reserve();
