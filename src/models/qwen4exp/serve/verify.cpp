@@ -2,6 +2,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "../decode/verify/cpu_warm.hpp"
+#include "basalt/core/ram_load.hpp"
+#include <memory>
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
 
@@ -162,6 +165,21 @@ int QfnRuntime::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    // the read-ahead (--read-ahead): only a source with an application cache reads ahead
+    if (const int most = basalt::core::read_ahead_experts(); most > 0 && basalt::core::direct_cache_bytes() > 0) {
+        auto ahead = std::make_shared<basalt::core::AheadRouter>();
+        ahead->n_layers = (int) g.n_layers;
+        ahead->n_embd = (int) g.n_embd;
+        ahead->n_expert = (int) g.n_expert;
+        ahead->top = (int) ss.k;
+        ahead->most = most;
+        ahead->lead = 2;
+        if (basalt::core::verify_detail::router_codes(wt, g, &ahead->q, &ahead->s, nullptr, nullptr)) {
+            drive.d.ahead = std::move(ahead);
+            basalt::log::info("basalt serve", "read-ahead: the next 2 layers' likeliest %d experts each", most);
+        } else
+            basalt::log::warn("basalt serve", "read-ahead is off: a router is not a BF16 table");
+    }
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());

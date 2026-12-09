@@ -3,6 +3,7 @@
 // The bytes are read into it by the loader (loader.hpp).  Lookup of a placed blob stays with the model.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -125,6 +126,16 @@ inline uint64_t direct_cache_bytes() {
         return g > 0.0 ? (uint64_t) (g * 1073741824.0) : (uint64_t) 0;
     }();
     return bytes;
+}
+
+/// BASALT_READ_AHEAD (--read-ahead): with the application cache, the experts read ahead per predicted layer (the
+/// routers of the next 2 layers scored on this layer's FFN input; 0 = off).  Unset: 4.
+inline int read_ahead_experts() {
+    static const int n = [] {
+        const char* e = std::getenv("BASALT_READ_AHEAD");
+        return e != nullptr ? std::max(0, std::min(32, std::atoi(e))) : 4;
+    }();
+    return n;
 }
 
 /// The least RAM left to the OS file cache while any expert is read from the file.

@@ -201,6 +201,10 @@ public:
     /// does not wait), so a layer's CPU experts come off the disk together rather than one page fault at a time;
     /// no-op for an expert held in RAM and elsewhere.
     virtual void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const { (void) layer; (void) ids; (void) n; }
+    /// A source with an application cache: start reading these experts of a layer not yet routed (a prediction) into
+    /// it, the caller not waiting; a later layer_blobs_start() of that layer finds them there, or waits for their
+    /// read.  An expert held in RAM or the cache already is skipped; no-op elsewhere.
+    virtual void read_ahead(int64_t layer, const int32_t* experts, int n) { (void) layer; (void) experts; (void) n; }
     /// A file-backed source: this expert lives in VRAM, so its pages need not stay in RAM - hand them back to the
     /// kernel (a later read re-reads the file; no result depends on it).  Returns the bytes released; 0 elsewhere.
     virtual uint64_t release(int64_t layer, int64_t expert) { (void) layer; (void) expert; return 0; }
@@ -439,6 +443,7 @@ public:
     bool layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out, bool* pending) override;
     void blob_wait(int i) override;
     bool blob_ready(int i) override;
+    void read_ahead(int64_t layer, const int32_t* experts, int n) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
     const uint8_t* warm_blob(int64_t layer, int64_t expert) override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
@@ -468,17 +473,32 @@ private:
     /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
     /// the next two.  A caller that keeps a layer's pointers uses them within that window (the CPU jobs of a layer end
     /// at its combine); a batch that spans layers reads the file ranges (file_pieces) instead.
-    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; int prev = -1, next = -1; int cls = 0; };
+    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; int prev = -1, next = -1; int cls = 0; bool ahead = false; };
     // ---- the application cache (BASALT_DIRECT_CACHE_GIB): one arena cut into a region per blob size (a slot holds one
     // blob of its size, so no layer pays for the largest one), an LRU list per region (head: newest), misses read
     // unbuffered.  direct_claim picks the oldest slot of the layer's region no blob is needed from any more.
     uint8_t* direct_arena_ = nullptr;
     std::vector<StageSlot> direct_slots_;
     std::unordered_map<int64_t, size_t> direct_of_;
-    std::recursive_mutex direct_mu_;   ///< the slots and map: the host thread's, looked up by a warm-up (warm_blob)
     int64_t direct_layer_ = -1;
     uint64_t direct_gen_ = 0;
-    StageSlot* direct_claim(int64_t layer, int64_t expert, bool& fill);
+    StageSlot* direct_claim(int64_t layer, int64_t expert, bool& fill, bool count = true);
+    // ---- read-ahead (read_ahead): a predicted blob is read into its cache slot by the ahead readers; `ahead_left_`
+    // is the slot's chunks still being read (a slot with any is never claimed), `ahead` marks a slot no batch has
+    // asked for yet.  A batch that meets a slot still being read waits for it (ahead_slot_ maps its blob index).
+    struct AheadReaders;
+    std::unique_ptr<AheadReaders> ahead_readers_;
+    std::atomic<int> demand_busy_{0};   ///< needed reads in flight (RoleReaders), which the read-ahead yields to
+    std::recursive_mutex direct_mu_;   ///< the cache's map, LRU and counters: a read_ahead() runs on another thread
+    std::unique_ptr<std::atomic<int>[]> ahead_left_;
+    std::vector<int> ahead_slot_;   ///< per blob of the last batch: the cache slot a read-ahead is filling, or -1
+    uint64_t ahead_issued_ = 0, ahead_used_ = 0, ahead_late_ = 0, ahead_cancelled_ = 0, ahead_unused_ = 0;
+    static constexpr int kAheadReaders = 6;          ///< read-ahead threads: at most this many chunks in flight
+    static constexpr int kAheadBesideNeeded = 2;     ///< read-ahead chunks in flight while a needed read is
+    static constexpr uint64_t kAheadChunk = 512u << 10;   ///< a read-ahead chunk: a needed read waits behind no more
+    /// Drops the queued read-aheads no batch can use any more: those of layers up to `layer` that the batch's
+    /// `experts` do not name (a read already started is left to finish).
+    void ahead_cancel(int64_t layer, const int32_t* experts, int n);
     std::vector<int> lru_head_, lru_tail_;    ///< per size class
     std::vector<int> direct_class_;           ///< per layer: its size class
     uint64_t direct_hits_ = 0, direct_misses_ = 0, direct_blob_hits_ = 0, direct_blob_reads_ = 0;

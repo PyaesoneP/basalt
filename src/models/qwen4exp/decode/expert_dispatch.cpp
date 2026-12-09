@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -32,8 +33,148 @@
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
+#if defined(BASALT_ARCH_X86)
+#include <immintrin.h>
+#endif
 
 namespace basalt::core {
+
+namespace {
+// one router row (int8, a scale per 32 values) on an activation quantized the same way, as int16
+#if defined(BASALT_ARCH_X86)
+BASALT_TARGET_AVX2_FMA_F16C float ahead_dot(const int8_t* w, const float* ws, const int16_t* x, const float* xs, int nb) {
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const __m256i q = _mm256_loadu_si256((const __m256i*) (w + b * 32));
+        const __m256i w0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q)), w1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q, 1));
+        const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(w0, _mm256_loadu_si256((const __m256i*) (x + b * 32))),
+                                           _mm256_madd_epi16(w1, _mm256_loadu_si256((const __m256i*) (x + b * 32 + 16))));
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(ws[b] * xs[b]), acc);
+    }
+    __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+    return _mm_cvtss_f32(v);
+}
+#else
+float ahead_dot(const int8_t* w, const float* ws, const int16_t* x, const float* xs, int nb) {
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        int32_t p = 0;
+        for (int i = 0; i < 32; ++i) p += (int32_t) w[b * 32 + i] * (int32_t) x[b * 32 + i];
+        acc += (float) p * ws[b] * xs[b];
+    }
+    return acc;
+}
+#endif
+
+// Layer l's router on the previous layer's FFN input: each token's top experts, weighted by their softmax over them,
+// summed per expert no GPU holds; the likeliest are read ahead.
+void read_ahead_layer(const AheadRouter& R, ExpertSource* src, const int32_t* host_res, PeerExperts* peer, int64_t l,
+                      const float* x_f, int64_t n_tok) {
+    if (l >= R.n_layers || R.n_expert > 512 || R.top < 1) return;
+    const int N = R.n_embd, NE = R.n_expert, NB = N / 32, top_n = std::min(R.top, 32);
+    thread_local std::vector<int16_t> xq;
+    thread_local std::vector<float> xs;
+    xq.resize((size_t) N);
+    xs.resize((size_t) NB);
+    float score[512] = {};
+    const int8_t* Q = R.q.data() + (size_t) l * NE * N;
+    const float* S = R.s.data() + (size_t) l * NE * NB;
+    for (int64_t t = 0; t < n_tok; ++t) {
+        const float* x = x_f + (size_t) t * N;
+        for (int b = 0; b < NB; ++b) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[b * 32 + i]));
+            const float sc = amax / 127.0f, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            xs[(size_t) b] = sc;
+            for (int i = 0; i < 32; ++i) xq[(size_t) (b * 32 + i)] = (int16_t) std::lrintf(x[b * 32 + i] * inv);
+        }
+        int top[32];
+        float val[32];
+        int m = 0;
+        for (int e = 0; e < NE; ++e) {
+            const float v = ahead_dot(Q + (size_t) e * N, S + (size_t) e * NB, xq.data(), xs.data(), NB);
+            if (m == top_n && v <= val[top_n - 1]) continue;
+            int j = m < top_n ? m++ : top_n - 1;
+            while (j > 0 && val[j - 1] < v) { val[j] = val[j - 1]; top[j] = top[j - 1]; --j; }
+            val[j] = v;
+            top[j] = e;
+        }
+        float sum = 0.0f, w[32];
+        for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
+        for (int j = 0; j < m; ++j) {
+            const int e = top[j];
+            if (host_res != nullptr && host_res[(size_t) l * (size_t) NE + (size_t) e] >= 0) continue;   // VRAM
+            if (peer != nullptr && peer->has(l, e)) continue;
+            score[e] += w[j] / sum;
+        }
+    }
+    int32_t pick[32];
+    int np = 0;
+    const int most = std::min(R.most, 32);
+    for (int e = 0; e < NE; ++e) {
+        if (score[e] <= 0.0f) continue;
+        if (np == most && score[e] <= score[pick[most - 1]]) continue;
+        int j = np < most ? np++ : most - 1;
+        while (j > 0 && score[pick[j - 1]] < score[e]) { pick[j] = pick[j - 1]; --j; }
+        pick[j] = e;
+    }
+    if (np > 0) src->read_ahead(l, pick, np);
+}
+}  // namespace
+
+// The predictor's thread: a layer's dispatch posts its FFN input at once and goes on; the next layers' likeliest
+// experts are read ahead while this layer computes.  A post while the last job still runs is dropped.
+struct AheadWorker {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool pending = false, quit = false;
+    std::shared_ptr<const AheadRouter> R;
+    ExpertSource* src = nullptr;
+    const int32_t* host_res = nullptr;
+    PeerExperts* peer = nullptr;
+    int64_t layer = 0, n_tok = 0;
+    std::vector<float> x;
+    AheadWorker() { th = std::thread([this] { run(); }); }
+    ~AheadWorker() {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            quit = true;
+        }
+        cv.notify_all();
+        th.join();
+    }
+    void post(const ExpertDispatch& d, int64_t l, const float* x_f, int64_t nt) {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (pending) return;
+            R = d.ahead;
+            src = d.src;
+            host_res = d.host_res;
+            peer = d.peer;
+            layer = l;
+            n_tok = nt;
+            x.assign(x_f, x_f + (size_t) nt * (size_t) R->n_embd);
+            pending = true;
+        }
+        cv.notify_one();
+    }
+    void run() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            cv.wait(lk, [&] { return quit || pending; });
+            if (quit) return;
+            lk.unlock();
+            for (int64_t t = layer; t < layer + R->lead && t < R->n_layers; ++t)   // the nearest layer's reads queue first
+                read_ahead_layer(*R, src, host_res, peer, t, x.data(), n_tok);
+            lk.lock();
+            pending = false;
+        }
+    }
+};
 
 // ================================ THE ADAPTER ================================
 
@@ -110,6 +251,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
+    if (d.ahead != nullptr && d.layers + 1 < d.ahead->n_layers) {
+        if (!d.ahead_worker) d.ahead_worker = std::make_shared<AheadWorker>();
+        d.ahead_worker->post(d, d.layers + 1, x_f, n_tok);
+    }
     if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's

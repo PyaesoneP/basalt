@@ -33,6 +33,7 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <deque>
 #include <vector>
 #include "basalt/log.hpp"
 
@@ -328,6 +329,7 @@ struct FileExpertSource::RoleReaders {
             read(t);
             lk.lock();
             --left;
+            if (busy != nullptr) busy->fetch_sub(1, std::memory_order_acq_rel);
             if (--left_of[(size_t) t.blob] == 0) done_cv.notify_all();
         }
     }
@@ -336,6 +338,7 @@ struct FileExpertSource::RoleReaders {
         std::lock_guard<std::mutex> g(mu);
         next = 0;
         left = batch.size();
+        if (busy != nullptr) busy->fetch_add((int) left, std::memory_order_acq_rel);
         live = true;
         cv.notify_all();
     }
@@ -360,12 +363,127 @@ struct FileExpertSource::RoleReaders {
     std::vector<int> left_of;   // per blob, its tasks not yet read
     size_t next = 0, left = 0;
     bool live = false, quit = false;   // live: between start() and finish(), the only time a task is claimed
+    std::atomic<int>* busy = nullptr;   // the needed reads not yet done (the read-ahead yields to them)
     std::mutex mu;
     std::condition_variable cv, done_cv;
     std::vector<std::thread> threads;
 };
 
-FileExpertSource::~FileExpertSource() { role_readers_.reset(); advise_worker_.reset(); close(); }
+// The read-ahead's threads: each takes one queued chunk of a predicted blob and reads it into the blob's cache slot.
+// The queue is ordered by target layer (the nearest first).  The needed reads go first: while any is in flight
+// (`busy`), at most `cap_busy` chunks of the read-ahead are, else `cap_idle`; a promoted blob (a layer asked for it
+// while it was still queued) goes to the front and ignores the caps.  A slot's chunks left (`left`, owned by the
+// source) reach 0 when its blob is whole; a queued blob none of whose chunks has started can be dropped.
+struct FileExpertSource::AheadReaders {
+    struct Item {
+        RoleReaders::Task t;
+        int slot = -1;
+        int64_t layer = 0;
+        bool urgent = false;
+    };
+    AheadReaders(int n, std::atomic<int>* l, size_t slots, const std::atomic<int>* b, int cb, int ci)
+        : left(l), started(slots, 0), busy(b), cap_busy(cb), cap_idle(ci) {
+        for (int i = 0; i < n; ++i) threads.emplace_back([this] { work(); });
+    }
+    ~AheadReaders() {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            quit = true;
+            for (const Item& it : q) left[it.slot].store(0, std::memory_order_release);
+            q.clear();
+        }
+        cv.notify_all();
+        for (auto& t : threads) t.join();
+    }
+    bool may_start() const {
+        if (q.empty()) return false;
+        if (q.front().urgent) return true;
+        return inflight < (busy->load(std::memory_order_acquire) > 0 ? cap_busy : cap_idle);
+    }
+    void work() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            // a needed read ending does not signal here: a gated reader looks again every 200 us
+            cv.wait_for(lk, std::chrono::microseconds(200), [&] { return quit || may_start(); });
+            if (quit) return;
+            if (!may_start()) continue;
+            const Item it = q.front();
+            q.pop_front();
+            started[(size_t) it.slot] = 1;
+            ++inflight;
+            lk.unlock();
+            RoleReaders::read(it.t);
+            lk.lock();
+            --inflight;
+            if (left[it.slot].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                started[(size_t) it.slot] = 0;
+                done_cv.notify_all();
+            }
+            cv.notify_one();
+        }
+    }
+    void push(const std::vector<Item>& items) {
+        if (items.empty()) return;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            for (const Item& it : items) {   // after every item of its layer or a nearer one
+                auto at = q.end();
+                while (at != q.begin() && !(at - 1)->urgent && (at - 1)->layer > it.layer) --at;
+                q.insert(at, it);
+            }
+        }
+        cv.notify_all();
+    }
+    /// Moves the queued chunks of `slot` to the front, past the caps.
+    void promote(int slot) {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            std::deque<Item> mine, rest;
+            for (Item& it : q) (it.slot == slot ? mine : rest).push_back(it);
+            if (mine.empty()) return;
+            size_t u = 0;
+            while (u < rest.size() && rest[u].urgent) ++u;
+            q.clear();
+            for (size_t i = 0; i < u; ++i) q.push_back(rest[i]);
+            for (Item& it : mine) { it.urgent = true; q.push_back(it); }
+            for (size_t i = u; i < rest.size(); ++i) q.push_back(rest[i]);
+            ++promoted;
+        }
+        cv.notify_all();
+    }
+    void wait(int slot) {
+        if (left[slot].load(std::memory_order_acquire) == 0) return;
+        std::unique_lock<std::mutex> lk(mu);
+        done_cv.wait(lk, [&] { return left[slot].load(std::memory_order_acquire) == 0; });
+    }
+    bool ready(int slot) const { return left[slot].load(std::memory_order_acquire) == 0; }
+    /// Removes the queued chunks of each slot `drop(slot)` names whose read has not started; their slots go to `freed`.
+    template <class F> void cancel(F drop, std::vector<int>& freed) {
+        std::lock_guard<std::mutex> g(mu);
+        size_t w = 0;
+        for (size_t r = 0; r < q.size(); ++r) {
+            const int sl = q[r].slot;
+            if (started[(size_t) sl] == 0 && drop(sl)) {
+                if (left[sl].exchange(0, std::memory_order_acq_rel) != 0) freed.push_back(sl);
+                continue;
+            }
+            q[w++] = q[r];
+        }
+        q.resize(w);
+    }
+    std::atomic<int>* left;
+    std::vector<uint8_t> started;   ///< per slot: one of its chunks was taken (under mu)
+    const std::atomic<int>* busy;
+    int cap_busy, cap_idle, inflight = 0;
+    uint64_t promoted = 0;
+    std::deque<Item> q;
+    bool quit = false;
+    std::mutex mu;
+    std::condition_variable cv, done_cv;
+    std::vector<std::thread> threads;
+};
+
+FileExpertSource::~FileExpertSource() { ahead_readers_.reset(); role_readers_.reset(); advise_worker_.reset(); close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -471,6 +589,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    ahead_readers_.reset();   // its reads land in the cache's slots
+    ahead_left_.reset();
+    ahead_slot_.clear();
     if (role_readers_) role_readers_->finish();
     repin_join();
     for (StageSlot& s : stage_)
@@ -683,6 +804,8 @@ void FileExpertSource::direct_init() {
     std::memset(arena, 0, (size_t) total);   // commits the pages now; the padding after the roles reads as zeros
     direct_arena_ = arena;
     direct_slots_.assign((size_t) n, StageSlot{});
+    ahead_left_.reset(new std::atomic<int>[(size_t) n]);
+    for (uint64_t j = 0; j < n; ++j) ahead_left_[j].store(0, std::memory_order_relaxed);
     lru_head_.assign(cls_bytes.size(), -1);
     lru_tail_.assign(cls_bytes.size(), -1);
     std::string sizes;
@@ -818,7 +941,7 @@ FileExpertSource::StageSlot* FileExpertSource::stage_claim(int64_t layer, int64_
 
 // The application cache's claim: a hit moves the slot to the front of the LRU; a miss takes the oldest slot no blob of
 // the last kStageAge layers is read from.  Only layer_blobs_start uses it (at most a layer's experts per generation).
-FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64_t expert, bool& fill) {
+FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64_t expert, bool& fill, bool count) {
     fill = false;
     if (layer != direct_layer_) {
         direct_layer_ = layer;
@@ -829,16 +952,19 @@ FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64
     if (held != direct_of_.end() && direct_slots_[held->second].key == key) {
         StageSlot& h = direct_slots_[held->second];
         h.gen = direct_gen_;
-        ++direct_hits_;
+        if (count) ++direct_hits_;
         lru_unlink((int) held->second);
         lru_push_front((int) held->second);
         return &h;
     }
     int pick = lru_tail_[(size_t) direct_class_[(size_t) layer]];
-    while (pick >= 0 && direct_slots_[(size_t) pick].key >= 0 && direct_slots_[(size_t) pick].gen + kStageAge > direct_gen_)
-        pick = direct_slots_[(size_t) pick].prev;   // a fresh slot (no key) is free at any generation
+    while (pick >= 0 && ((direct_slots_[(size_t) pick].key >= 0 && direct_slots_[(size_t) pick].gen + kStageAge > direct_gen_) ||
+                         ahead_left_[(size_t) pick].load(std::memory_order_acquire) != 0))
+        pick = direct_slots_[(size_t) pick].prev;   // a fresh slot (no key) is free at any generation; a slot being read is not
     if (pick < 0) return nullptr;
     StageSlot& v = direct_slots_[(size_t) pick];
+    if (v.ahead) ++ahead_unused_;   // read ahead and never asked for
+    v.ahead = false;
     if (v.key >= 0) {
         const auto old = direct_of_.find(v.key);
         if (old != direct_of_.end() && old->second == (size_t) pick) direct_of_.erase(old);
@@ -848,7 +974,7 @@ FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64
     direct_of_[key] = (size_t) pick;
     lru_unlink(pick);
     lru_push_front(pick);
-    ++direct_misses_;
+    if (count) ++direct_misses_;
     fill = true;
     return &v;
 }
@@ -862,6 +988,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
         const auto h = direct_of_.find(key);
         if (h != direct_of_.end() && direct_slots_[h->second].key == key) {
             ++direct_blob_hits_;
+            if (ahead_readers_) ahead_readers_->wait((int) h->second);
             return direct_slots_[h->second].data;
         }
         ++direct_blob_reads_;
@@ -907,9 +1034,14 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
     }
     if (ext_maps_.empty() || layer < 0 || layer >= n_layers_)
         return ExpertSource::layer_blobs_start(layer, experts, n, out, pending);
-    if (!role_readers_) role_readers_.reset(new RoleReaders(kRoleReaders));
+    if (!role_readers_) {
+        role_readers_.reset(new RoleReaders(kRoleReaders));
+        role_readers_->busy = &demand_busy_;
+    }
     auto& batch = role_readers_->batch;
     role_readers_->left_of.assign((size_t) n, 0);
+    ahead_slot_.assign((size_t) n, -1);
+    if (ahead_readers_) ahead_cancel(layer, experts, n);
     bool ok = true;
     for (int i = 0; i < n; ++i) {
         out[i] = nullptr;
@@ -938,6 +1070,20 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
         if (s == nullptr) {
             ok = false;
             continue;
+        }
+        if (!fill && direct_on()) {   // in the cache: maybe read ahead, maybe still being read
+            const int si = (int) (s - direct_slots_.data());
+            if (s->ahead) {
+                s->ahead = false;
+                ++ahead_used_;
+                if (const char* v = std::getenv("BASALT_DIRECT_VERIFY"); v != nullptr && v[0] == '1') verify_pending_.emplace_back(s->key, (size_t) si);
+            }
+            if (ahead_readers_ && !ahead_readers_->ready(si)) {
+                ahead_slot_[(size_t) i] = si;
+                pending[i] = true;
+                ++ahead_late_;
+                ahead_readers_->promote(si);
+            }
         }
         if (fill && direct_on() && p[0].direct >= 0 && p[1].direct >= 0 && p[2].direct >= 0 &&
             p[0].fd == p[1].fd && p[1].fd == p[2].fd) {
@@ -975,19 +1121,115 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
         out[i] = s->data;
     }
     role_readers_->start();
-    if (direct_on() && direct_hits_ + direct_misses_ > 0 && (direct_hits_ + direct_misses_) / 9600 != (direct_hits_ + direct_misses_ - (uint64_t) n) / 9600)
+    if (direct_on() && direct_hits_ + direct_misses_ > 0 && (direct_hits_ + direct_misses_) / 9600 != (direct_hits_ + direct_misses_ - (uint64_t) n) / 9600) {
         basalt::log::info("basalt", "application cache: %llu hits, %llu misses (%.1f%% hit); GPU-cache fills: %llu from it, %llu read; chunks %llu ok, %llu short", (unsigned long long) direct_hits_,
                           (unsigned long long) direct_misses_, 100.0 * (double) direct_hits_ / (double) (direct_hits_ + direct_misses_),
                           (unsigned long long) direct_blob_hits_, (unsigned long long) direct_blob_reads_,
                           (unsigned long long) RoleReaders::chunks_ok.load(), (unsigned long long) RoleReaders::chunks_fallback.load());
+        if (ahead_issued_ > 0)
+            basalt::log::info("basalt", "read-ahead: %llu blobs read ahead, %llu asked for (%llu of them still being read), "
+                              "%llu dropped unread, %llu evicted unused, %llu promoted", (unsigned long long) ahead_issued_,
+                              (unsigned long long) ahead_used_, (unsigned long long) ahead_late_,
+                              (unsigned long long) ahead_cancelled_, (unsigned long long) ahead_unused_,
+                              (unsigned long long) ahead_readers_->promoted);
+    }
     return ok;
 }
 
+void FileExpertSource::ahead_cancel(int64_t layer, const int32_t* experts, int n) {
+    std::vector<int> freed;
+    ahead_readers_->cancel([&](int sl) {
+        const int64_t key = direct_slots_[(size_t) sl].key;
+        if (key < 0) return true;
+        const int64_t l = key / n_expert_, e = key % n_expert_;
+        if (l > layer) return false;   // a later layer: still a prediction
+        if (l == layer)
+            for (int i = 0; i < n; ++i)
+                if (experts[i] == e) return false;
+        return true;
+    }, freed);
+    for (const int sl : freed) {
+        StageSlot& v = direct_slots_[(size_t) sl];
+        if (v.key >= 0) {
+            const auto old = direct_of_.find(v.key);
+            if (old != direct_of_.end() && old->second == (size_t) sl) direct_of_.erase(old);
+        }
+        v.key = -1;
+        v.ahead = false;
+        lru_unlink(sl);   // the oldest place: the next claim of its size takes it
+        StageSlot& t = v;
+        const int tail = lru_tail_[(size_t) t.cls];
+        t.prev = tail;
+        t.next = -1;
+        if (tail >= 0) direct_slots_[(size_t) tail].next = sl; else lru_head_[(size_t) t.cls] = sl;
+        lru_tail_[(size_t) t.cls] = sl;
+        ++ahead_cancelled_;
+    }
+}
+
+void FileExpertSource::read_ahead(int64_t layer, const int32_t* experts, int n) {
+    if (!direct_on() || ext_maps_.empty() || layer < 0 || layer >= n_layers_ || n <= 0) return;
+    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
+    if (!ahead_readers_)
+        ahead_readers_.reset(new AheadReaders(kAheadReaders, ahead_left_.get(), direct_slots_.size(), &demand_busy_,
+                                              kAheadBesideNeeded, kAheadReaders));
+    std::vector<AheadReaders::Item> items;
+    for (int i = 0; i < n; ++i) {
+        const int64_t e = experts[i];
+        if (e < 0 || e >= n_expert_ || resident_blob(layer, e) != nullptr) continue;
+        const int64_t key = layer * n_expert_ + e;
+        const auto held = direct_of_.find(key);
+        if (held != direct_of_.end() && direct_slots_[held->second].key == key) continue;   // cached or being read
+        bool fill = false;
+        StageSlot* s = direct_claim(layer, e, fill, false);
+        if (s == nullptr || !fill) continue;
+        FilePiece p[3];
+        if (pieces(layer, e, p) != 3 || p[0].direct < 0 || p[1].direct < 0 || p[2].direct < 0 || p[0].fd != p[1].fd ||
+            p[1].fd != p[2].fd) {
+            direct_of_.erase(s->key);
+            s->key = -1;
+            continue;
+        }
+        const int si = (int) (s - direct_slots_.data());
+        uint64_t lo = ~0ull, hi = 0;
+        for (const FilePiece& x : p) { lo = std::min(lo, x.offset); hi = std::max(hi, x.offset + x.bytes); }
+        const uint64_t alo = lo & ~4095ull, ahi = (hi + 4095ull) & ~4095ull;
+        const uint64_t parts = std::max<uint64_t>(1, (ahi - alo + kAheadChunk / 2) / kAheadChunk);
+        const uint64_t per = (((ahi - alo) / parts) + 4095ull) & ~4095ull;
+        int nchunk = 0;
+        for (uint64_t a = alo; a < ahi; a += per) {
+            AheadReaders::Item it;
+            it.layer = layer;
+            it.t.p = p[0];
+            it.t.dst = s->data;
+            it.t.chunk = true;
+            it.t.ca = a;
+            it.t.cb = std::min(ahi, a + per);
+            it.t.pc[0] = p[0], it.t.pc[1] = p[1], it.t.pc[2] = p[2];
+            it.slot = si;
+            items.push_back(it);
+            ++nchunk;
+        }
+        ahead_left_[(size_t) si].store(nchunk, std::memory_order_release);
+        s->ahead = true;
+        ++ahead_issued_;
+        file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+    }
+    ahead_readers_->push(items);
+}
+
 void FileExpertSource::blob_wait(int i) {
+    if (i >= 0 && (size_t) i < ahead_slot_.size() && ahead_slot_[(size_t) i] >= 0) {
+        ahead_readers_->wait(ahead_slot_[(size_t) i]);
+        return;
+    }
     if (role_readers_) role_readers_->wait(i);
 }
 
-bool FileExpertSource::blob_ready(int i) { return !role_readers_ || role_readers_->ready(i); }
+bool FileExpertSource::blob_ready(int i) {
+    if (i >= 0 && (size_t) i < ahead_slot_.size() && ahead_slot_[(size_t) i] >= 0) return ahead_readers_->ready(ahead_slot_[(size_t) i]);
+    return !role_readers_ || role_readers_->ready(i);
+}
 
 namespace {
 // One thread's span buffer.  The stager's reader threads each keep one, so their span reads run side by side.
@@ -2069,7 +2311,9 @@ const uint8_t* FileExpertSource::warm_blob(int64_t layer, int64_t expert) {
     if (!dl.owns_lock()) return nullptr;
     const int64_t key = layer * n_expert_ + expert;
     const auto h = direct_of_.find(key);
-    return h != direct_of_.end() && direct_slots_[h->second].key == key ? direct_slots_[h->second].data : nullptr;
+    if (h == direct_of_.end() || direct_slots_[h->second].key != key) return nullptr;
+    if (ahead_left_ && ahead_left_[h->second].load(std::memory_order_acquire) != 0) return nullptr;   // still read
+    return direct_slots_[h->second].data;
 }
 
 // A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
