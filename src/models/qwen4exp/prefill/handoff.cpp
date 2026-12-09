@@ -19,6 +19,14 @@ int Prefill::Run::Chunk::finish() {
     }
     owner.stats_.tokens += T;
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
+    if (owner.lm_out_ != nullptr && owner.stage_le_ == g.n_layers && owner.on_chunk_rows) {
+        // the last layer's pass: the chunk's final rows to their consumer, in order (its stream synchronized)
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        if (!owner.on_chunk_rows(m.R, T, p0, err)) return -1;
+    }
     if (owner.lm_out_ != nullptr) {   // a layer-major pass: the chunk's rows wait in host memory for the next layer
         if (cudaMemcpyAsync(owner.lm_out_ + (size_t) c0 * D, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) !=
             cudaSuccess) {

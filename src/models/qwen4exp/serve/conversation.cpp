@@ -549,12 +549,18 @@ int QfnRuntime::init_conversations() {
         basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) at, (long long) pp_total, ms,
                                ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
     };
-    sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+    // a chunk's final rows into the draft layer's K/V; batched through the prompt path when it can (one GPU: a layer
+    // split's drafter is on the last stage)
+    auto draft_rows = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+        if (!mtp_on) return true;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-        if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+        const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+        return e.empty() && (batched || mtp.prefill(R_rows, nxt.data(), T, p0, e));
+    };
+    // the position reached: progress, and a periodic checkpoint
+    auto report = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+        (void) R_rows;
         // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
         const int64_t done = p0 + T;
         pp_reached = done;
@@ -589,6 +595,13 @@ int QfnRuntime::init_conversations() {
         }
         return true;
     };
+    sp.on_chunk = [draft_rows, report](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+        return draft_rows(R_rows, T, p0, e) && report(R_rows, T, p0, e);
+    };
+    // a layer-major read: the draft layer takes each chunk's rows in the last layer's pass, the report comes at the
+    // group's end (Prefill::on_chunk_rows)
+    sp.on_chunk_rows = mtp_on && !multi_gpu ? decltype(sp.on_chunk_rows)(draft_rows) : nullptr;
+    sp.on_chunk_report = mtp_on && !multi_gpu ? decltype(sp.on_chunk_report)(report) : nullptr;
     if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
         stages.back()->sp.on_chunk = std::move(sp.on_chunk);
         sp.on_chunk = nullptr;

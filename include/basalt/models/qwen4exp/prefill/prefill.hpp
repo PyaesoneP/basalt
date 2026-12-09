@@ -94,6 +94,8 @@ public:
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
     /// computes the rows of its own); before init, which sizes the buffers by it.
     static constexpr int64_t kStreamAllMinDefault = 6144;
+    /// The stream-all chunk size under a layer-major read (set_layer_major): its passes stream each expert once a group.
+    static constexpr int64_t kLayerMajorStreamMin = 2048;
     static void set_stream_all_min(int64_t tokens);
 
     /// Layer-major reads (0: off): a prompt of several chunks is read in groups of at most `tokens` tokens, each group
@@ -101,8 +103,8 @@ public:
     /// pinned host memory between layers (the full residual width, 40 KiB a token), so each layer's experts stream
     /// once per group instead of once per chunk.  The same arithmetic as chunk by chunk.  `on_chunk` then runs once
     /// per group, at its end (where every layer stands at the same position), with the group's last chunk, and
-    /// `should_stop` is asked between groups; so it applies only where `on_chunk` needs no other chunk's rows (no
-    /// draft layer), on one card with the whole model in one stage and no peer card.  Before `init`:
+    /// `should_stop` is asked between groups; a draft layer takes each chunk's rows through `on_chunk_rows`.  On one
+    /// card with the whole model in one stage and no peer card.  Before `init`:
     /// it sizes the streamed ring (one slot per expert of a layer).
     static void set_layer_major(int64_t tokens);
     static int64_t layer_major();
@@ -182,6 +184,13 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+
+    /// A layer-major read with a consumer of each chunk's final rows (the draft layer's K/V): `on_chunk_rows` gets every
+    /// chunk's rows as its last layer ends, in order, and `on_chunk_report` replaces `on_chunk` at a group's end (where
+    /// every layer stands at the same position), with the group's last chunk.  Unset: `on_chunk` runs at the group's
+    /// end, so it must not need the other chunks' rows.  A chunk-by-chunk read calls only `on_chunk`.
+    std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk_rows;
+    std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk_report;
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step

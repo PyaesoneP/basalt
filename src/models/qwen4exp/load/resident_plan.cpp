@@ -68,15 +68,19 @@ int resident_plan(Context& context) {
     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
     // complement to size it from, so it stays at 8192.
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
-    // a layer-major read sizes the streamed ring, so it is decided before any prompt buffer is: one card, no draft
-    // layer (its K/V needs every chunk's rows as the chunk ends) and no parallel slots
+    // a layer-major read sizes the streamed ring, so it is decided before any prompt buffer is: one card and no
+    // parallel slots (a draft layer takes each chunk's rows in the last layer's pass)
     {
-        const bool lm_ok = o.prefill_layer_major > 0 && o.mtp.empty() && o.batch <= 0 && o.gpus.cards.size() <= 1;
+        const bool lm_ok = o.prefill_layer_major > 0 && o.batch <= 0 && o.gpus.cards.size() <= 1;
         basalt::prefill::Prefill::set_layer_major(lm_ok ? o.prefill_layer_major : 0);
+        // its passes stream every expert of a layer once per group, so a chunk from 2,048 tokens streams them all (by
+        // then its routing covers nearly every expert anyway): the chunk a draft layer's or the KV's VRAM leaves still
+        // reads layer by layer
+        if (lm_ok) basalt::prefill::Prefill::set_stream_all_min(basalt::prefill::Prefill::kLayerMajorStreamMin);
         if (o.prefill_layer_major > 0)
             basalt::log::info("basalt generate", lm_ok ? "prompts are read layer by layer in groups of up to %lld tokens"
-                                                       : "--prefill-layer-major %lld is off: it needs one card, no draft "
-                                                         "layer and no parallel slots",
+                                                       : "--prefill-layer-major %lld is off: it needs one card and no "
+                                                         "parallel slots",
                               (long long) o.prefill_layer_major);
     }
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
@@ -123,13 +127,17 @@ int resident_plan(Context& context) {
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
-    // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
-    // the checkpoint pool every chain shares (--checkpoint-pool-mib)
+    // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, a
+    // layer-major read's rows (the residual width a token of a group), and the checkpoint pool every chain shares
+    // (--checkpoint-pool-mib)
     {
         const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
         bool ok = true;
         if (o.serve && chunk_max > 0) {
             for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) chunk_max * (size_t) g.n_embd * sizeof(float));
+            if (ok && basalt::prefill::Prefill::layer_major() > 0)
+                ok = basalt::core::host_plan((size_t) std::max(chunk_max, basalt::prefill::Prefill::layer_major()) *
+                                             (size_t) (g.hc * g.n_embd) * sizeof(float));
             for (size_t i = 0; ok && i < stages.size(); ++i)   // the main card and every stage but the last hand rows on
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));

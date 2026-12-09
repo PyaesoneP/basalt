@@ -152,13 +152,15 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (!run_impl(tokens + a, b - a, pos0 + a, err)) return false;
         }
         head_chunk_ = 0;   // only the prompt's first chunk is the short one
-        // every layer stands at the group's end: the group is reported with its last chunk's final rows
-        if (restore.chunk) {
+        // every layer stands at the group's end: the group is reported with its last chunk's final rows (its rows went
+        // to on_chunk_rows already when that is set)
+        const auto& at_end = on_chunk_rows ? on_chunk_report : restore.chunk;
+        if (at_end) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (!restore.chunk(m.R, last, pos0 + b - last, err)) return false;
+            if (!at_end(m.R, last, pos0 + b - last, err)) return false;
         }
     }
     stats_.tokens = tokens0 + n;
