@@ -64,6 +64,9 @@ struct Options : CommonOptions {
     /// `auto:32768` lets it go further, never past the context
     int64_t prefill_auto_max = 8192;
     bool prefill_auto_fit = false;   // a bare `auto`: the ceiling is what the lend can fund (see auto_ceiling)
+    /// --prefill-layer-major N: a prompt read in groups of up to N tokens, each layer by layer (Prefill::set_layer_major);
+    /// 0 = chunk by chunk.  Only one card, no draft layer and no parallel slots take it.
+    int64_t prefill_layer_major = 0;
     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.

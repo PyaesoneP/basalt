@@ -96,6 +96,22 @@ public:
     static constexpr int64_t kStreamAllMinDefault = 6144;
     static void set_stream_all_min(int64_t tokens);
 
+    /// Layer-major reads (0: off): a prompt of several chunks is read in groups of at most `tokens` tokens, each group
+    /// layer by layer - every chunk of the group through layer l, then through layer l + 1 - with the rows waiting in
+    /// pinned host memory between layers (the full residual width, 40 KiB a token), so each layer's experts stream
+    /// once per group instead of once per chunk.  The same arithmetic as chunk by chunk.  `on_chunk` then runs once
+    /// per group, at its end (where every layer stands at the same position), with the group's last chunk, and
+    /// `should_stop` is asked between groups; so it applies only where `on_chunk` needs no other chunk's rows (no
+    /// draft layer), on one card with the whole model in one stage and no peer card.  Before `init`:
+    /// it sizes the streamed ring (one slot per expert of a layer).
+    static void set_layer_major(int64_t tokens);
+    static int64_t layer_major();
+    /// A layer-major read's groups of a prompt of `n` tokens: whole chunks of the chunk-by-chunk cut (the first `head`
+    /// tokens long when 0 < head < chunk and n > chunk, then `chunk` each), at most `group` tokens a group but at least
+    /// one chunk.  Each is {first token, end, its last chunk's length}.
+    struct Group { int64_t a, b, last; };
+    static std::vector<Group> layer_major_groups(int64_t n, int64_t chunk, int64_t head, int64_t group);
+
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
     static void set_ring_depth(int slots);
@@ -216,6 +232,9 @@ private:
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool drain_pipeline(std::string& err);
+    bool layer_major_fits(int64_t n) const;
+    bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    float* lm_out_ = nullptr;           ///< a layer-major pass: where each chunk's rows go at its end (host, pinned)
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;

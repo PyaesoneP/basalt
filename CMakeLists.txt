@@ -2438,6 +2438,10 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_route_count_test COMMAND prefill_route_count_test)
   set_tests_properties(prefill_route_count_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # a layer-major prompt read's groups of chunks
+  add_executable(layer_major_groups_test tests/models/qwen4exp/prefill/layer_major_groups_test.cpp)
+  target_link_libraries(layer_major_groups_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_cpu_test(NAME layer_major_groups_test COMMAND layer_major_groups_test)
   # the prompt path's buffer layout against its sizing (no device memory), once per expert layout
   add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
   target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})

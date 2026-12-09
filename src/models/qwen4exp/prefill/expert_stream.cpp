@@ -93,6 +93,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     }
     cudaEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;
+    m.slot_key[sl] = -1;   // a routed-only chunk's staging: not a layer-major slot
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
     ++owner.stats_.experts_streamed;

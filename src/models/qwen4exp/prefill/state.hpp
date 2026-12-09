@@ -99,6 +99,13 @@ struct Prefill::Impl {
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
     bool stage_live[RING_MAX] = {};
+    // A layer-major read: the expert (layer * n_expert + expert) each ring slot holds, or -1 (any other writer of a
+    // slot, a new layout, and every prompt's start, since the refill after a prompt overwrites the lent slots).
+    int64_t slot_key[RING_MAX];
+    void forget_slots() { std::fill(slot_key, slot_key + RING_MAX, (int64_t) -1); }
+    // A layer-major read's rows between layers: tokens x the residual width, pinned (Prefill::set_layer_major)
+    float* lm_rows = nullptr;
+    int64_t lm_rows_cap = 0;
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
     int used_of[RING_MAX] = {};

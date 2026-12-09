@@ -56,9 +56,10 @@ struct Prefill::Run {
     // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
     const bool rows_in_place = owner.rows_in_place_;
     const bool first_stage = owner.hand_in_ == nullptr && !rows_in_place;
-    const bool single_chunk = first_stage ? n <= m.T : owner.single_chunk_;
-    // the first chunk may be shorter (head_chunk_); the rest are m.T long
-    const int64_t head = first_stage && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
+    const bool single_chunk = first_stage || owner.lm_out_ != nullptr ? n <= m.T : owner.single_chunk_;
+    // the first chunk may be shorter (head_chunk_); the rest are m.T long.  Every pass of a layer-major read cuts its
+    // group the same way, so each layer reads the chunks the chunk-by-chunk read would.
+    const int64_t head = (first_stage || owner.lm_out_ != nullptr) && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
     const cudaStream_t cs = (cudaStream_t) m.cs;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)

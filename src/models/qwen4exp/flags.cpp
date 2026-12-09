@@ -51,6 +51,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.prefill_auto_max = o.prefill_auto_fit || want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
+    else if (a == "--prefill-layer-major") o.prefill_layer_major = std::max(0LL, std::atoll(args.next("--prefill-layer-major")));
     else if (a == "--vram-elastic") o.vram_elastic = true;
     else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(args.next("--vram-segment-mib"));
     else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));

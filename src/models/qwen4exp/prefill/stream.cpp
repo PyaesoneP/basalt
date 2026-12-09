@@ -93,6 +93,27 @@ bool Prefill::Run::Chunk::start_stream() {
         for (int64_t l = LE; l <= g.n_layers; ++l) {
             seq_start[(size_t) l] = seq.size();
         }
+        // A layer-major read runs one layer per pass, and every chunk of it streams that layer's experts in the same
+        // order: with the whole stream in the ring, entry k always lands in slot k, so a later chunk finds the
+        // experts an earlier one copied there and neither reads nor copies them again.
+        if (owner.lm_out_ != nullptr && LE - LB == 1 && seq.size() <= (size_t) m.ring) {
+            std::vector<Stager::Job> kept;
+            std::vector<int> job_at(js.size(), -1);
+            for (size_t k = 0; k < seq.size(); ++k) {
+                StreamEntry& en = seq[k];
+                if (m.slot_key[k] == (int64_t) en.l * m.g->n_expert + en.e) {
+                    en.held = true;
+                    en.job = -1;
+                } else if (en.job >= 0) {
+                    job_at[(size_t) en.job] = (int) kept.size();
+                    kept.push_back(js[(size_t) en.job]);
+                    en.job = job_at[(size_t) en.job];
+                }
+            }
+            js = std::move(kept);
+        } else {
+            m.forget_slots();   // ring slots reused out of order: nothing is held across chunks
+        }
         m.stager->start(std::move(js));
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
@@ -118,7 +139,9 @@ bool Prefill::Run::Chunk::start_stream() {
                     });
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                if (!skip) {
+                if (en.held) {
+                    // the slot holds it from an earlier chunk of this layer
+                } else if (!skip) {
                     if (en.pdev != nullptr) {
                         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
                         else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
@@ -135,8 +158,9 @@ bool Prefill::Run::Chunk::start_stream() {
                 // Preserve the ring dependency even when routing proves the copy is unnecessary.
                 cudaEventRecord(m.copied[sl], m.copy);
                 m.stage_live[sl] = true;
+                m.slot_key[sl] = en.held || !skip ? (int64_t) en.l * m.g->n_expert + en.e : -1;
                 iss_ms += ms_since(th);
-                if (!skip) ++iss_streamed;
+                if (!skip && !en.held) ++iss_streamed;
                 a_issued.store(idx + 1, std::memory_order_release);
             }
         });

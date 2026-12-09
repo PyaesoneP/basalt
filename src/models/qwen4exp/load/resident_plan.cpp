@@ -68,6 +68,17 @@ int resident_plan(Context& context) {
     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
     // complement to size it from, so it stays at 8192.
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
+    // a layer-major read sizes the streamed ring, so it is decided before any prompt buffer is: one card, no draft
+    // layer (its K/V needs every chunk's rows as the chunk ends) and no parallel slots
+    {
+        const bool lm_ok = o.prefill_layer_major > 0 && o.mtp.empty() && o.batch <= 0 && o.gpus.cards.size() <= 1;
+        basalt::prefill::Prefill::set_layer_major(lm_ok ? o.prefill_layer_major : 0);
+        if (o.prefill_layer_major > 0)
+            basalt::log::info("basalt generate", lm_ok ? "prompts are read layer by layer in groups of up to %lld tokens"
+                                                       : "--prefill-layer-major %lld is off: it needs one card, no draft "
+                                                         "layer and no parallel slots",
+                              (long long) o.prefill_layer_major);
+    }
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With

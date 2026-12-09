@@ -19,6 +19,14 @@ int Prefill::Run::Chunk::finish() {
     }
     owner.stats_.tokens += T;
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
+    if (owner.lm_out_ != nullptr) {   // a layer-major pass: the chunk's rows wait in host memory for the next layer
+        if (cudaMemcpyAsync(owner.lm_out_ + (size_t) c0 * D, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) !=
+            cudaSuccess) {
+            err = std::string("prefill: a layer-major pass's rows: ") + cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        return 0;   // reported once the group's last layer is read (Prefill::run_layer_major)
+    }
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it
     if (owner.next_ != nullptr) {

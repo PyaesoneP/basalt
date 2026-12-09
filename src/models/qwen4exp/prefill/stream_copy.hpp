@@ -9,6 +9,7 @@ struct StreamEntry {
     const uint8_t* blob;
     int job;
     const uint8_t* pdev;
+    bool held = false;   ///< a layer-major read: its ring slot holds this expert already (no read, no copy)
 };
 
 class PinnedCopyDecision {

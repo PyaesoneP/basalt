@@ -129,6 +129,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prefill` | engine | `auto`, `auto:N` (N = 8192, 16384 or 32768), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
+| `prefill-layer-major` | engine | tokens | 0 (off) | Flash-Next only, on one card without `mtp` or `parallel`. A prompt of several chunks is read in groups of up to N tokens, each group layer by layer: every chunk through layer 1, then every chunk through layer 2, and so on, with the rows waiting in N x 40 KiB of pinned RAM between layers. A layer's experts then stream once per group instead of once per chunk (the streamed ring holds 512 experts, so the chunk comes out a little smaller). The output is the same as chunk by chunk. Checkpoints and progress come at group ends, and a cancel takes effect between groups. |
 | `prefill-cpu-share` | engine | 0 to 1 | 0.6 | Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
