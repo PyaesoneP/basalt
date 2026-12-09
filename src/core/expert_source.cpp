@@ -940,10 +940,11 @@ FileExpertSource::StageSlot* FileExpertSource::stage_claim(int64_t layer, int64_
 }
 
 // The application cache's claim: a hit moves the slot to the front of the LRU; a miss takes the oldest slot no blob of
-// the last kStageAge layers is read from.  Only layer_blobs_start uses it (at most a layer's experts per generation).
+// the last kStageAge layers is read from.  A generation is a change of layer between two needed claims (`count`): a
+// read-ahead's claim for a later layer does not age the slots a layer in flight reads.
 FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64_t expert, bool& fill, bool count) {
     fill = false;
-    if (layer != direct_layer_) {
+    if (count && layer != direct_layer_) {
         direct_layer_ = layer;
         ++direct_gen_;
     }

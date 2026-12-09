@@ -1,5 +1,6 @@
 // The application cache's read-ahead (FileExpertSource::read_ahead) on a synthetic EXL3 in-place pack: whatever the
-// order of predictions, batches, cancels and promotions, every blob a batch returns is the file's.
+// order of predictions, batches, cancels, promotions and evictions, every blob a batch returns is the file's.
+// usage: read_ahead_test [small]  (small: a 30-slot cache for 48 experts, so claims evict; else nothing is evicted)
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -24,7 +25,8 @@ void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-constexpr int64_t kLayers = 3, kExperts = 8;
+constexpr int64_t kLayers = 3;
+int64_t kExperts = 8;
 constexpr uint64_t kRole = 256, kBlob = 3 * kRole, kRegion = 8192;
 
 // One shard: an 8-byte header, then a page-aligned region per expert holding its roles as down(0) gate(256) up(512),
@@ -61,14 +63,16 @@ void batch(basalt::core::FileExpertSource& src, int64_t l, const std::vector<int
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace basalt::core;
     using namespace basalt::kernels::cpu;
     try {
-        // a small application cache (about 130 one-page slots); set before the source reads it
-        setenv("BASALT_DIRECT_CACHE_GIB", "0.0005", 1);
+        // the application cache, in one-page slots (about 130, or 30 for 48 experts); set before the source reads it
+        const bool small = argc > 1 && std::string(argv[1]) == "small";
+        if (small) kExperts = 16;
+        setenv("BASALT_DIRECT_CACHE_GIB", small ? "0.000115" : "0.0005", 1);
         // unbuffered reads need a disk-backed file system: the build directory, not a tmpfs /tmp
-        const fs::path dir = fs::current_path() / ("read_ahead_test_" + std::to_string(::getpid()));
+        const fs::path dir = fs::current_path() / ("read_ahead_test_" + std::to_string(::getpid()) + (small ? "_small" : ""));
         fs::create_directories(dir);
         struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{dir};
         const fs::path shard = dir / "model-00001.safetensors";
@@ -107,12 +111,12 @@ int main() {
         batch(src, 2, {1, 3});
         // random interleavings: predictions for the next two layers, then the layer's batch, as the decode runs them
         std::mt19937 rng(12345);
-        for (int round = 0; round < 400; ++round) {
-            const int64_t l = (int64_t) (rng() % kLayers);
+        for (int round = 0; round < 1200; ++round) {
+            const int64_t l = round % kLayers;   // layers in decode order, window after window
             for (int64_t t = l; t < l + 2 && t < kLayers; ++t) {
                 int32_t p[4];
                 for (int32_t& x : p) x = (int32_t) (rng() % kExperts);
-                src.read_ahead(t, p, 1 + (int) (rng() % 4));
+                src.read_ahead(t, p, 1 + (int) (rng() % (small ? 2 : 4)));
             }
             std::vector<int32_t> ids;
             for (int j = 0, n = 1 + (int) (rng() % 4); j < n; ++j) {
