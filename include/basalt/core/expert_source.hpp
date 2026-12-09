@@ -181,6 +181,10 @@ public:
     /// The blob of `(layer, expert)` when it sits in RAM already (no read, no count), else null.  Valid during a verify
     /// window: the places move only between windows.
     virtual const uint8_t* resident_blob(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    /// The blob of `(layer, expert)` when it is in memory now (`resident_blob`, or a source's own cache), else null;
+    /// for a cache warm-up on another thread only: it never reads, waits or counts, and the bytes may be replaced
+    /// under the caller (it only loads them).
+    virtual const uint8_t* warm_blob(int64_t layer, int64_t expert) { return resident_blob(layer, expert); }
 
     /// Whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an asynchronous host-to-device
     /// copy can DMA it directly (no staging copy on the CPU).
@@ -436,6 +440,7 @@ public:
     void blob_wait(int i) override;
     bool blob_ready(int i) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
+    const uint8_t* warm_blob(int64_t layer, int64_t expert) override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
@@ -470,6 +475,7 @@ private:
     uint8_t* direct_arena_ = nullptr;
     std::vector<StageSlot> direct_slots_;
     std::unordered_map<int64_t, size_t> direct_of_;
+    std::recursive_mutex direct_mu_;   ///< the slots and map: the host thread's, looked up by a warm-up (warm_blob)
     int64_t direct_layer_ = -1;
     uint64_t direct_gen_ = 0;
     StageSlot* direct_claim(int64_t layer, int64_t expert, bool& fill);

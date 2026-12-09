@@ -272,6 +272,13 @@ void test_exl3_in_place() {
             }
             if (round == 1) (void) source.blob(l, 1);
         }
+    // a warm-up takes only blobs already in RAM: a staging slot is the reader's, so without a RAM copy or the
+    // application cache there is none
+    for (int64_t l = 0; l < layers; ++l)
+        for (int64_t e = 0; e < experts; ++e)
+            require(source.warm_blob(l, e) == nullptr, "a staged in-place blob was offered to the warm-up");
+    require(source.warm_blob(0, experts) == nullptr && source.warm_blob(layers, 0) == nullptr,
+            "an out-of-range warm-up blob was offered");
     {
         const int32_t bad[2] = {0, (int32_t) experts};
         const uint8_t* got[2] = {};

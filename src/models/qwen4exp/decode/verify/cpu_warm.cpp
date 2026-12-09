@@ -99,7 +99,7 @@ void warm_select(CpuWarm& c) {
     int best = -1;
     for (int e = 0; e < NE; ++e)
         if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    c.blob = best >= 0 ? c.src->warm_blob(c.layer, best) : nullptr;
 }
 
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
@@ -117,9 +117,10 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation
     if (c.blob == nullptr) return;
+    const size_t bytes = c.bytes[(size_t) c.layer], down_off = c.down_off[(size_t) c.layer];
     uint64_t x = 0;
     for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
+        const size_t r0 = part == 0 ? 0 : down_off, r1 = part == 0 ? down_off : bytes;
         const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
         const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
         for (size_t o = b0; o < b1; o += 4096) {
@@ -130,6 +131,24 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
         }
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
+}
+
+CpuWarm* make_cpu_warm(const basalt::kernels::cpu::ExpertLayout& lay, const ModelGeometry& g, int k, ExpertSource* src,
+                       std::vector<uint8_t>&& q4, std::vector<float>&& s4) {
+    CpuWarm* w = new CpuWarm;
+    w->rq = std::move(q4);
+    w->rs = std::move(s4);
+    w->n_layers = (int) g.n_layers;
+    w->n_expert = (int) g.n_expert;
+    w->n_embd = (int) g.n_embd;
+    w->k = k;
+    w->src = src;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        w->bytes.push_back(lay.fmt[(size_t) l].bytes);
+        w->down_off.push_back(lay.fmt[(size_t) l].down_off);
+    }
+    w->logits.assign((size_t) basalt::kernels::kVerifyMaxT * g.n_expert, 0.0f);
+    return w;
 }
 
 // Every layer's BF16 router [n_expert x n_embd] with one scale per 32 values, read once: as int8 codes for the peer's

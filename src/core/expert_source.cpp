@@ -855,7 +855,9 @@ FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64
 
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     if (role_readers_) role_readers_->finish();   // a slot of the last batch is whole when blob() returns it
+    std::unique_lock<std::recursive_mutex> dl(direct_mu_, std::defer_lock);
     if (direct_on()) {   // the application cache holds it: no read
+        dl.lock();
         const int64_t key = layer * n_expert_ + expert;
         const auto h = direct_of_.find(key);
         if (h != direct_of_.end() && direct_slots_[h->second].key == key) {
@@ -888,6 +890,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
 
 bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out,
                                          bool* pending) {
+    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
     if (role_readers_) role_readers_->finish();   // the last batch's slots may be reused below
     if (!verify_pending_.empty()) {   // BASALT_DIRECT_VERIFY: each slot the last batch read against the mapped bytes
         for (const auto& [key, slot] : verify_pending_) {
@@ -2055,6 +2058,18 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
     if (complement_offsets_[index] != kNoComplement)
         return host_at(complement_offsets_[index], layer_blob_bytes_[(size_t) layer]);
     return !override_.empty() ? override_[index] : nullptr;
+}
+
+// The RAM copy, else an application-cache slot that holds the blob whole; the map is the host thread's, so a lookup
+// it holds the lock for is skipped.
+const uint8_t* FileExpertSource::warm_blob(int64_t layer, int64_t expert) {
+    if (const uint8_t* r = resident_blob(layer, expert)) return r;
+    if (!direct_on() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    std::unique_lock<std::recursive_mutex> dl(direct_mu_, std::try_to_lock);
+    if (!dl.owns_lock()) return nullptr;
+    const int64_t key = layer * n_expert_ + expert;
+    const auto h = direct_of_.find(key);
+    return h != direct_of_.end() && direct_slots_[h->second].key == key ? direct_slots_[h->second].data : nullptr;
 }
 
 // A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
