@@ -331,6 +331,9 @@ private:
     // reads its rows from the main head through dvocab_ (rows_mapped_); other formats keep a copy in dhead_.
     uint8_t* dhead_ = nullptr;
     bool rows_mapped_ = false;
+    // the draft head's row format: the main head's, or Q8_0 when the main head is EXL3 (its rows are a trellis, not
+    // rows: the subset's rows are decoded and requantized into dhead_ at bind, with no context rows)
+    int dtype_ = 0;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
     // the subset's leading base rows (n_tier1_) serve the argmax drafts unless the text just held a
@@ -348,6 +351,7 @@ private:
     int32_t* dxids_ = nullptr;      ///< staging for a fill (n_xcap_ ids)
     void ctx_note(int64_t t);
     void ctx_flush(cudaStream_t cs);
+    bool bind_exl3(const NativeHead* head, std::string& err);
     void* top_scratch_ = nullptr;   ///< the head's fused argmax partials
     uint8_t* proxy_ = nullptr;      ///< a 2-bit copy of the draft head's leading rows (n_tier1_), for the two-stage argmax
     void* proxy_scratch_ = nullptr;

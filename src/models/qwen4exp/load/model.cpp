@@ -58,7 +58,7 @@ int model(Context& context) {
     context.loader = &loader;
     basalt::core::NativeEmbed native_embed;
     {
-        // An EXL3 pack has no drafter, so its plain decode is a one-token window: the reference every wider window must
+        // An EXL3 pack may decode without its drafter, a one-token window: the reference every wider window must
         // match.  Other native packs keep two-row windows at least.
         const int min_t = basalt::kernels::cpu::expert_layout().is_exl3() ? 1 : 2;
         if ((o.spec < min_t && !no_spec) || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {

@@ -327,30 +327,30 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
         // another order: last bits)
         if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
-            (head_->type() == 13
+            (dtype_ == 13
                  ? basalt::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
                                                    proxy_scratch_, cs)
-             : head_->type() == GGML_Q8_0
+             : dtype_ == GGML_Q8_0
                  ? basalt::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_, out_ids_,
                                                    probs_, proxy_scratch_, cs, true)
                  : basalt::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq_,
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
                                                    rows_mapped_)))
             return true;
-        if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
+        if (T == 1 && dtype_ == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
-        if (rows_mapped_ && head_->type() == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows
+        if (rows_mapped_ && dtype_ == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows
             q80_mmvq_rows(head_->weights(), dvocab_, xq_, head_logits_, (int) N, (int) nv, cs);
         else if (rows_mapped_)
             native_q6_k_mmvq_rows(head_->weights(), dvocab_, xq_, head_logits_, (int) N, (int) nv, cs);
-        else if (head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits
+        else if (dtype_ == 13 && q5k_head_supported((int) N, T))   // the same bits
             q5k_head_mmvq(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
-        else if (head_->planes())   // the whole head, in bit planes (a Q8_0 head's rows are always read by the map)
+        else if (head_->planes() && dtype_ == head_->type())   // the whole head, in bit planes (a Q8_0 head's rows are always read by the map)
             q80p_mmvq(head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
         else
-            native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
+            native_mmvq(dtype_, sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
         if (sub && n_xcap_ > 0)   // a context row without a token never wins (the other rows always have one)
             for (int t = 0; t < T; ++t)
                 q5k_head_mask_unmapped(head_logits_ + (size_t) t * (size_t) nv + (size_t) xbase_, dvocab_ + xbase_,

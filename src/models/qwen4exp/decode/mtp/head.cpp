@@ -1,6 +1,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/exl3_native.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include <cmath>
+#include <stdexcept>
 #include "common.hpp"
 
 namespace basalt::core {
@@ -8,6 +11,8 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 namespace {
+// a Q8_0 row of n values: per 32, an fp16 scale and 32 int8 codes
+uint64_t q80_row_bytes(int64_t n) { return (uint64_t) (n / 32) * 34; }
 // a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy
 bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
@@ -17,9 +22,12 @@ bool draft_proxy(int head_type) { return head_type == 13 || head_type == 14 || h
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    const bool exl3 = basalt::kernels::exl3n::is_type(head_type);
     if (dhead_ == nullptr && !rows_mapped_) {
         if (!draft_vocab_.empty() && draft_vocab_.exists()) {
             const long size = (long) draft_vocab_.size();
+            if (exl3 && size >= 4 && size % 4 == 0 && g_ != nullptr)   // the subset's rows requantized to Q8_0, no more
+                return bytes + (uint64_t) (size / 4) * q80_row_bytes(g_->n_embd) + (uint64_t) size;
             if (size >= 4 && size % 4 == 0) {
                 const uint64_t xr = (uint64_t) kDraftCtxRows;
                 // a Q6_K head reads the main head's rows; others copy them
@@ -85,10 +93,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
-    if (basalt::kernels::exl3n::is_type(head->type())) {   // the draft head is cut from the output head's rows, and
-        err = "mtp: the draft head cannot be cut from an EXL3 output head - its rows are not rows";   // (exl3_native.hpp)
-        return false;
-    }
+    dtype_ = head->type();
+    if (basalt::kernels::exl3n::is_type(head->type()))   // its rows are a trellis: the subset is decoded into Q8_0 rows
+        return bind_exl3(head, err);
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
@@ -191,6 +198,116 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     }
     if (diag_ == nullptr && exp_flag("spec_log", 0) != 0) {
         diag_stride_ = dvocab_ != nullptr ? n_dvocab_ : n_vocab_;
+        if (cudaHostAlloc((void**) &diag_, (size_t) max_t_ * (size_t) diag_stride_ * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
+            diag_ = nullptr;
+    }
+    if (top_scratch_ == nullptr) {
+        const size_t b = basalt::kernels::q5k_head_top1_scratch_bytes();
+        if (cudaMalloc(&top_scratch_, b) != cudaSuccess) { err = "mtp: the draft head's argmax scratch does not fit"; return false; }
+        cudaMemset(top_scratch_, 0, b);
+        cudaDeviceSynchronize();
+        vram_ += b;
+    }
+    return true;
+}
+
+// An EXL3 output head: the draft vocabulary's rows decoded from the trellis (exl3n::dequant_rows_any, 128-row blocks,
+// BF16) and requantized to Q8_0 on the host as ggml's reference does (a scale of amax / 127 per 32 values, codes
+// rounded to nearest).  A draft only proposes tokens and the main head scores every one, so the head's own rounding
+// moves the acceptance rate, never the text.  No context rows (they would gather the main head's rows) and no 2-bit
+// copy of the leading rows: the copy is read by native_mmvq.
+bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
+    if (head_logits_ == nullptr &&
+        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
+        err = "mtp: the draft logits do not fit";
+        return false;
+    }
+    if (dhead_ == nullptr) {
+        std::vector<uint8_t> raw;
+        if (!read_file(draft_vocab_, raw) || raw.size() < 4 || raw.size() % 4 != 0) {
+            err = "mtp: an EXL3 output head needs the draft vocabulary (mtp/draft_vocab) to build the draft head";
+            return false;
+        }
+        const int64_t n_raw = (int64_t) (raw.size() / 4), N = g_->n_embd;
+        const int32_t* ids = (const int32_t*) raw.data();
+        if (N % 32 != 0) { err = "mtp: the model width is not a multiple of 32"; return false; }
+        std::vector<int64_t> at_row((size_t) n_vocab_, -1);   // token id -> its draft head row
+        for (int64_t i = 0; i < n_raw; ++i) {
+            if (ids[i] < 0 || ids[i] >= n_vocab_) { err = "mtp: the draft vocabulary holds a token id outside the vocabulary"; return false; }
+            at_row[(size_t) ids[i]] = i;
+        }
+        int64_t n_base = n_raw;
+        for (int64_t i = 1; i < n_raw; ++i)
+            if (ids[i] < ids[i - 1]) { n_base = i; break; }
+        const uint64_t rb = q80_row_bytes(N);
+        std::vector<uint8_t> q((size_t) (n_raw * (int64_t) rb));
+        constexpr int64_t kBlock = 4096;   // head rows decoded at a time (a multiple of 128)
+        uint16_t* dtmp = nullptr;
+        if (cudaMalloc((void**) &dtmp, (size_t) (kBlock * N) * 2) != cudaSuccess) {
+            err = "mtp: the draft head's decode scratch does not fit";
+            return false;
+        }
+        std::vector<uint16_t> htmp((size_t) (kBlock * N));
+        try {
+            for (int64_t r0 = 0; r0 < n_vocab_; r0 += kBlock) {
+                const int64_t nr = std::min<int64_t>(kBlock, n_vocab_ - r0);
+                bool any = false;
+                for (int64_t r = r0; r < r0 + nr && !any; ++r) any = at_row[(size_t) r] >= 0;
+                if (!any) continue;
+                basalt::kernels::exl3n::dequant_rows_any(head->weights(), dtmp, true, r0, nr, N, nullptr);
+                if (cudaMemcpy(htmp.data(), dtmp, (size_t) (nr * N) * 2, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    throw std::runtime_error("the decoded rows did not come back");
+                for (int64_t r = r0; r < r0 + nr; ++r) {
+                    const int64_t at = at_row[(size_t) r];
+                    if (at < 0) continue;
+                    const uint16_t* src = htmp.data() + (size_t) ((r - r0) * N);
+                    uint8_t* dst = q.data() + (size_t) (at * (int64_t) rb);
+                    for (int64_t b = 0; b < N / 32; ++b) {
+                        float v[32], amax = 0.0f;
+                        for (int i = 0; i < 32; ++i) {
+                            const uint32_t u = (uint32_t) src[b * 32 + i] << 16;   // BF16 -> FP32
+                            std::memcpy(&v[i], &u, 4);
+                            amax = std::max(amax, std::fabs(v[i]));
+                        }
+                        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+                        const uint16_t dh = basalt::kernels::f16_from_f32(d);
+                        std::memcpy(dst + b * 34, &dh, 2);
+                        for (int i = 0; i < 32; ++i) dst[b * 34 + 2 + i] = (uint8_t) (int8_t) std::lrintf(v[i] * id);
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            cudaFree(dtmp);
+            err = std::string("mtp: decoding the EXL3 head's draft rows: ") + e.what();
+            return false;
+        }
+        cudaFree(dtmp);
+        if (cudaMalloc((void**) &dhead_, q.size()) != cudaSuccess || cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
+            err = "mtp: the draft head does not fit";
+            draft_head_hint(n_raw, q.size() + raw.size());
+            return false;
+        }
+        basalt::core::device_copy(dhead_, q.data(), q.size(), cudaMemcpyHostToDevice);
+        basalt::core::device_copy(dvocab_, ids, raw.size(), cudaMemcpyHostToDevice);
+        dtype_ = GGML_Q8_0;
+        rows_mapped_ = false;
+        n_xcap_ = 0;
+        xbase_ = n_base;
+        n_dvocab_ = n_raw;
+        n_tier1_ = n_base;
+        vram_ += q.size() + raw.size();
+        if (n_base < n_raw) {
+            tier2_.assign((size_t) n_vocab_, 0);
+            for (int64_t i = n_base; i < n_raw; ++i) tier2_[(size_t) ids[i]] = 1;
+            for (int64_t i = 0; i < n_base; ++i) tier2_[(size_t) ids[i]] = 0;
+        }
+        if (exp_flag("spec_log", 0) != 0) diag_map_.assign(ids, ids + n_raw);
+        basalt::log::info("basalt mtp", "draft head over %lld tokens from the EXL3 head, requantized to Q8_0 (%.1f MiB; "
+                          "%lld base rows, %lld added)", (long long) n_raw, (double) q.size() / 1048576.0,
+                          (long long) n_base, (long long) (n_raw - n_base));
+    }
+    if (diag_ == nullptr && exp_flag("spec_log", 0) != 0) {
+        diag_stride_ = n_dvocab_;
         if (cudaHostAlloc((void**) &diag_, (size_t) max_t_ * (size_t) diag_stride_ * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
             diag_ = nullptr;
     }
