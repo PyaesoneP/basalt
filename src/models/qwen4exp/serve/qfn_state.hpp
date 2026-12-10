@@ -176,11 +176,7 @@ protected:
     basalt::model::BatchShared& batch_shared() override;
     cudaStream_t batch_stream() const override;
     bool batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) override;
-    bool batch_stage(const basalt::model::BatchView&, basalt::model::GraphLru<basalt::core::CapturedGraph>::Key&, std::string&) override {
-        return true;
-    }
     bool batch_forward(const basalt::model::BatchView& v, std::string& err) override;
-    bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
 

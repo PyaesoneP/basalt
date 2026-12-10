@@ -27,14 +27,12 @@ namespace basalt {
 class GgufFile;
 }
 namespace basalt::core {
-struct ConversationKv;
 struct Json;
 class LoadPlan;
 class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
-struct ProbeEnv;
 }
 
 namespace basalt::model {
@@ -112,19 +110,12 @@ struct PrefillRequest {
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
-struct ImageGrid {
-    int nx = 0, ny = 0;
-};
-
 /// Model-owned per-conversation state (recurrent state, KV, windows).
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
-    /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
-    virtual int prefill_window_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -143,32 +134,14 @@ public:
         (void) sessions; (void) kept; (void) n;
         return {};
     }
-    /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
-    virtual Result prepare() { return {}; }
-    /// The prompt is read: workspaces a part kept with `more` go back.
-    virtual void end_prompt() {}
-    /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
-    virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
-    /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
-    /// defaults to max_window().
-    virtual int max_verify_window() const { return max_window(); }
-    /// True when the last decode_window ran uncaptured or instantiated a new CUDA graph.
-    virtual bool window_cold() const { return false; }
-    virtual int prompt_fold_window() const { return 1; }
-    /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
-    /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
-    virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
     /// For a drafter that sets its windows' length itself (a stop rule in its chain): the rows of the next window over its
     /// drafts `chance[0..n)` (one plus the drafts it keeps); the draft policy then only weighs a lookup proposal against
     /// them. 0: the policy picks the length from the drafts' stated chances.
     virtual int own_window(const float* chance, int n) const { (void) chance; (void) n; return 0; }
-    /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
-    /// drafter's: any window's rows are verified the same way, so only speed changes.
-    virtual bool copy_drafts() const { return false; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
@@ -191,93 +164,12 @@ public:
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
-    /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
-    /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
-    /// model cannot sleep.
-    virtual Result set_low_memory(bool low, int64_t& expert_slots) { (void) low; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
-    /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
-    /// images too; its VRAM use is resized to that now. The slots it holds now.
-    virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
     /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
-    virtual size_t running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
-    /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
-    /// part saved with them: the session's own record of them follows.
-    virtual Result running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }
-    /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's
-    /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
-    /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
-    virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
-    virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
-    virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
-    /// The tokens the session holds from now on, position by position (a restored conversation's).
-    virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
-    /// What `PROBE rates` measures this model's paths with (after prepare).
-    virtual Result probe_env(program::ProbeEnv& env) { (void) env; return {Status::NotImplemented, "this model has no probe"}; }
-    /// Conversations shorter than this are cheaper to read again than to keep on disk.
-    virtual int64_t disk_min_tokens() const { return 8192; }
-    /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
-    virtual int64_t disk_row_cells() const { return 1; }
-    /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
-    /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
-    /// read from the file.
-    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
-    virtual ExpertCounts expert_counts() const { return {}; }
-    /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
-    struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
-    virtual std::vector<CardExperts> experts_by_card() const { return {}; }
-    /// The VRAM the session's KV cache takes on its card now; -1 when the session does not say.
-    virtual int64_t kv_bytes() const { return -1; }
-    /// The server's expert map (core/expert_map.hpp): the sample's pairs of `total`, each one's home (core::ExpertHome) and its
-    /// decode lookups since the last call; the first call starts the counting. False without routed experts.
-    virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-        (void) total; (void) homes; (void) routed;
-        return false;
-    }
-    /// Facts for the engine's INFO lines once the session is prepared: `key=value` words.
-    virtual std::string info_words() const { return {}; }
-    /// The shared KV pool (core/kv_pool.hpp): a session that backs its per-position cells from one pool as its conversation
-    /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
-    /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
-    virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
-    /// Gives the pool back the cells past `positions` (0: the conversation left the card).
-    virtual void kv_trim(int64_t positions) { (void) positions; }
-    /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
-    virtual std::string kv_pool_line() const { return {}; }
-    /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
-    /// the slots a prompt chunk needs; -1 without an elastic KV.
-    virtual int64_t kv_ceiling() { return -1; }
-    /// True when an elastic-KV session backs cells past its start base.
-    virtual bool kv_above_base() const { return false; }
-    /// Trim an elastic KV down to at least `keep` positions (0: down to its start base) and return freed VRAM to the expert
-    /// tier. Returns the positions given back (0 without an elastic KV or when already at or below the target).
-    virtual int64_t trim_kv(int64_t keep) { (void) keep; return 0; }
-    /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
-    /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
-        return {Status::NotImplemented, "this model takes no images"};
-    }
-    /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
-    /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
-    /// to n / 4 embedding rows.  What lets the server send it video.
-    virtual Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
-        (void) patches; (void) w; (void) h; (void) rows;
-        return {Status::NotImplemented, "this model reads no video"};
-    }
-    virtual bool reads_patches() const { return false; }
-    /// A request's pictures are encoded: the encoder gives its memory back.
-    virtual void images_done() {}
-    /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
-    /// encode_image gave it.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {
-        (void) rows; (void) n_rows; (void) pos; (void) grid;
-        return {Status::NotImplemented, "this model takes no images"};
-    }
 };
 
 /// The texts of the model's own tokens in the pack's vocabulary (a name may hold one `*` for a suffix that differs between files): the defaults of --eos-ids, --turn-token, --image-pad-id,

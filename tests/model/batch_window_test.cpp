@@ -42,12 +42,5 @@ int main() {
     check(!w.build(r, 3, 8, 104, err), "a window past the context refused");
     r[1].n_tokens = 0;
     check(!w.build(r, 3, 8, 4096, err), "an empty window refused");
-
-    basalt::model::GraphLru<std::unique_ptr<int>> lru(2);
-    lru.insert({1}, std::make_unique<int>(1));
-    lru.insert({2}, std::make_unique<int>(2));
-    check(lru.find({1}) && **lru.find({1}) == 1, "a composition found");
-    lru.insert({3}, std::make_unique<int>(3));   // {2} was used longest ago
-    check(lru.size() == 2 && lru.find({2}) == nullptr && lru.find({1}) && lru.find({3}), "the least recently used goes");
     return failures ? 1 : 0;
 }

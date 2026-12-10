@@ -72,43 +72,4 @@ struct BatchWindow {
     }
 };
 
-/// A model's captured batch windows by composition: the key is whatever the capture depends on (the sessions, each one's
-/// rows, launch bounds); past `cap` entries the least recently used goes.
-template <class Graph>
-class GraphLru {
-public:
-    using Key = std::vector<uint64_t>;
-    explicit GraphLru(size_t cap) : cap_(cap) {}
-
-    Graph* find(const Key& key) {
-        for (Entry& e : entries_)
-            if (e.key == key) {
-                e.used = ++clock_;
-                return &e.graph;
-            }
-        return nullptr;
-    }
-
-    Graph& insert(Key key, Graph&& graph) {
-        if (entries_.size() >= cap_ && !entries_.empty()) {
-            auto old = std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.used < b.used; });
-            entries_.erase(old);
-        }
-        entries_.push_back({std::move(key), std::move(graph), ++clock_});
-        return entries_.back().graph;
-    }
-
-    size_t size() const { return entries_.size(); }
-
-private:
-    struct Entry {
-        Key key;
-        Graph graph;
-        uint64_t used = 0;
-    };
-    std::vector<Entry> entries_;
-    size_t cap_;
-    uint64_t clock_ = 0;
-};
-
 }  // namespace basalt::model

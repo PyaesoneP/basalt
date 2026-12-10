@@ -55,9 +55,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.next_token = &w.out[(size_t) w.T - 1];
         return;
     }
-    const int own_limit = s.window_limit(sl.p);
-    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
-                                              own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
+    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
@@ -258,7 +256,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             return false;
         }
         if (w.solo) {
-            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
             if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
             else bpolicy->observe_window(w.chance, T, a, ms);
         } else if (!w.from_sfx) {
