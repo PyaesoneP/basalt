@@ -1050,12 +1050,6 @@ def main():
             return
         if a.dflash2:
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
-        if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
-            if a.drafter or a.head:
-                ap.error("--drafter and --head go with a qwen35 checkpoint")
-            import checkpoint_ernie55 as E
-            E.build(a, Job, fingerprint, die)
-            return
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
