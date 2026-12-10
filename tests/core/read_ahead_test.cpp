@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -70,9 +69,8 @@ int main(int argc, char** argv) {
         // the application cache, in one-page slots (about 130, or 30 for 48 experts); set before the source reads it
         const bool small = argc > 1 && std::string(argv[1]) == "small";
         if (small) kExperts = 16;
-        setenv("BASALT_DIRECT_CACHE_GIB", small ? "0.000115" : "0.0005", 1);
         // unbuffered reads need a disk-backed file system: the build directory, not a tmpfs /tmp
-        const fs::path dir = fs::current_path() / ("read_ahead_test_" + std::to_string(::getpid()) + (small ? "_small" : ""));
+        const fs::path dir = fs::current_path() / ("read_ahead_test_" + std::to_string(std::random_device{}()) + (small ? "_small" : ""));
         fs::create_directories(dir);
         struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{dir};
         const fs::path shard = dir / "model-00001.safetensors";
@@ -92,6 +90,7 @@ int main(int argc, char** argv) {
         require(expert_layout_load_index(idx.str(), err), "region table: " + err);
 
         FileExpertSource src;
+        src.set_direct_cache((uint64_t) ((small ? 0.000115 : 0.0005) * 1073741824.0));
         require(src.open(FileRange((dir / "experts.bin").string()), kLayers, kExperts, err), "open: " + err);
         batch(src, 0, {0});
         if (src.warm_blob(0, 0) == nullptr) {   // the file system refused unbuffered reads: no application cache

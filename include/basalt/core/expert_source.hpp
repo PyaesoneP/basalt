@@ -421,6 +421,8 @@ public:
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
+    /// The application expert cache's RAM (--direct-cache-gib), before open(); 0: none.
+    void set_direct_cache(uint64_t bytes) { direct_want_ = bytes; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
@@ -504,8 +506,6 @@ private:
     void lru_unlink(int i);
     void lru_push_front(int i);
     bool direct_on() const { return direct_arena_ != nullptr; }
-    std::vector<std::pair<int64_t, size_t>> verify_pending_;   ///< (key, slot) filled by the last batch, checked after it (BASALT_DIRECT_VERIFY)
-    uint64_t verify_ok_ = 0, verify_bad_ = 0;
     void direct_init();
     static constexpr uint64_t kStageAge = 3;
     /// The reader threads of layer_blobs_start().
@@ -516,6 +516,7 @@ private:
     int64_t stage_layer_ = -1;
     uint64_t stage_gen_ = 0;                         ///< advances at each layer change of `blob()`
     uint64_t stage_bytes_ = 0;                       ///< the largest blob
+    uint64_t direct_want_ = 0;                       ///< set_direct_cache
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     /// The slot for (layer, expert)'s blob, its bookkeeping done; `fill` is set when its bytes must still be read.
     StageSlot* stage_claim(int64_t layer, int64_t expert, bool& fill);

@@ -163,7 +163,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 basalt::log::error("basalt generate", "--direct-cache-gib needs a number of GiB, 0 or more");
                 return 2;
             }
-            setenv("BASALT_DIRECT_CACHE_GIB", raw, 1);
+            o.direct_cache_bytes = (uint64_t) (gib * 1073741824.0);
         }
         else if (a == "--read-ahead") {   // the application cache's read-ahead (include/basalt/core/ram_load.hpp)
             const char* raw = next("--read-ahead");
@@ -173,7 +173,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 basalt::log::error("basalt generate", "--read-ahead needs a number of experts from 0 to 32");
                 return 2;
             }
-            setenv("BASALT_READ_AHEAD", raw, 1);
+            o.read_ahead = (int) n;
         }
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");

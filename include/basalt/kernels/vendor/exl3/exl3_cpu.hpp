@@ -26,8 +26,7 @@ struct Exl3Part {
 };
 /// Whether a vector kernel runs here (AVX-512F/BW or AVX2 + FMA); the scalar one otherwise.
 bool exl3_cpu_vector();
-/// The kernel the functions below run here: 2 AVX-512 (F, BW), 1 AVX2 + FMA (+ F16C), 0 scalar.  BASALT_FORCE_AVX2=1
-/// keeps an AVX-512 CPU on AVX2 (to compare the two; they give the same bits).
+/// The kernel the functions below run here: 2 AVX-512 (F, BW), 1 AVX2 + FMA (+ F16C), 0 scalar.
 int exl3_cpu_tier();
 /// xh = H(x * suh) (k values, k % 128 == 0); returns the sum of xh.
 float exl3_cpu_prepare(const Exl3Part& m, const float* x, float* xh);

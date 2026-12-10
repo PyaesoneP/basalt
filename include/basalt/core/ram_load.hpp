@@ -105,28 +105,8 @@ inline uint64_t ram_tier_pack_bytes(uint64_t budget_bytes, uint64_t room_bytes, 
 struct FileCache {
     uint64_t layer_bytes = 0;
     uint64_t prompt_file_bytes = 0;
+    bool direct = false;   ///< the application expert cache (--direct-cache-gib) reads the file: no OS file cache
 };
-
-/// BASALT_DIRECT_CACHE_GIB: bytes of RAM for the application expert cache (EXL3 SSD experts read unbuffered into an
-/// LRU of blob slots, no OS file cache).  0 (unset): the stage slots recycle and the OS file cache serves repeats.
-inline uint64_t direct_cache_bytes() {
-    static const uint64_t bytes = [] {
-        const char* e = std::getenv("BASALT_DIRECT_CACHE_GIB");
-        const double g = e != nullptr ? std::atof(e) : 0.0;
-        return g > 0.0 ? (uint64_t) (g * 1073741824.0) : (uint64_t) 0;
-    }();
-    return bytes;
-}
-
-/// BASALT_READ_AHEAD (--read-ahead): with the application cache, the experts read ahead per predicted layer (the
-/// routers of the next 2 layers scored on this layer's FFN input; 0 = off).  Unset: 4.
-inline int read_ahead_experts() {
-    static const int n = [] {
-        const char* e = std::getenv("BASALT_READ_AHEAD");
-        return e != nullptr ? std::max(0, std::min(32, std::atoi(e))) : 4;
-    }();
-    return n;
-}
 
 /// The least RAM left to the OS file cache while any expert is read from the file.
 inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
@@ -136,7 +116,7 @@ inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
 /// when nothing is read from the file.  Pages evicted before their layer is over are read again at drive speed, and
 /// with swap the reclaim moves the rest of the system out instead.
 inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t want_bytes, const FileCache& c) {
-    if (file_bytes == 0 || direct_cache_bytes() > 0) return 0;   // the application cache needs no OS file cache
+    if (file_bytes == 0 || c.direct) return 0;   // the application cache needs no OS file cache
     const double share = want_bytes > file_bytes ? (double) file_bytes / (double) want_bytes : 1.0;
     const uint64_t pass = c.prompt_file_bytes + 2 * ((uint64_t) ((double) c.layer_bytes * share) + 1);
     return pass > kMinFileCacheBytes ? pass : kMinFileCacheBytes;

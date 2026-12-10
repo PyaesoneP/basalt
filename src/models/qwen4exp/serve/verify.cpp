@@ -165,7 +165,7 @@ int QfnRuntime::init_verify() {
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     // the read-ahead (--read-ahead): only a source with an application cache reads ahead
-    if (const int most = basalt::core::read_ahead_experts(); most > 0 && basalt::core::direct_cache_bytes() > 0) {
+    if (const int most = o.read_ahead; most > 0 && o.direct_cache_bytes > 0) {
         auto ahead = std::make_shared<basalt::core::AheadRouter>();
         ahead->n_layers = (int) g.n_layers;
         ahead->n_embd = (int) g.n_embd;

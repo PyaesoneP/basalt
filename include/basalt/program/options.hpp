@@ -61,6 +61,11 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// --direct-cache-gib: RAM for the application expert cache (EXL3 experts read unbuffered into an LRU of blob slots,
+    /// no OS file cache); 0: the stage slots recycle and the OS file cache serves repeats.
+    uint64_t direct_cache_bytes = 0;
+    /// --read-ahead: with the application cache, the experts read ahead per predicted layer (0 = off).
+    int read_ahead = 4;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
     /// this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;

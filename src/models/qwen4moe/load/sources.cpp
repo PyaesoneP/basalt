@@ -56,6 +56,7 @@ int sources(Context& context) {
         // RAM, for a machine whose GPU holds most of them but whose RAM cannot hold them all.  An EXL3 pack keeps its
         // experts in the checkpoint's safetensors: each blob is three ranges of those files, which the file tier
         // assembles into staging slots (blob) or reads in place (the prefill stager and the cache fills).
+        src.set_direct_cache(o.direct_cache_bytes);
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }

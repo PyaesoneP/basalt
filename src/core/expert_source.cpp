@@ -777,11 +777,11 @@ bool FileExpertSource::open_extents(std::string& err) {
 // layers have blobs of several sizes keeps a region per size, each with its own LRU, and no slot is padded to the
 // largest blob; every layer gets the same number of slots.
 void FileExpertSource::direct_init() {
-    const uint64_t want = basalt::core::direct_cache_bytes();
+    const uint64_t want = direct_want_;
     if (want == 0 || stage_bytes_ == 0) return;
     for (const ExtMap& m : ext_maps_)
         if (m.direct < 0) {
-            basalt::log::warn("basalt", "BASALT_DIRECT_CACHE_GIB: the file system refuses unbuffered reads; cache off");
+            basalt::log::warn("basalt", "--direct-cache-gib: the file system refuses unbuffered reads; cache off");
             return;
         }
     std::vector<uint64_t> cls_bytes, cls_slots;
@@ -796,7 +796,7 @@ void FileExpertSource::direct_init() {
     uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned((size_t) total, 2u << 20);
     if (arena == nullptr) {
         direct_class_.clear();
-        basalt::log::warn("basalt", "BASALT_DIRECT_CACHE_GIB: %.1f GiB of RAM is not available; cache off", (double) want / 1073741824.0);
+        basalt::log::warn("basalt", "--direct-cache-gib: %.1f GiB of RAM is not available; cache off", (double) want / 1073741824.0);
         return;
     }
     std::memset(arena, 0, (size_t) total);   // commits the pages now; the padding after the roles reads as zeros
@@ -1018,19 +1018,6 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
                                          bool* pending) {
     std::lock_guard<std::recursive_mutex> dl(direct_mu_);
     if (role_readers_) role_readers_->finish();   // the last batch's slots may be reused below
-    if (!verify_pending_.empty()) {   // BASALT_DIRECT_VERIFY: each slot the last batch read against the mapped bytes
-        for (const auto& [key, slot] : verify_pending_) {
-            FilePiece vp[3];
-            if (direct_slots_[slot].key != key || pieces(key / n_expert_, key % n_expert_, vp) != 3) continue;
-            bool same = true;
-            for (const FilePiece& x : vp) same &= std::memcmp(direct_slots_[slot].data + x.dst, x.mapped, (size_t) x.bytes) == 0;
-            (same ? verify_ok_ : verify_bad_)++;
-        }
-        verify_pending_.clear();
-        if ((verify_ok_ + verify_bad_) % 500 < 8)
-            basalt::log::info("basalt", "application cache verify: %llu slots equal the file, %llu differ", (unsigned long long) verify_ok_,
-                              (unsigned long long) verify_bad_);
-    }
     if (ext_maps_.empty() || layer < 0 || layer >= n_layers_)
         return ExpertSource::layer_blobs_start(layer, experts, n, out, pending);
     if (!role_readers_) {
@@ -1075,7 +1062,6 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
             if (s->ahead) {
                 s->ahead = false;
                 ++ahead_used_;
-                if (const char* v = std::getenv("BASALT_DIRECT_VERIFY"); v != nullptr && v[0] == '1') verify_pending_.emplace_back(s->key, (size_t) si);
             }
             if (ahead_readers_ && !ahead_readers_->ready(si)) {
                 ahead_slot_[(size_t) i] = si;
@@ -1106,7 +1092,6 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
                 ++nchunk;
             }
             role_readers_->left_of[(size_t) i] = nchunk;
-            if (const char* v = std::getenv("BASALT_DIRECT_VERIFY"); v != nullptr && v[0] == '1') verify_pending_.emplace_back(layer * n_expert_ + e, (size_t) (s - direct_slots_.data()));
             pending[i] = true;
             file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         } else if (fill) {

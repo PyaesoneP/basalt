@@ -1046,7 +1046,7 @@ EXL3_AVX2 void band_avx2_half(const Exl3Part& m, const float* const* xh, int n, 
     }
 }
 
-// AVX-512 F and BW with FMA, the OS saving the state (BASALT_FORCE_AVX2 is the tier choice's, below)
+// AVX-512 F and BW with FMA, the OS saving the state
 bool cpu_avx512_exl3() {
     unsigned r[4] = {0, 0, 0, 0};
     auto cpuid = [&](unsigned leaf, unsigned sub) {
@@ -1088,7 +1088,7 @@ bool cpu_f16c() {
 #endif
 
 // the tiers this CPU runs (bit t: tier t - 0 scalar, 1 AVX2 + FMA + F16C, 2 AVX-512 F/BW), and the one the lane takes:
-// the widest, but AVX2 on an AVX-512 CPU with BASALT_FORCE_AVX2=1 (to compare the two vector tiers)
+// the widest
 int tier_mask() {
     static const int mask = [] {
         int t = 1;
@@ -1102,8 +1102,7 @@ int tier_mask() {
 }
 int detect_tier() {
     const int t = tier_mask();
-    const char* f = std::getenv("BASALT_FORCE_AVX2");
-    if ((t & 4) && !(f != nullptr && f[0] == '1')) return 2;
+    if (t & 4) return 2;
     return (t & 2) ? 1 : 0;
 }
 
