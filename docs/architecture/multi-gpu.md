@@ -42,9 +42,8 @@ gpu 0,1: GPU 0 is listed twice
 gpu-mode "auto": expected peer, split or tensor
 gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
 gpu-share: gpu names one card (gpu "0"); shares need two or more
-gpu-mode split: Hy4-flash does not run it; it runs peer
-gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
-gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
+gpu-mode tensor: Qwen3.8-Flash-Next does not run it (not built); it runs peer or split
+gpu-mode peer: Qwen3.8-Flash-Next takes at most 4 cards (the main card and 3 peers); gpu names 5
 gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
 gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
 gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
@@ -96,7 +95,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 | Split's driver | `include/basalt/model/split_hooks.hpp`, `src/model/split_hooks.cpp` |
 | Transfers: peer access for every pair, device-to-device or host-staged copies, link probes | `include/basalt/core/card_link.hpp` |
 | Prompt stages and peer expert storage | `core/prompt_stage.hpp`, `core/peer_experts.hpp`, `core/expert_tier.cpp` |
-| The conformance check | `include/basalt/model/gpu_check.hpp`, `--diag-gpu-check`, `tools/gpu_identity.py` |
+| The conformance check | `tools/gpu_identity.py` |
 
 The flow is the same for every model: parse and narrow the cards; check `gpu_modes()` (an unsupported mode, or more cards than the
 mode takes, is refused before the load and in `--gpu-plan`); the model states what it can divide, the shared layer deals or cuts
@@ -162,17 +161,9 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
-| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | refused | refused |
-| Hy4-flash | 4 cards: experts by layer block | refused | refused |
-| ERNIE-5.5-Flash | 4 cards: experts by layer block | refused | refused |
-| Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 2 cards | refused |
-| Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
-| Gemma 4 (single card only) | refused | refused | refused |
-| GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
+| Qwen4-35B-A3B | as Flash-Next | as Flash-Next | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
-which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
-and Inkling's `InklingModel` derive both hooks.
+`peer_ada` is set for both. Their peer is `TierPeers` and their split `LayerSplit` (`src/models/qwen4exp/load`).
 
 Model-specific peer behaviour worth knowing when extending:
 
@@ -180,36 +171,24 @@ Model-specific peer behaviour worth knowing when extending:
   peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`. `--diag-main-card-bits` makes a stage on another card compute
   the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or split is comparable
   bitwise against one card.
-- **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
-  (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
-  state on its card.
-- **Inkling** peer: spilled experts live on the peer's VRAM only (no RAM copy); `core::PeerExperts` computes those pairs beside
-  the CPU pool in decode, and a prompt layer's rows with a pair on the peer go to a second lane whose partial sums come back.
 
 ## Conformance
 
-`model/gpu_check.hpp` checks a mode against a reference through the session interface only, so it names no model, in two runs
-since a mode and its reference are two loads. `basalt --tokens-file P --max-new N --diag-gpu-check --diag-gpu-trace T` reads the
-prompt in one prefill call (a long one takes the model's chunks and any prompt stage), then N greedy steps, and writes each step's
-logits and pick to T. The same command on the reference with `--diag-gpu-ref T` feeds T's picks (no step on two texts) and
-compares: bitwise steps, greedy identity, KLD (mean, worst), top-1; exit 0 only when bitwise.
+A mode is checked against its reference through the serving engine.
 
 - `tools/gpu_identity.py` compares greedy tokens through the serving engine (`--ref-engine`: another build) for each fixture
-  prompt; `--logits` also compares every accepted row's logits bitwise (Flash-Next). It is the only check Flash-Next's serving
-  engine offers.
+  prompt; `--logits` also compares every accepted row's logits bitwise.
 - `--diag-gpu-same` with `gpu-mode split` and `--diag-gpu-cut L` puts every part of a split on the main card: the split's
   bitwise reference when the model does not fit one card.
 - `--diag-fixed-experts` (Flash-Next) fixes expert placement so runs agree: a prompt's experts all run on the GPU and a window's
   verifiers see none in VRAM. Without it a decode's missed experts run on the CPU pool in one run and on a card in the other.
-- `--diag-tier-frozen` (the block-deal models) freezes the peers' expert tier for comparisons.
 
 | Mode, part | Reference | Bar |
 | --- | --- | --- |
-| peer, prompt stages (27B; Flash-Next under `--diag-main-card-bits`) | the same chunks with every layer on the main card, same placement | bitwise: KLD 0, top-1 100%, greedy identical |
-| peer, prompt stages, Flash-Next normal run | one card | KLD and top-1 the same or better |
+| peer, prompt stages (under `--diag-main-card-bits`) | the same chunks with every layer on the main card, same placement | bitwise: KLD 0, top-1 100%, greedy identical |
+| peer, prompt stages, normal run | one card | KLD and top-1 the same or better |
 | peer, experts | per expert: its rows on the main card | bitwise rows (a kernel parity test per expert format) |
-| peer, experts, whole model | the same mode with the tier frozen; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
-| peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's rows equal the main card's for the same experts; every spilled expert copied back: bitwise |
+| peer, experts, whole model | the same mode with the tiers pinned; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
 | split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical |
 | tensor (reserved) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
 
@@ -224,4 +203,4 @@ KLD, not a bug.
    shares, refusals and start line to the shared layer. If another model already deals the same thing, reuse its driver input
    (`Blocks` or `Experts`) rather than a new deal.
 3. Override `gpu_report` when the model has a split or extra words for a peer.
-4. Check it against its reference in the table above with `--diag-gpu-check`, and with `tools/gpu_identity.py` through the server.
+4. Check it against its reference in the table above with `tools/gpu_identity.py` through the server.

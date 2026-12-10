@@ -96,8 +96,8 @@ avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `-
 Generation is limited by the KV cache and, with offload, by PCIe; extraction is prefill only and runs faster per token.
 `extract.py --model-name` and `--model-sha` set the name and checkpoint hash recorded in the metadata.
 
-The corpus builder and the role masks read Gemma 4's chat markup (turn, thought-channel and tool-response tokens, and its tool-call
-format). Another model family needs its own markup in `common.py` and `gen.py` before it can have a reference.
+The corpus builder and the role masks read one chat markup in `common.py` and `gen.py`; another model family needs its own there
+before it can have a reference.
 
 ## Score a Basalt pack
 

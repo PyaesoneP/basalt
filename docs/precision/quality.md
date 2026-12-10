@@ -15,24 +15,18 @@ Numerics changes: report these next to the previous build's, with the paired err
 ## Lossy routing flags
 
 Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
-the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
-refuses it.
+the start's one lossy warning, `--serve` reports it (`INFO lossy=`), and `basalt-bench` marks the run LOSSY.
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
   that names it ranks R or lower by router weight (0-based of the model's k routed experts). Its entries get weight 0; the other
   weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1.
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
-  router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
-  sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
-  model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
-  DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
+  router ranks by, the log probability of its softmax. The weights stay the router's own scores of the picked experts, normalised
+  over the picks as the model normalises them. LAMBDA is in (0, 16]; the flag alone is 0.5.
 
 "Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
-every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
-so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
-the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
-Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),
-[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags).
+every expert is held by a GPU (nothing to skip). Routing then follows placement, and placement follows history, so the same
+prompt can give different text on different runs. The measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags).
 
 ## Greedy identity
 
@@ -77,7 +71,7 @@ for quick checks and reproducing those numbers.
 - **Length:** 20 chunks for a quick check. A change to numerics needs 100.
 - **Coverage:** the 256-token prefill halves run each model's prompt path for that length: MMQ for Flash-Next, whose FP4 prompt path
   (used from 1,024-token chunks) and split prompt across cards the gate does not reach; those are measured separately
-  ([Flash-Next prefill](qwen38-flash-next.md#prefill)). Inkling 2 Mini's halves run its FP4 experts.
+  ([Flash-Next prefill](qwen38-flash-next.md#prefill)).
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
 
 ### The BF16 reference
@@ -87,12 +81,6 @@ Every score is against the original model in BF16:
 | Model | Base | Base PPL |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | unsloth's BF16 GGUF through `llama-perplexity` (llama.cpp commit 436f6f89e), 100 chunks of 512, `-b 8192 -ub 8192` | 3.2749 (3.2733 on the scored rows) |
-| DeepSeek-V4.1-Flash | a BF16 GGUF made with `convert_hf_to_gguf --outtype bf16` (llama.cpp 330f0189), wikitext-2, 100 chunks of 512 | 2.7394 (2.7314 from the stored rows) |
-| Qwen3.8-27B | unsloth's BF16 GGUF through `llama-perplexity` (llama.cpp 5676dfbe), wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192` | 6.7437 (6.7411 on the scored rows) |
-| Hy4-flash | Tencent's BF16 checkpoint converted to a BF16 GGUF (llama.cpp 0a054d0b0), through `llama-perplexity` with the llama.cpp port's Engram gate norm epsilon set to FP32's and `add_bos_token=true`, wikitext-2, 100 chunks of 512; `hy4flash-bf16-base.kld` | 18.416 (over the 25,500 scored rows) |
-| Inkling 2 Mini | the official release with its experts dequantized to BF16 (no BF16 checkpoint exists; the release ships NVFP4 and MXFP8 experts): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16` (llama.cpp 29b52d398), through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192`; `inkling2-bf16-base.kld`. Not comparable with the other models' true-BF16 bases | 7.0714 |
-| GLM-5.3-Flash | unsloth's BF16 GGUF (14 shards, 597.6 GiB) through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-c 512 -b 2048 -ub 2048 -ngl 2 --n-cpu-moe 99`: the 597.6 GiB of weights fit neither the 16 GB card nor the 128 GB of host RAM, so they page from NVMe at 3.2 tok/s and the run takes 4 h 31 m; `glm5-bf16-base.kld` ([yomgui1/GLM-5.3-Flash-Basalt](https://huggingface.co/yomgui1/GLM-5.3-Flash-Basalt)), sha256 `374d93d6e2719f2de50cfb0076d2c040f9039f1ad6fb0e029cf8bc073f98de48` | 3.2276 (3.2260 on the scored rows) |
-| ERNIE-5.5-Flash | Baidu publishes an official BF16 checkpoint (`baidu/ERNIE-5.5-Flash-Preview-BF16`, ~560 GB); a wikitext-2 100-chunk BF16 KLD base needs a machine that fits the checkpoint | none |
 
 The official Flash-Next packs are scored against the Flash-Next base on their
 [Hugging Face card](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt#quality). That gate is 100 chunks, T 3, int8 KV, resident

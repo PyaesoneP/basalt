@@ -54,7 +54,7 @@ The router then needs one config entry. Nothing in the server names a model.
   the load, listing the modes the model runs). A mode is a hook class the loaded model derives from, like batching:
   `model::PeerHooks` (what a peer holds, its room, what the model does with the shared deal) and `model::SplitHooks` (what each layer
   needs and what each card has; the shared driver cuts by the shares). The model receives `GpuCards` in its `LoadRequest` and writes
-  each card's part of the start line; it never prices a mode or picks a cut. Check it with `--diag-gpu-check` and
+  each card's part of the start line; it never prices a mode or picks a cut. Check it with
   `tools/gpu_identity.py` against one card ([several GPUs](multi-gpu.md)).
 - `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
   the batch check, see [batched decoding](batching.md#adding-batching-to-a-model).

@@ -10,7 +10,7 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 ## Concurrent requests: `--parallel N`
 
 `--parallel N` (1 to 64) serves N requests at once in batch slots. Further requests wait in arrival order. Every slot can reach the
-whole `--max-context`; a request longer than that is refused with a 400 that names the length. A model with a KV pool (Inkling 2 Mini)
+whole `--max-context`; a request longer than that is refused with a 400 that names the length. A model with a KV pool
 backs every slot's cells from one pool as its conversation grows, so one long agent session can hold most of it while short requests run
 beside it; the start log's `KV pool` line states its size and the positions it holds. When the pool runs short, idle conversations
 move to the conversation cache first (the longest idle first), then a new request waits for a running one to end, and a running slot
@@ -120,7 +120,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
-no line when it parks (DeepSeek) shows them after its first restore, without evictions.
+no line when it parks shows them after its first restore, without evictions.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
@@ -151,7 +151,7 @@ the queued one).
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
-- `--vram-reserve-mib` below 256 is refused on Windows and WSL2 (128 on Linux): less free VRAM makes the driver page GPU memory.
+- `--vram-reserve-mib` below 256 is refused on WSL2 (128 on Linux): less free VRAM makes the driver page GPU memory.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy and top-up also leave 2 GiB beside the reserve
@@ -184,15 +184,12 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
-`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
-Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
-prompt. Gemma 4
-reads images with `dynamic` only, from the room it keeps free beside its caches. Which
+`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
 ## Video
 
-With image input on, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash and Gemma 4 do not). A user message names a video as it names an image, from
+With image input on, Qwen3.8-Flash-Next reads video. A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |
@@ -210,7 +207,7 @@ Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffm
 `video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB.
 
 Qwen3.8-Flash-Next's frames decode on the encoder's GPU with NVDEC (H.264, HEVC, AV1, VP9 and the older codecs FFmpeg's NVDEC takes); a stream NVDEC
-refuses decodes on the CPU, with the same pixels. Qwen3.8-27B's frames always decode on the CPU. With `dynamic` the expert cache lends NVDEC the memory for the decode when no
+refuses decodes on the CPU, with the same pixels. With `dynamic` the expert cache lends NVDEC the memory for the decode when no
 reply is running; beside a running reply the video decodes on the CPU, and the reply keeps going
 until the frames are encoded. Another question about the same video, in the same chat or a new one, starts from the video
 already read.

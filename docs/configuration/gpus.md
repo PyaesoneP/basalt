@@ -41,15 +41,10 @@ the shares, and checks the model's modes without loading it.
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | refused | refused |
-| [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused |
-| [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | 2 cards | refused |
-| [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
-| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused |
-| [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
+| Qwen4-35B-A3B | as Flash-Next | as Flash-Next | refused |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: Hy4-flash does not run it; it runs
-peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode tensor: Qwen3.8-Flash-Next does not run it
+(not built); it runs peer or split`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Shares
 
@@ -68,19 +63,15 @@ with `use gpu 0`.
 
 ## Peer mode
 
-- **Experts (Flash-Next, DeepSeek, Hy4-flash, Inkling, ERNIE-5.5, GLM-5.3-Flash).** Each peer holds experts the main card does not and computes their rows in
-  every decode window, following the conversation like the main card's cache. The rows are the main card's kernels' rows, so where an
-  expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
-  GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
-  many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
+- **Experts.** Each peer holds experts the main card does not and computes their rows in every decode window, following the
+  conversation like the main card's cache. The rows are the main card's kernels' rows, so where an expert sits does not change
+  them. The experts are dealt one by one, hottest first.
 - **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card, chunks
-  up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link). A model
-  whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that model, and
-  it asks for no prompt-staging buffers at all.
-- **Prompt layers (Flash-Next, Qwen3.8-27B).** A long fresh part of a prompt is read as a pipeline over the cards while no other
+  up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link).
+- **Prompt layers.** A long fresh part of a prompt is read as a pipeline over the cards while no other
   conversation decodes: the main card reads the first layers of a chunk and hands it on, a peer reads the next layers while the cards
   before it read the next chunks, and the main card reads the last chunk whole. Decode never uses the stage.
-  - Flash-Next's cuts come from the shares over layers 2 to the last. With two cards and no `gpu-share`, the share's cut is the most
+  - The cuts come from the shares over layers 2 to the last. With two cards and no `gpu-share`, the share's cut is the most
     layers the stage reads: after each long read the cut moves toward the main card when the stage was the pipeline's long pole
     (a `prompt split:` line says so), so a card slower than its memory bandwidth suggests does not hold the read back. A given
     `gpu-share` is kept exactly. A part shorter than a chunk, a chunk under 4,096 tokens, a
@@ -88,26 +79,15 @@ with `use gpu 0`.
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
   - A loaded control vector is copied to every stage card.
-- **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
+- **Per-operation splits.** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`
   keeps the peer's experts out of RAM when RAM is short; `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 
-- **Qwen3.8-27B:** a long prefill reads faster than on one card; decode stays on the main card.
-- **Inkling 2 Mini:** a peer helps only when experts spill beyond what the main card's elastic copies cover. At default settings one
-  card is fastest, and a peer is refused when the main card holds every expert
-  ([Inkling](../models/inkling2.md#two-cards)).
-- **GLM-5.3-Flash:** over the perplexity gate's real text a GeForce RTX 4070 Ti SUPER peer took 51.6% of the main tier's expert lookups
-  and ran the gate 28% faster (422.4 against 586.5 s), with perplexity inside the tier's own run-to-run band - 5.5328 against 5.5217,
-  where two one-card runs of the same rows agree on 92.55% of the picks. Nothing pinned, which is what a user runs,
-  `basalt-bench` over two 1,200-token fixtures in alternating arms reads 15.2 against **20.1** tok/s over `conv` and
-  16.8 against **23.2** over `prose` (+32% and +38%), the peer taking 48% of the lookups off the host's path. With the
-  tier frozen, so the peer computes only the experts it holds, a decode run is 12.5% faster - the frozen arm
-  understates the peer by 3x ([GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards)).
 - **Rounding:** a peer's prompt reads differ from one card's at summation-order rounding, the
-  same as any reordering of the experts' sum. `--diag-main-card-bits` makes Flash-Next's other cards compute the main card's bits,
+  same as any reordering of the experts' sum. `--diag-main-card-bits` makes the other cards compute the main card's bits,
   and the prompt stages are then bitwise ([diagnostics](diagnostics.md)).
 
 ## Split mode
@@ -116,14 +96,11 @@ Each card runs a block of layers, one after another, with the window handed to t
 shares, before any weight is placed; every card holds only the dense weights of its own layers, and its leftover VRAM goes to that
 model's experts or caches.
 
-- **Flash-Next:** the experts no card holds are read from one pinned RAM copy that all stages share, and each card's adaptive swaps stay
+- The experts no card holds are read from one pinned RAM copy that all stages share, and each card's adaptive swaps stay
   within its own layers. With two cards, a server and the drafter, one conversation at a time, the split overlaps consecutive windows:
   the first card starts window K+1 on the guess that K is accepted whole while the second card verifies K; a guess that fails puts the
   first card's state back and runs the window again, so the text is the same either way (`pipelined windows: N launched, M held` per
   request).
-- **Qwen3.8-27B:** the output is the main card's alone to the bit ([27B](../models/qwen38-27b.md#cards)).
-- **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
-  one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
 - A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card, and a peer where it
   does.
 
@@ -147,10 +124,7 @@ What such a peer does:
   slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
   on the Blackwell card, so an NVFP4 pack's FP4 experts are main-card only.
-- Two models take an sm_89 peer: Qwen3.8-Flash-Next and GLM-5.3-Flash, whose peer kernels are among those this build
-  compiles for sm_89. The others refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on sm_120 cards`).
-  Split and tensor need sm_120 cards
+- Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
-Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
-welcome ([community](../community.md)).
+Three or more cards are not tested: the path is checked on two cards.

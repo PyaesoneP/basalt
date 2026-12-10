@@ -1,6 +1,6 @@
 # Building and testing
 
-The build commands are in the [README](../README.md). Windows: [platforms](platforms.md).
+The build commands are in the [README](../README.md).
 
 ## What is in the repository
 
@@ -13,38 +13,26 @@ The build commands are in the [README](../README.md). Windows: [platforms](platf
 The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantization formats, CPU dot products, MMQ) are in `src/` and
 `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
-`-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
+`-DWERROR=ON` makes project warnings errors (CI sets it).
 
 ## Building only some models
 
-`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later. The option is required: a configure that leaves it out stops and says so. A model left out is not compiled at
-all: its C++ and CUDA sources, its kernels and its tests are skipped, which is most of the build time for DeepSeek.
+`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later.
+The option is required: a configure that leaves it out stops and says so. A model left out is not compiled at all: its C++ and
+CUDA sources, its kernels and its tests are skipped.
 
 | Model | Id |
 | --- | --- |
 | Qwen3.8-Flash-Next | `qwen4exp` |
-| DeepSeek-V4.1-Flash | `deepseek41` |
-| Qwen3.8-27B | `qwen35` |
-| Qwen3.6-35B-A3B | `qwen35moe` |
-| Hy4-flash | `hy4flash` |
-| Inkling 2 Mini | `inkling2` |
-| ERNIE-5.5-Flash | `ernie55` |
-| GLM-5.3-Flash | `glm5next` |
+| Qwen4-35B-A3B | `qwen4moe` |
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only
-cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
-cmake -S . -B build -DBASALT_MODELS=qwen35                    # the 27B only
-cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
-cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
-cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash only
-cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
+cmake -S . -B build "-DBASALT_MODELS=qwen4exp;qwen4moe"       # a list; quote the semicolon
 ```
 
-An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
-`architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
--DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every
-model).
+An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails
+at load and names the option that builds it. The value is kept in the build folder's cache: to change it, pass the option again.
 
 ## Tests
 

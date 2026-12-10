@@ -10,7 +10,7 @@ and starts the next, or [parks](#parking-models-in-ram) it.
   "models": [
     { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "parallel": 4,
       "vision": "dynamic" },
-    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic" }
+    { "alias": "A3B", "model": "Qwen4-35B-A3B-FP8.basalt", "gpu": "0", "max-context": 262144 }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
@@ -36,7 +36,7 @@ Each entry is checked before anything loads, by the engine's own rules:
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 
-`kv` takes each model's own values (`fp8` or `fp16` for DeepSeek); another value stops the start. Two aliases that are the same, or two entries sharing a cache
+`kv` takes each model's own values; another value stops the start. Two aliases that are the same, or two entries sharing a cache
 directory, stop the start too.
 
 ## Requests and turns
@@ -64,7 +64,7 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 | Metrics | per model (`GET /metrics?model=NAME`) |
 
 `POST /v1/load` with `{"model": NAME}` swaps ahead of a request. `/health` and `/metrics` show the swap's progress. The console prints
-`[server] swap: Flash-Next -> DeepSeek, 2 waiting`.
+`[server] swap: Flash-Next -> A3B, 2 waiting`.
 
 ## Parking models in RAM
 
@@ -85,5 +85,5 @@ size of its file.
 - Ending a parked model drops the conversations it held only in RAM; those on disk (`conversation-cache-disk-mib`) stay. A parked
   model that is stopped with the server writes its disk conversations as an engine does at exit.
 - Parked RAM is not free for the loaded model: engines size their RAM tiers from what is free when they load.
-- It needs two or more models. Windows (and any machine whose driver cannot suspend a process) refuses the setting at the start
+- It needs two or more models. A machine whose driver cannot suspend a process refuses the setting at the start
   (`idle-sleep` only warns there). The start prints `parking`; `/v1/models` shows `parked_mib` for each model when it is on.
