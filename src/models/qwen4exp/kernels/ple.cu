@@ -124,7 +124,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
             {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
             {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
             {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
-            {w.norm_conv, (size_t) hc_dim * 4}, {w.conv1d_f16, (size_t) PLE_CONV_KERNEL * hc_dim * 2}
+            {w.norm_conv, (size_t) hc_dim * 4}, {w.conv1d_f32 ? (const void*) w.conv1d_f32 : (const void*) w.conv1d_f16, (size_t) PLE_CONV_KERNEL * hc_dim * (w.conv1d_f32 ? 4 : 2)}
         };
         for (const auto& region : regions)
             if (overlap(w.key_native_q8_1, native_bytes, region.pointer, region.bytes))

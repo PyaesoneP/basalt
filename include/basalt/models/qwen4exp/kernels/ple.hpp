@@ -36,7 +36,8 @@ namespace basalt::kernels {
 ///                            and "the kernel wants float" is a silent 2x-read if nobody says which wins.
 ///   value_bf16               `ple_value.weight` BF16 as raw bits, [n_embd, n_embd]
 ///   norm_key/query/conv      F32 [hc_dim], NO (1+w) folding - as for `ssm_norm`
-///   conv1d_f16               `ple_conv1d.weight` F16, GGML-NATIVE `kW[k + kern*c]`
+///   conv1d_f16 / conv1d_f32  `ple_conv1d.weight` as stored: F16, or F32 (the loader widened a BF16 pack's), one of
+///                            the two set; GGML-NATIVE `kW[k + kern*c]`
 struct PleWeights {
     const uint8_t* key_codes = nullptr;    // hc_dim * (n_embd/4) bytes
     const float* key_scales = nullptr;     // hc_dim * (n_embd/64) floats
@@ -45,6 +46,7 @@ struct PleWeights {
     const float* norm_query = nullptr;     // hc_dim
     const float* norm_conv = nullptr;      // hc_dim
     const uint16_t* conv1d_f16 = nullptr;  // PLE_CONV_KERNEL * hc_dim, flat index k + 4*c
+    const float* conv1d_f32 = nullptr;     // the same, F32
 
     /// Optional unchanged GGUF Q2_0 [2560,10240] key projection. Nonnull data
     /// requires type 42 and caller-owned native_q8_1_bytes(2560) device scratch,

@@ -544,7 +544,7 @@ struct PleRun {
                 w.key_native_data != nullptr) &&
                w.value_bf16 != nullptr &&
                w.norm_key != nullptr && w.norm_query != nullptr && w.norm_conv != nullptr &&
-               w.conv1d_f16 != nullptr;
+               (w.conv1d_f16 != nullptr || w.conv1d_f32 != nullptr);
     }
 };
 
