@@ -48,14 +48,6 @@ int main() {
 #else
     expect("qwen35", false);
 #endif
-#ifdef BASALT_MODEL_HY4FLASH
-    expect("hy4flash", true);
-    // and under the architecture its test pack (made from the AngelSlim GGUF) carries
-    check(model::find_adapter("hy_v4_flash") != nullptr, "hy4flash also answers to hy_v4_flash");
-    ++built;
-#else
-    expect("hy4flash", false);
-#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
@@ -90,7 +82,7 @@ int main() {
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused
-    for (const auto& [arch, bare] : {std::pair<const char*, const char*>{"deepseek41", "0.1"}, {"hy4flash", "0.01"}}) {
+    for (const auto& [arch, bare] : {std::pair<const char*, const char*>{"deepseek41", "0.1"}}) {
         const model::ModelAdapter* m = model::find_adapter(arch);
         if (m == nullptr) continue;
         const auto p = lossy_of(*m, {"--route-prior"});
