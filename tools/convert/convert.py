@@ -1042,12 +1042,6 @@ def main():
             ap.error("--experts-mxfp8 goes with a gemma4 checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
-        if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
-            if a.head:
-                ap.error("--head goes with a qwen35 checkpoint")
-            import checkpoint_gemma4 as G
-            G.build(a, Job, fingerprint, die)
-            return
         if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint; Inkling 2 uses --dflash2 or its built-in drafter")
