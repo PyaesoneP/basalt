@@ -39,10 +39,6 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
 struct RequestGrammar {
     std::shared_ptr<const Grammar> grammar;   ///< null: nothing to enforce
     Triggers triggers;                        ///< empty: enforce from the first answer token
-    std::vector<std::string> call_names;      ///< the tools the reply may call, when the request lists them
-    bool must_call = false;                   ///< tool_choice "required": a block that opens must be a call
-    bool calls = true;                        ///< {"kind":"text"} without "calls": false: every block of the reply is text
-    bool think = true;                        ///< "think": false, the request's thinking is off (a reply of blocks)
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:

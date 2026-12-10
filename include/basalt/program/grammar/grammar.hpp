@@ -118,19 +118,13 @@ private:
 struct Triggers {
     std::vector<std::string> words;       ///< a substring of the output that starts the grammar (at the substring)
     std::vector<int32_t> tokens;          ///< a token id that starts the grammar (its bytes are fed too)
-    /// ECMAScript regexes over the output so far; the grammar starts at the first non-empty capture group, else at the
-    /// match. A pattern wrapped in ^...$ is first matched against the whole output.
-    std::vector<std::string> patterns;
-    bool lazy() const { return !words.empty() || !tokens.empty() || !patterns.empty(); }
-    /// False, with `err` set, if a pattern is not a valid regex.
-    bool valid(std::string& err) const;
+    bool lazy() const { return !words.empty() || !tokens.empty(); }
 };
 
 class GrammarState {
 public:
     GrammarState() = default;
     /// Starts at the root rule. With triggers the state is inactive until one fires.
-    /// Throws std::invalid_argument if a trigger pattern is not a valid regex (see Triggers::valid).
     explicit GrammarState(std::shared_ptr<const Grammar> g, Triggers triggers = {});
 
     /// Whether the grammar is enforcing (always true for a state without triggers).
@@ -163,7 +157,6 @@ public:
 
 private:
     struct Arena;
-    struct PatternSet;
     struct Utf8 {
         uint32_t value = 0;
         int n_remain = 0;
@@ -180,13 +173,7 @@ private:
     bool active_ = true;
     int32_t set_id_ = 0;             ///< interned stack-set id in arena_; 0 is the empty set
     Utf8 utf8_;
-    std::shared_ptr<const PatternSet> patterns_;
-    std::string tail_;               ///< inactive: the last bytes seen (all of them with patterns)
-    struct Piece {
-        int32_t token;
-        size_t begin, end;           ///< span in tail_
-    };
-    std::vector<Piece> pieces_;      ///< inactive with patterns: the tokens that made tail_
+    std::string tail_;               ///< inactive: the last bytes seen
     size_t tail_keep_ = 0;
 };
 

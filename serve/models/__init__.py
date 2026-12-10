@@ -10,17 +10,11 @@ class Dialect:
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
     reasoning_close = ""                    # closes thinking the model left open, or that repeats one token
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
-    forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
-    nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
-    call_newlines = 2                       # newlines the model writes between its thinking and a call
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
-    in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
-    thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
-    minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}

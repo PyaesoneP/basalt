@@ -355,79 +355,6 @@ static void test_token_refs() {
 }
 
 // A regex trigger: the grammar starts at the first non-empty capture group (else the match), over tokens.
-static void test_patterns() {
-    auto g = parse("root ::= \"<c>\" [a-z]+ \"</c>\"");
-    Triggers tr;
-    tr.patterns = {"[\\s\\S]*?(<c>)"};
-    GrammarState s(g, tr);
-    CHECK(!s.active());
-    CHECK(s.accept("say ", 1) && s.accept("<", 2) && !s.active());
-    CHECK(s.accept("c>ab", 3) && s.active());     // the group starts at "<c>"; the text from there is replayed
-    CHECK(!s.allows("1") && s.accept("c") && s.accept("</c>") && s.accepting() && !s.active());
-    // no group: the match itself is where the grammar starts
-    Triggers m;
-    m.patterns = {"<c>"};
-    GrammarState a(g, m);
-    CHECK(a.accept("zz<c>q", 1) && a.active());
-    // a whole-output pattern
-    Triggers w;
-    w.patterns = {"^hi (<c>)$"};
-    GrammarState b(g, w);
-    CHECK(b.accept("hi ", 1) && !b.active());
-    CHECK(b.accept("<c>", 2) && b.active());
-    // a bad pattern is refused up front
-    Triggers bad;
-    bad.patterns = {"(["};
-    std::string err;
-    CHECK(!bad.valid(err) && !err.empty());
-    bool threw = false;
-    try { GrammarState x(g, bad); } catch (const std::invalid_argument&) { threw = true; }
-    CHECK(threw);
-    // a token reference inside a replayed trigger sees the token ids
-    auto r = parse("root ::= <[5]> \"x\"");
-    Triggers rt;
-    rt.patterns = {"(g)"};
-    GrammarState c(r, rt);
-    CHECK(!c.accept("g", 1) && !c.active());      // the trigger fires, the grammar wants token 5: refused, unchanged
-    CHECK(c.accept("g", 5) && c.active() && c.accept("x") && c.accepting());
-    // bounded pattern after a long inactive prefix (past tail trim) still matches across token boundaries,
-    // preserves capture-group offsets and replayed token ids, and rolls back cleanly on failed fire
-    auto mg = parse("root ::= \"<|message_model|>\" [a-z]+ \"<|end|>\"");
-    Triggers mt;
-    mt.patterns = {"<\\|message_model\\|>[^<]"};
-    GrammarState ms(mg, mt);
-    for (int i = 0; i < 2000; ++i) CHECK(ms.accept("hello world ", 10) && !ms.active());
-    CHECK(ms.accept("<|message_model|>", 20) && !ms.active());
-    CHECK(!ms.accept("1", 21) && !ms.active());   // fires on "<|message_model|>1", grammar rejects '1', rolls back
-    CHECK(ms.accept("ab", 22) && ms.active());    // previous header piece survived rollback and matches now
-    CHECK(ms.accept("c<|end|>", 23) && !ms.active() && ms.accepting());
-    // capture group inside a bounded pattern after tail trim (lo > 0)
-    Triggers cap;
-    cap.patterns = {"pre_(<c>)"};
-    GrammarState cs(g, cap);
-    for (int i = 0; i < 400; ++i) CHECK(cs.accept("padding ", 1) && !cs.active());
-    CHECK(cs.accept("pre_<", 2) && !cs.active());
-    CHECK(cs.accept("c>xy", 3) && cs.active());
-    CHECK(cs.accept("</c>", 4) && !cs.active());
-    // token reference inside a bounded multi-token trigger after tail trim
-    auto rg = parse("root ::= <[5]> <[6]> \"z\"");
-    Triggers rgt;
-    rgt.patterns = {"ab"};
-    GrammarState rs(rg, rgt);
-    for (int i = 0; i < 400; ++i) CHECK(rs.accept("----", 1) && !rs.active());
-    CHECK(rs.accept("a", 5) && !rs.active());
-    CHECK(!rs.accept("b", 9) && !rs.active());    // wrong id for 'b': rolls back keeping token 5's 'a'
-    CHECK(rs.accept("b", 6) && rs.active() && rs.accept("z", 7) && !rs.active());
-    // word-boundary pattern stays unbounded (falls back to full scan)
-    auto cg = parse("root ::= \"call\" [a-z]+ \"!\"");
-    Triggers wb;
-    wb.patterns = {"\\bcall"};
-    GrammarState ws(cg, wb);
-    CHECK(ws.accept("xcall", 1) && !ws.active());
-    CHECK(ws.accept(" callq", 2) && ws.active() && ws.accept("!", 3) && !ws.active());
-}
-
-// A byte sequence split across tokens: a prefix is fine while some completion can match.
 static void test_partial_utf8() {
     auto g = parse("root ::= \"\xC3\xA9\" \"a\"");
     std::vector<std::string> v;
@@ -666,7 +593,6 @@ int main() {
     test_mask();
     test_lazy();
     test_token_refs();
-    test_patterns();
     test_partial_utf8();
     test_utf8_walk_parity();
     if (std::getenv("BASALT_GRAMMAR_BENCH")) bench();

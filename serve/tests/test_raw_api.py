@@ -300,13 +300,6 @@ class RequestGrammar(RawApi):
                     self.assertEqual(status, 200, text)
                     self.assertEqual((grammar["kind"], grammar["schema"]), ("json_schema", self.SCHEMA))
 
-    def test_the_raw_apis_hold_their_grammar_from_the_first_token_and_the_chat_apis_let_the_request_think(self):
-        status, grammar, _ = self.engine_grammar("/v1/completions", {"prompt": "Hi", "max_tokens": 8, "grammar": self.GBNF})
-        self.assertEqual(grammar.get("think"), False)
-        for path, body in self.ENDPOINTS[2:]:
-            status, grammar, _ = self.engine_grammar(path, {**body, "grammar": self.GBNF})
-            self.assertIsNone(grammar.get("think"))            # the chat path decides, from the request's thinking
-
     def test_on_the_chat_apis_the_grammar_takes_the_place_of_the_response_format(self):
         body = {**self.CHAT, "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": self.SCHEMA}},
                 "grammar": self.GBNF}

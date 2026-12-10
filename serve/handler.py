@@ -1178,7 +1178,7 @@ def make_handler(target: Service | Router):
             sampling = self._sampling_from_raw(req, kobold=False)
             spec = self._request_grammar(req)
             if spec is not None:
-                sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
+                sampling[GRAMMAR_KEY] = spec      # held from the first generated token
             if stop is not None:
                 sampling["stop"] = stop
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)
@@ -1262,7 +1262,7 @@ def make_handler(target: Service | Router):
             sampling = self._sampling_from_raw(req, kobold=True)
             spec = self._request_grammar(req)
             if spec is not None:
-                sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
+                sampling[GRAMMAR_KEY] = spec      # held from the first generated token
             stop = req.get("stop_sequence")
             if stop is not None and not isinstance(stop, list):
                 raise ValueError("stop_sequence: a list of strings")

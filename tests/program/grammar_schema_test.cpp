@@ -441,44 +441,6 @@ static void test_boolean_schemas() {
           err.find("false") != std::string::npos);
 }
 
-// A form with JSON arguments, each call its own block opened by a header that a text block shares.
-static void test_json_args() {
-    ToolForm f;
-    f.call_open = "<|m|>";
-    f.fn_mid = "<|j|>{\"name\":{name},\"args\":";
-    f.fn_close = "}";
-    f.call_close = "<|e|>";
-    f.json_args = true;
-    f.trigger_pattern = "<\\|m\\|>[^<]";
-    const ToolForm saved = tool_form();
-    set_tool_form(f);
-    std::string err;
-    const char* tools = R"([{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}},{"name":"ping"}])";
-    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    if (g) {
-        const std::string head = "<|m|>get_weather<|j|>{\"name\":\"get_weather\",\"args\":";
-        CHECK(call_ok(g, head + "{\"city\":\"Paris\"}}<|e|>"));
-        CHECK(call_ok(g, head + "{\"city\":\"Paris\",\"days\":3}}<|e|>"));
-        CHECK(!pre(g, head + "{\"days\":3}"));                                  // city is required
-        CHECK(!pre(g, head + "{\"city\":3"));                                   // a string
-        CHECK(!pre(g, "<|m|>get_weather<|j|>{\"name\":\"ping\""));              // the name repeats the call's
-        CHECK(call_ok(g, "<|m|>ping<|j|>{\"name\":\"ping\",\"args\":{}}<|e|>"));
-        CHECK(call_ok(g, head + "{\"city\":\"Oslo\"}}<|e|><|m|>ping<|j|>{\"name\":\"ping\",\"args\":{\"x\":[1]}}<|e|>"));
-    }
-    auto r = grammar_from_request(R"({"kind":"tools","tool_choice":"auto","tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}}]})", err);
-    CHECK(r.grammar && r.triggers.patterns.size() == 1 && r.triggers.words.empty());
-    if (r.grammar) {
-        GrammarState s(r.grammar, r.triggers);
-        CHECK(s.accept("<|m|>") && s.accept("<|t|>Let me check.<|e|>") && !s.active());   // a text block: no call
-        CHECK(s.accept("<|m|>") && s.accept("ping") && s.active());
-        CHECK(s.accept("<|j|>{\"name\":\"ping\",\"args\":{\"n\":5}}<|e|>") && s.accepting());
-        GrammarState t(r.grammar, r.triggers);
-        CHECK(t.accept("<|m|>") && !t.allows("pong<|j|>"));
-    }
-    set_tool_form(saved);
-}
-
 static void test_schema_regressions() {
     std::string err;
 
@@ -672,22 +634,16 @@ static void test_schema_regressions() {
         CHECK(non_ascii && ok(non_ascii, R"({"a":{"s":"x"},"b":{"n":1}})") && !ok(non_ascii, R"({"a":{"s":"x"},"b":{"s":"y"}})"));
 
         // Two tools with colliding #/$defs/item names must not alias across documents
-        ToolForm saved = tool_form();
-        ToolForm jf;
-        jf.call_open = "<c>";
-        jf.fn_mid = ":";
-        jf.fn_close = "";
-        jf.call_close = "</c>";
-        jf.json_args = true;
-        set_tool_form(jf);
         std::string tg = tool_call_gbnf(R"([
             {"name":"t1","parameters":{"$defs":{"item":{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]}},"type":"object","properties":{"x":{"$ref":"#/$defs/item"}},"required":["x"]}},
             {"name":"t2","parameters":{"$defs":{"item":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}},"type":"object","properties":{"x":{"$ref":"#/$defs/item"}},"required":["x"]}}
         ])", ToolGrammarOptions{}, err);
-        set_tool_form(saved);
         auto tgg = Grammar::parse(tg, err);
-        CHECK(tgg && ok(tgg, R"(<c>t1:{"x":{"s":"ok"}}</c>)") && ok(tgg, R"(<c>t2:{"x":{"n":7}}</c>)") &&
-              !ok(tgg, R"(<c>t2:{"x":{"s":"bad"}}</c>)"));
+        const auto call = [](const char* fn, const char* x) {
+            return std::string("<tool_call>\n<function=") + fn + ">\n<parameter=x>\n" + x + "\n</parameter>\n</function>\n</tool_call>";
+        };
+        CHECK(tgg && ok(tgg, call("t1", R"({"s":"ok"})")) && ok(tgg, call("t2", R"({"n":7})")) &&
+              !ok(tgg, call("t2", R"({"s":"bad"})")));
 
         // Overflowing array index in $ref must not throw uncaught std::out_of_range
         err.clear();
@@ -820,76 +776,8 @@ static void test_schema_regressions() {
     }
 }
 
-static void test_ernie55_tool_form() {
-    ToolForm saved = tool_form();
-    ToolForm ef;
-    ef.call_open = "<ernie:tool_call>\n";
-    ef.call_close = "\n</ernie:tool_call>";
-    ef.fn_open = "<invoke name=\"";
-    ef.fn_mid = "\">";
-    ef.fn_close = "</invoke>";
-    ef.param_open = "<parameter name=\"";
-    ef.param_mid_text = "\">";
-    ef.param_mid_value = "\">";
-    ef.param_close = "</parameter>";
-    ef.text_end = "</parameter>";
-    ef.calls_share_block = true;
-    ef.trigger = "<ernie:tool_call>";
-    set_tool_form(ef);
-
-    std::string err;
-    const std::string tools = R"([
-        {"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}},
-        {"name":"ping","parameters":{"type":"object","properties":{}}}
-    ])";
-    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
-    set_tool_form(saved);
-    CHECK(g && err.empty());
-    if (!g) return;
-
-    // Single call, multi-param call, zero-param call, and parallel calls in one shared block.
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls -la</parameter></invoke>\n</ernie:tool_call>"));
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter><parameter name=\"timeout\">30</parameter></invoke>\n</ernie:tool_call>"));
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"ping\"></invoke>\n</ernie:tool_call>"));
-    CHECK(call_ok(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">pwd</parameter></invoke>\n<invoke name=\"ping\"></invoke>\n</ernie:tool_call>"));
-    // Reject spurious newlines after <invoke name="..."> or </parameter>.
-    CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter></invoke>\n</ernie:tool_call>"));
-    CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
-}
-
-static void test_shared_block_tool_form() {
-    // calls_share_block = true accepts adjacent and newline-separated calls inside one block
-    const ToolForm saved = tool_form();
-    ToolForm hf;
-    hf.call_open = "<tool_calls:opensource>";
-    hf.call_close = "</tool_calls:opensource>";
-    hf.fn_open = "<tool_call:opensource>";
-    hf.fn_close = "</tool_call:opensource>";
-    hf.param_open = "<arg_key:opensource>";
-    hf.param_mid_text = "</arg_key:opensource><arg_value:opensource>";
-    hf.param_mid_value = "</arg_key:opensource><arg_value:opensource>";
-    hf.param_close = "</arg_value:opensource>";
-    hf.text_end = "</arg_value:opensource>";
-    hf.calls_share_block = true;
-    hf.trigger = "<tool_calls:opensource>";
-    set_tool_form(hf);
-    std::string err;
-    std::string hg = tool_call_gbnf(R"([{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}])",
-                                    ToolGrammarOptions{}, err);
-    set_tool_form(saved);
-    auto hgg = Grammar::parse(hg, err);
-    CHECK(hgg);
-    const std::string c1 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource>";
-    const std::string c2 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>";
-    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource>"));
-    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + c2 + "</tool_calls:opensource>"));          // adjacent
-    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "\n" + c2 + "</tool_calls:opensource>"));   // newline-separated
-    CHECK(hgg && !ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource><tool_calls:opensource>" + c2 + "</tool_calls:opensource>"));
-}
-
 int main() {
     set_test_tool_form();
-    test_json_args();
     test_request();
     test_scalars();
     test_enum_const();
@@ -897,8 +785,6 @@ int main() {
     test_array_nested();
     test_ref();
     test_tools();
-    test_ernie55_tool_form();
-    test_shared_block_tool_form();
     test_text_unions();
     test_union_parameters();
     test_control_escapes();

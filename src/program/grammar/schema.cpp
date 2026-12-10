@@ -313,26 +313,6 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             for (const JsonValue& n : r->items) if (n.is(Type::String)) required.insert(n.s);
         }
         std::string fn_id = "fn" + std::to_string(ti);
-        if (form.json_args) {   // one JSON object of the parameter schema (any object when the tool declares none)
-            JsonValue any;
-            any.type = Type::Object;
-            any.set("type", json_string("object"));
-            const JsonValue* schema = params && params->is(Type::Object) ? params : &any;
-            std::string args;
-            try {
-                SchemaDocument d = build_schema_document(*schema);
-                args = c.add_schema(fn_id + "-args", *d.root);
-            } catch (const std::exception& e) {
-                err = "tools: " + nm->s + ": " + e.what();
-                return "";
-            }
-            std::string mid = form.fn_mid;
-            const std::string quoted = json_string(nm->s).dump();
-            for (size_t p = mid.find("{name}"); p != std::string::npos; p = mid.find("{name}", p + quoted.size()))
-                mid.replace(p, 6, quoted);
-            fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
-            continue;
-        }
         std::vector<std::string> req_items, opt_items;
         if (props && props->is(Type::Object)) {
             for (const auto& m : props->members) {
@@ -417,10 +397,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
     }
     const std::string one = "(" + join(fns, " | ") + ")";
-    const bool shared_block = form.calls_share_block && opt.multiple_calls;
-    const std::string call_rule =
-        c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
-    std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
+    const std::string call_rule = c.add_rule("call", literal(form.call_open) + " " + one + " " + literal(form.call_close));
+    std::string root = opt.multiple_calls ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
     if (!opt.answer_schema.empty()) {
         JsonValue answer;
         if (!read_json(opt.answer_schema, answer, err)) return "";
@@ -442,16 +420,6 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     return c.format_grammar();
 }
 
-namespace {
-void collect_names(const JsonValue& tools, std::vector<std::string>& names) {
-    for (const JsonValue& t : tools.items) {
-        const JsonValue* f = t.is(Type::Object) && t.get("function") ? t.get("function") : &t;
-        const JsonValue* nm = f->is(Type::Object) ? f->get("name") : nullptr;
-        if (nm && nm->is(Type::String)) names.push_back(nm->s);
-    }
-}
-}  // namespace
-
 RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
     err.clear();
     RequestGrammar out;
@@ -462,12 +430,8 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         err = "grammar: missing kind";
         return out;
     }
-    if (const JsonValue* think = req.get("think"); think && think->is(Type::Bool)) out.think = think->b;
     std::string gbnf;
-    if (kind->s == "text") {   // no grammar
-        if (const JsonValue* calls = req.get("calls"); calls && calls->is(Type::Bool)) out.calls = calls->b;
-        return out;
-    }
+    if (kind->s == "text") return out;   // no grammar
     if (kind->s == "json_object" || kind->s == "json_schema") {
         std::string schema = R"({"type":"object"})";
         if (kind->s == "json_schema") {
@@ -483,7 +447,6 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 err = "grammar: tools needs an array";
                 return out;
             }
-            collect_names(*tools, out.call_names);
             ToolGrammarOptions opt;
             opt.answer_schema = schema;
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
@@ -508,7 +471,6 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         std::string only;   // a named choice
         if (const JsonValue* tc = req.get("tool_choice")) {
             if (tc->is(Type::String) && tc->s == "none") return out;
-            if (tc->is(Type::String) && tc->s == "required") out.must_call = true;
             if (tc->is(Type::Object)) {
                 const JsonValue* fn = tc->get("function");
                 const JsonValue* nm = fn && fn->is(Type::Object) ? fn->get("name") : tc->get("name");
@@ -524,10 +486,8 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 if (nm && nm->is(Type::String) && nm->s == only) list.items.push_back(t);
             }
         }
-        collect_names(list, out.call_names);
         gbnf = tool_call_gbnf(list.dump(), ToolGrammarOptions{}, err);
-        if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
-        else out.triggers.words = {tool_form().trigger};
+        out.triggers.words = {tool_form().trigger};
     } else {
         err = "grammar: unknown kind '" + kind->s + "'";
         return out;
