@@ -102,8 +102,8 @@ double time_ms(F fn, int iters = 20) {
 __half to_half(float f) { return __float2half_rn(f); }
 
 void test_attention() {
-    for (const int Dh : {72, 64}) {   // the 1152-wide towers' heads (padded to 80) and the class-token tower's
-        const int DPh = Dh == 72 ? 80 : 64, W = H * Dh;
+    for (const int Dh : {72}) {   // the tower's heads, padded to 80
+        const int DPh = 80, W = H * Dh;
         std::printf("attention (fp16 q,k,v, 16 heads x %d, full, bf16 out)\n", Dh);
         const float scale_log2 = (1.0f / std::sqrt((float) Dh)) * 1.4426950408889634f;
         for (int n : {1, 5, 64, 100, 1000, 4096}) {

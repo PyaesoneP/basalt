@@ -224,41 +224,4 @@ void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, 
                 }
 }
 
-Size padded_canvas(int w, int h, const Geometry& g) {
-    const int f = g.patch * g.merge;
-    return {(w + f - 1) / f * f, (h + f - 1) / f * f};
-}
-
-void patchify_padded(const Image& img, const Geometry& g, const float mean[3], const float std[3], std::vector<float>& out) {
-    const Size canvas = padded_canvas(img.w, img.h, g);
-    const int P = g.patch, gx = canvas.w / P, gy = canvas.h / P, m = g.merge;
-    const size_t row = (size_t) 3 * P * P;
-    // round to nearest even bf16, as the device's __float2bfloat16_rn (no NaN reaches here)
-    const auto bf16 = [](float f) {
-        uint32_t u;
-        std::memcpy(&u, &f, 4);
-        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
-        std::memcpy(&f, &u, 4);
-        return f;
-    };
-    float cm[3], cs[3];
-    for (int c = 0; c < 3; ++c) { cm[c] = bf16(kClipMean[c]); cs[c] = bf16(kClipStd[c]); }
-    out.resize((size_t) gx * gy * row);
-    size_t n = 0;
-    for (int yb = 0; yb < gy; yb += m)
-        for (int xb = 0; xb < gx; xb += m)
-            for (int dy = 0; dy < m; ++dy)
-                for (int dx = 0; dx < m; ++dx, ++n) {
-                    float* d = &out[n * row];
-                    for (int c = 0; c < 3; ++c)
-                        for (int ky = 0; ky < P; ++ky)
-                            for (int kx = 0; kx < P; ++kx) {
-                                const int X = (xb + dx) * P + kx, Y = (yb + dy) * P + ky;
-                                const float v = X < img.w && Y < img.h ? (float) img.rgb[((size_t) Y * img.w + X) * 3 + c] : -1.0f;
-                                const float x = bf16((v / 255.0f - kClipMean[c]) / kClipStd[c]);
-                                d[((size_t) c * P + ky) * P + kx] = bf16((x * cs[c] + cm[c] - mean[c]) / std[c]);
-                            }
-                }
-}
-
 }  // namespace basalt::vision

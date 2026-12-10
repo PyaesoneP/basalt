@@ -384,8 +384,6 @@ class TestCheckIsaIsolation(unittest.TestCase):
 class TestCMakeInvariants(unittest.TestCase):
     def test_cmake_ordering_and_windows_settings(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertLess(cmake.index("add_subdirectory(tools/vision)"),
-                        cmake.index("basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)"))
         self.assertLess(cmake.index("find_package(Python3 COMPONENTS Interpreter QUIET)"),
                         cmake.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
         self.assertIn(".venv/Scripts/python.exe", cmake)
