@@ -405,15 +405,10 @@ public:
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;
-    /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
-    /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to
-    /// the pre-tokenizer too).
+    /// The pre-tokenizer's name in the pack's tokenizer.json and its rule.
     struct PreTokenizer {
         const char* name = "";
         void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;
-        bool ignore_merges = false;
-        /// SentencePiece's BPE with byte fallback (program::Tokenizer::set_sentencepiece).
-        bool sentencepiece = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
     virtual program::grammar::ToolForm tool_form() const = 0;
