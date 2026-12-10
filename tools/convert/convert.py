@@ -1042,14 +1042,6 @@ def main():
             ap.error("--experts-mxfp8 goes with a gemma4 checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
-        if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
-            if a.drafter or a.head:
-                ap.error("--drafter and --head go with a qwen35 checkpoint; Inkling 2 uses --dflash2 or its built-in drafter")
-            import checkpoint_inkling2 as I
-            I.build(a, Job, fingerprint, die)
-            return
-        if a.dflash2:
-            ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
@@ -1082,10 +1074,6 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
-    if src_arch in ("inkling2_loop", "inkling2"):
-        import inkling2_gguf as IG
-        IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
-        return
     arch = A.for_architecture(src_arch)
     if arch.side_sections:
         a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))

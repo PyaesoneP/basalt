@@ -73,9 +73,6 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
-    if arch == "inkling2":
-        from serve.models.inkling2 import Inkling2
-        return Inkling2()
     if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         return Qwen()

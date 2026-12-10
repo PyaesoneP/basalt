@@ -9,7 +9,7 @@ class TotalsPaths(unittest.TestCase):
         base = totals_path_of("", "/m/basalt_config.json")
         self.assertEqual(totals_path_for_model(base, "Qwen 3.8 FN"), "/m/basalt_config.totals.qwen3.8fn.json")
         self.assertEqual(totals_path_for_model(base, "DeepSeek V4.1 Flash"), "/m/basalt_config.totals.deepseekv4.1flash.json")
-        self.assertEqual(totals_path_for_model(base, "Inkling 2 Mini"), "/m/basalt_config.totals.inkling2mini.json")
+        self.assertEqual(totals_path_for_model(base, "Qwen3.8 Flash Next"), "/m/basalt_config.totals.qwen3.8flashnext.json")
 
     def test_a_name_with_nothing_to_keep_fails(self):
         with self.assertRaises(ValueError):

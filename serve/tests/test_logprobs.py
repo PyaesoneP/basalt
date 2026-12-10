@@ -173,46 +173,6 @@ class ChannelRules(unittest.TestCase):
         self.assertEqual([(ch, i, e["token"]) for ch, e, i in out2],
                          [("tool", 0, "<a"), ("tool", 0, "/>"), ("tool", 1, "<b"), ("tool", 1, "tail")])
 
-    def test_inkling2_framing_tokens_stay_out_of_logprobs(self):
-        from serve.models.inkling2 import END, END_TURN, HEADER, TEXT, THINK, TOOL_JSON, Inkling2Parser
-
-        frame = {HEADER, THINK, TEXT, END, END_TURN}
-        tools = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
-
-        def drive(tokens, stream_tools=True):
-            p, c, out = Inkling2Parser(thinking=True, tools=tools, stream_tools=stream_tools), logprobs.Channels(True), []
-            for tok in tokens:
-                st0 = p.state
-                evs = p.feed(tok)
-                out += c.token(lp(tok), st0, p.state, evs)
-            out += c.finish(p.finish())
-            return out
-
-        # Single-token specials: thinking + content (with trailing space held by _XmlCalls) + tool call + trailing header
-        seq = [HEADER, THINK, "Let", " me", END,
-               HEADER, TEXT, "Hi", " ", END,
-               HEADER, TEXT, "there", END,
-               HEADER, "search", TOOL_JSON, '{"name":"search","args":{"q":"1"}}', END,
-               END, HEADER]
-        for stream_tools in (True, False):
-            out = drive(seq, stream_tools=stream_tools)
-            leaked = [e["token"] for _, e, _ in out if e["token"] in frame]
-            self.assertEqual(leaked, [], stream_tools)
-            self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "reasoning"), "Let me")
-            self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "content"), "Hi there")
-            self.assertEqual([e["token"] for ch, e, i in out if ch == "tool" and i == 0],
-                             ["search", TOOL_JSON, '{"name":"search","args":{"q":"1"}}'])
-
-        # Split framing tokens across sub-tokens also never leak
-        split_seq = ["<|mess", "age_model|>", "<|content_", "thinking|>", "hm", "<|end_", "message|>",
-                     "<|mess", "age_model|>", "<|content_", "text|>", "ok", "<|end_", "message|>"]
-        out2 = drive(split_seq)
-        self.assertEqual([(ch, e["token"]) for ch, e, _ in out2], [("reasoning", "hm"), ("content", "ok")])
-        # END_TURN fed in between stays out
-        c = logprobs.Channels(thinking=True)
-        self.assertEqual(c.token(lp(END_TURN), "between", "between", []), [])
-        self.assertEqual(c.finish([]), [])
-
 
 class Responses(unittest.TestCase):
     def test_request(self):
