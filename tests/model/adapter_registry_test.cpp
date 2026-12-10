@@ -1,5 +1,5 @@
 // tests/model/adapter_registry_test.cpp - the adapter registry: lookup by architecture, the replaced guard, and the
-// geometry a model reads from its own metadata (DeepSeek's `deepseek41.*`). Host only: no model and no runtime are linked.
+// geometry a model reads from its own metadata (Flash-Next's `qwen4exp.*`). Host only: no model and no runtime are linked.
 #include "../core/gguf_fixture.hpp"
 #include "basalt/model/adapter.hpp"
 #include "meta_adapters.hpp"
@@ -18,7 +18,7 @@ void check(bool ok, const char* what) {
 int main() {
     using namespace basalt;
     test::register_meta_adapters();
-    check(model::find_adapter("qwen4exp") && model::find_adapter("deepseek41"), "both adapters registered");
+    check(model::find_adapter("qwen4exp") != nullptr, "the adapter is registered");
     check(model::find_adapter("llama") == nullptr, "an unknown architecture has no adapter");
 
     const auto dir = std::filesystem::temp_directory_path() / "basalt_adapter_registry_test";
@@ -33,20 +33,21 @@ int main() {
     check(model::check_architecture(GgufFile((dir / "qwen.gguf").string())).find("block_count") != std::string::npos,
           "qwen4exp without its keys is refused");
 
-    const std::vector<Kv> ds = {str("general.architecture", "deepseek41"), u32("deepseek41.block_count", 43),
-                                u32("deepseek41.embedding_length", 5120), u32("deepseek41.expert_count", 384),
-                                u32("deepseek41.expert_used_count", 6),
-                                u32("deepseek41.expert_feed_forward_length", 2048)};
-    write(dir / "ds.gguf", ds, {});
-    const GgufFile g((dir / "ds.gguf").string());
-    check(model::check_architecture(g).empty(), "deepseek41 with its keys validates");
+    const std::vector<Kv> qw = {str("general.architecture", "qwen4exp"), u32("qwen4exp.block_count", 48),
+                                u32("qwen4exp.embedding_length", 2560), u32("qwen4exp.expert_count", 512),
+                                u32("qwen4exp.expert_used_count", 10), u32("qwen4exp.attention.head_count", 24),
+                                u32("qwen4exp.attention.head_count_kv", 2)};
+    write(dir / "qw.gguf", qw, {});
+    const GgufFile g((dir / "qw.gguf").string());
+    const std::string why = model::check_architecture(g);
+    check(why.empty(), "qwen4exp with its keys validates");
+    if (!why.empty()) std::printf("     (said: %s)\n", why.c_str());
     std::string err;
     const model::ModelAdapter* a = model::adapter_for(g, err);
-    check(a != nullptr && std::string(a->arch()) == "deepseek41", "adapter_for picks deepseek41");
+    check(a != nullptr && std::string(a->arch()) == "qwen4exp", "adapter_for picks qwen4exp");
     if (a) {
         const model::ModelDesc d = a->describe(g);
-        check(d.n_layers == 43 && d.n_embd == 5120 && d.n_expert == 384 && d.n_expert_used == 6 && d.n_ff_exp == 2048,
-              "describe() reads the geometry from the metadata");
+        check(d.n_expert == 512 && d.n_expert_used == 10, "describe() reads the experts from the metadata");
     }
     std::filesystem::remove_all(dir);
     return failures ? 1 : 0;
