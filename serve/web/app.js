@@ -964,7 +964,6 @@ function openSupport() {
     d.innerHTML = `<form method="dialog">
 <div class="price-head"><h3>Support Basalt</h3><p>Basalt is free and MIT licensed. Sponsorship pays for the tokens behind its development and for time on more hardware to test on.</p></div>
 <div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "monthly or one-time")}${link("https://ko-fi.com/jesdga", "Ko-fi", "one-time")}${link("https://paypal.me/jesdga", "PayPal", "one-time")}</div>
-<p class="support-alt">No money needed to help: a <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer">community benchmark run</a> from your hardware helps too.</p>
 <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">Close</button></div></form>`;
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };

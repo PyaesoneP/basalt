@@ -9,7 +9,7 @@
 #include "loans.hpp"
 #include "loan_moves.hpp"
 #include "basalt/models/qwen4moe/options.hpp"
-#include "basalt/program/community_row.hpp"
+#include "basalt/program/run_info.hpp"
 #include "basalt/models/qwen4moe/kernels/cvec.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/program/grammar/guard.hpp"

@@ -1,4 +1,4 @@
-"""Unit tests for community_calibrate, serve_soak, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
+"""Unit tests for serve_soak, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
 import argparse
 import contextlib
 import io
@@ -19,89 +19,11 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-import check_benchmarks as cb  # noqa: E402
 import check_isa_isolation as isa  # noqa: E402
-import community_calibrate as cal  # noqa: E402
-import community_gate as gate  # noqa: E402
 import greedy_identity as gi  # noqa: E402
 import model_file as mf  # noqa: E402
 import ppl_gate as ppl  # noqa: E402
 import serve_soak as soak  # noqa: E402
-
-
-class TestCommunityCalibrate(unittest.TestCase):
-    def test_pr_filter_and_status_normalization(self):
-        self.assertTrue(cal.is_community_pr([{"path": "docs/community/runs/m/0123456789ab.json"}]))
-        self.assertTrue(cal.is_community_pr([{"path": gate.LEGACY_FILE}]))
-        self.assertFalse(cal.is_community_pr([{"path": "README.md"}]))
-        changed = cal.normalize_changed([
-            {"path": "a", "changeType": "ADDED"},
-            {"path": "b", "changeType": "MODIFIED"},
-            {"path": "c", "changeType": "DELETED"},
-            {"path": "d", "changeType": "RENAMED"},
-        ])
-        self.assertEqual(changed, [("a", "added"), ("b", "modified"), ("c", "removed"), ("d", "renamed")])
-
-    def test_base_tree_and_head_files(self):
-        with tempfile.TemporaryDirectory() as d:
-            repo = Path(d)
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
-            (repo / "README.md").write_text("hi\n", encoding="utf-8")
-            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "empty"], cwd=repo, check=True)
-            sha0 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-            self.assertEqual(cal.base_tree(sha0, str(repo)), {})
-
-            run_rel = "docs/community/runs/hy4-flash/0123456789ab.json"
-            (repo / run_rel).parent.mkdir(parents=True)
-            (repo / run_rel).write_text('{"ok": 1}\n', encoding="utf-8")
-            subprocess.run(["git", "add", run_rel], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "add run"], cwd=repo, check=True)
-            sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-            self.assertEqual(cal.base_tree(sha1, str(repo)), {run_rel: '{"ok": 1}\n'})
-
-        fetched = []
-        changed = [
-            ("docs/community/runs/hy4-flash/0123456789ab.json", "added"),
-            ("docs/community/runs/hy4-flash/fedcba987654.json", "removed"),
-            ("README.md", "modified"),
-        ]
-        got = cal.head_files_at("abc123", changed, fetch_fn=lambda p, s: fetched.append((p, s)) or "{}")
-        self.assertEqual(got, {"docs/community/runs/hy4-flash/0123456789ab.json": "{}"})
-        self.assertEqual(fetched, [("docs/community/runs/hy4-flash/0123456789ab.json", "abc123")])
-
-    def test_main_uses_current_run_gate_signature(self):
-        base = gate.read_tree(ROOT / "docs" / "community", "runs")
-        base = {"docs/community/" + k: v for k, v in base.items()}
-        sample = json.loads(next(v for v in base.values() if json.loads(v)["model"] == "Qwen3.8-Flash-Next"
-                                 and json.loads(v)["gpus"][0]["name"] == "RTX 5090" and len(json.loads(v)["gpus"]) == 1))
-        sample["submitter"] = "caluser"
-        sample["commit"] = "0123456789"
-        sample["gpus"][0]["power_w"] = 455
-        rel = gate.RUNS_PREFIX + cb.run_path(sample)
-        text = cb.canonical_row(sample)
-
-        def fake_gh(*args):
-            if args[:2] == ("pr", "list"):
-                return json.dumps([{"number": 42, "title": "community run", "state": "OPEN", "author": {"login": "caluser"}}])
-            if args[:2] == ("pr", "view"):
-                return json.dumps({"files": [{"path": rel, "changeType": "ADDED"}], "baseRefOid": "b1", "headRefOid": "h1"})
-            if args[0] == "api" and "compare/" in args[1]:
-                return json.dumps({"m": "mb1"})
-            if args[0] == "api" and "contents/" in args[1]:
-                return text
-            raise AssertionError(f"unexpected gh call: {args}")
-
-        out = io.StringIO()
-        with mock.patch.object(cal, "gh", side_effect=fake_gh), \
-                mock.patch.object(cal, "base_tree", return_value=base), \
-                mock.patch.object(gate, "git_known_commit", return_value=lambda s: True), \
-                contextlib.redirect_stdout(out):
-            rc = cal.main(["community_calibrate.py", "--limit", "1"])
-        self.assertEqual(rc, 0)
-        self.assertIn("   42 open    caluser            pass", out.getvalue())
 
 
 class TestServeSoak(unittest.TestCase):

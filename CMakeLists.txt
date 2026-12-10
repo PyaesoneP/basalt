@@ -722,7 +722,7 @@ add_custom_target(git_stamp
 execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
 # the engine driven as a child process and the report logic, shared by basalt-bench and basalt-probe
-add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/probe_report.cpp src/program/probe_derive.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/host_rates.cpp
+add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/probe_report.cpp src/program/probe_derive.cpp src/program/auto_plan.cpp src/program/run_info.cpp src/program/host_rates.cpp
             src/program/gpu_select.cpp src/program/image_loan.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
@@ -907,13 +907,11 @@ basalt_embed_manifest(iq_parity)
 # BUILD directory (the source tree is not touched).  The CTest fixture makes generation-to-test order
 # explicit even under parallel execution; a fixture-generation failure fails iq_parity with it.
 
-# writing a community run file under docs/community/runs: formatting cases, and a byte comparison with
-# tools/check_benchmarks.py (python3)
-add_executable(community_row_test tests/program/community_row_test.cpp)
-target_link_libraries(community_row_test PRIVATE engine_session platform warnings)
-basalt_embed_manifest(community_row_test)
-basalt_cpu_test(NAME community_row_test COMMAND community_row_test)
-set_tests_properties(community_row_test PROPERTIES TIMEOUT 60)
+# the labels a run reports: the CPU, the pack's quant, the cards an engine computes on, JSON quoting
+add_executable(run_info_test tests/program/run_info_test.cpp)
+target_link_libraries(run_info_test PRIVATE engine_session platform warnings)
+basalt_cpu_test(NAME run_info_test COMMAND run_info_test)
+set_tests_properties(run_info_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
   if(BASALT_MODEL_QWEN4EXP)
   basalt_gpu_test(NAME generate_prompt_test
@@ -922,10 +920,6 @@ if(Python3_Interpreter_FOUND)
                           --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen3.8-FN-NVFP4.basalt)
   set_tests_properties(generate_prompt_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
   endif()
-  basalt_cpu_test(NAME community_row_fix_test
-                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py
-                          $<TARGET_FILE:community_row_test> ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(community_row_fix_test PROPERTIES TIMEOUT 60)
   # protocol lines written from several threads each arrive whole on stdout
   add_executable(protocol_test tests/core/protocol_test.cpp)
   target_include_directories(protocol_test PRIVATE include)

@@ -46,7 +46,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/program/auto_plan.hpp"
-#include "basalt/program/community_row.hpp"
+#include "basalt/program/run_info.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/model/multi_gpu.hpp"
