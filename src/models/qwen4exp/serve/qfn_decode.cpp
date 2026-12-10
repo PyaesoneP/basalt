@@ -12,10 +12,10 @@ FILE* draft_log_file() {
         : std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
     return f;
 }
-// spec_log: per window, the target's sampling distribution at each verified row beside the draft head's top-4
-// of the draft that row checks, for offline tree-draft studies (written next to --draft-log as FILE.tk)
+// with --draft-log, per window: the target's sampling distribution at each verified row beside the draft head's top-4
+// of the draft that row checks, for offline tree-draft studies (FILE.tk next to the draft log)
 FILE* tk_log_file() {
-    static FILE* const f = basalt::core::exp_flag("spec_log", 0) != 0 && !basalt::core::diagnostics().draft_log.empty()
+    static FILE* const f = !basalt::core::diagnostics().draft_log.empty()
         ? std::fopen((basalt::core::diagnostics().draft_log + ".tk").c_str(), "a") : nullptr;
     return f;
 }

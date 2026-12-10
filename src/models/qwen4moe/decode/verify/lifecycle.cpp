@@ -280,7 +280,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     cudaMemset(arena_, 0, count.used);
     prof_on_ = diagnostics().profile;
     if (prof_on_) decode_gaps().host_on = true;
-    if (next_ == nullptr && exp_flag("host_ev", 0) != 0) decode_events().enable(4000);
+    if (next_ == nullptr && basalt::core::diagnostics().decode_events) decode_events().enable(4000);
     if (prof_on_) {
         const size_t np = (size_t) g.n_layers * kProfPer + 8;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }

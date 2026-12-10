@@ -11,7 +11,7 @@ prompt stage or a split's hand-off runs) is greedy at temperature 0 and every to
 card takes `--ref-flags "--gpu 0,1 --gpu-mode split --diag-gpu-cut L --diag-gpu-same"` (Qwen3.8-Flash-Next).
 
 `--logits` (Qwen3.8-Flash-Next) also compares every accepted row's logits bit for bit: both engines run with
-`--exp concur9_logit_hash=1`, which writes a hash of each row's logits to stderr (`LH slot position hash`).
+`--diag-logit-hash`, which writes a hash of each row's logits to stderr (`LH slot position hash`).
 
 Prints IDENTICAL or DIFFERS per prompt (exit 1 when any differs, 2 when an engine fails); `--out` keeps every token.
 """
@@ -31,7 +31,7 @@ from greedy_identity import run  # noqa: E402
 
 
 def logit_rows(err: Path) -> list[tuple[str, str]]:
-    """The (position, hash) of every accepted row an engine wrote with concur9_logit_hash, in order."""
+    """The (position, hash) of every accepted row an engine wrote with --diag-logit-hash, in order."""
     rows = []
     for line in err.read_text(errors="replace").splitlines():
         f = line.split()
@@ -69,7 +69,7 @@ def main() -> int:
         prompts.append(",".join(path.read_text().split()))   # prefill.ids: its lines (before, body, after) are one prompt
     common = ["--model", a.model, "--max-context", "32768", *extra]
     if a.logits:
-        common += ["--exp", "concur9_logit_hash=1"]
+        common += ["--diag-logit-hash"]
     logs = Path(tempfile.mkdtemp(prefix="gpu-identity-"))
     results = {}
     for label, engine_bin, flags in (("ref", a.ref_engine or a.engine, a.ref_flags), ("mode", a.engine, a.mode_flags)):

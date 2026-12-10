@@ -129,18 +129,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--force-zero-doorbell") basalt::core::diagnostics().zero_doorbell = true;
     else if (a == "--decode-timing") basalt::core::diagnostics().decode_timing = true;
     else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-    else if (a == "--exp") {
-        const std::string list = args.next("--exp");   // NAME=VALUE[,NAME=VALUE...]
-        for (size_t at = 0; at < list.size();) {
-            size_t end = list.find(',', at);
-            if (end == std::string::npos) end = list.size();
-            const std::string kv = list.substr(at, end - at);
-            at = end + 1;
-            const size_t eq = kv.find('=');
-            if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
-        }
-    }
+    else if (a == "--decode-events") basalt::core::diagnostics().decode_events = true;
+    else if (a == "--diag-logit-hash") basalt::core::diagnostics().logit_hash = true;
     else return false;
     return true;
 }

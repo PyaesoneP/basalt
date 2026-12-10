@@ -83,7 +83,7 @@ struct DecodeGaps {
 };
 DecodeGaps& decode_gaps();
 
-/// --exp host_ev=1: stream events at the decode loop's graph launches (verify, commit, draft), resolved into GPU-side
+/// --decode-events: stream events at the decode loop's graph launches (verify, commit, draft), resolved into GPU-side
 /// spans and idle gaps per window at the end of a request.
 struct DecodeEvents {
     enum Kind { kVerifyPre, kVerifyPost, kCommitPre, kCommitPost, kDraftPre, kDraftPost, kRunEntry, kKinds };

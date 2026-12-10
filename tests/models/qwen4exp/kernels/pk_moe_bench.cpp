@@ -121,11 +121,6 @@ int main(int argc, char** argv) {
         else if (a == "--only") num(only);
         else if (a == "--trace") trace = true;
         else if (a == "--hot") hot = true;   // experts alias a few blobs: weights stay in L2 (compute-only timing)
-        else if (a == "--exp" && i + 1 < argc) {
-            const std::string kv = argv[++i];
-            const size_t eq = kv.find('=');
-            basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
-        }
     }
     if (!K::hc_fused_supported()) { std::printf("pk_moe_bench: no fused hc read on this device\n"); return 1; }
     const K::NativeExpertLayout L = K::native_expert_layout(gu, dt, N, FF);

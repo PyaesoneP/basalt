@@ -166,7 +166,7 @@ public:
     /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
     bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     bool flush(int id, std::string& err);
-    /// Diagnostic (gate spec_log): the top-k tokens and softmax probabilities of the last draft's step j, from the
+    /// Diagnostic (with --draft-log): the top-k tokens and softmax probabilities of the last draft's step j, from the
     /// draft head's logits kept per step.  Returns the count written (0 when the diagnostic is off).
     int diag_top(int j, int k, int32_t* ids, float* probs) const;
     /// Called once by the next draft() right after its graphs are launched (the host's own work in their shadow).
@@ -324,9 +324,9 @@ private:
     float host_th_ = -1.0f;  // < 0: cum_th_
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
-    float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
+    float* diag_ = nullptr;                         ///< --draft-log: the draft head's logits per chain step (pinned)
     int64_t diag_stride_ = 0;
-    std::vector<int32_t> diag_map_;                 ///< spec_log: the draft head's row -> token id
+    std::vector<int32_t> diag_map_;                 ///< --draft-log: the draft head's row -> token id
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head.  A Q6_K head
     // reads its rows from the main head through dvocab_ (rows_mapped_); other formats keep a copy in dhead_.
     uint8_t* dhead_ = nullptr;

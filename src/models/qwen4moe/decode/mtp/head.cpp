@@ -149,7 +149,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (%.1f MiB)", (long long) n_dvocab_,
                              (double) (n_dvocab_ * row_bytes) / 1048576.0);
             }
-            if (exp_flag("spec_log", 0) != 0) diag_map_ = map;
+            if (!basalt::core::diagnostics().draft_log.empty()) diag_map_ = map;
             n_tier1_ = n_base + n_xcap_;
             if (draft_proxy(head->type())) {   // the 2-bit copy of the leading rows: a fraction of the bytes
                 const size_t pb = basalt::kernels::q5k_proxy_bytes(n_tier1_);
@@ -187,7 +187,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
         }
     }
-    if (diag_ == nullptr && exp_flag("spec_log", 0) != 0) {
+    if (diag_ == nullptr && !basalt::core::diagnostics().draft_log.empty()) {
         diag_stride_ = dvocab_ != nullptr ? n_dvocab_ : n_vocab_;
         if (cudaHostAlloc((void**) &diag_, (size_t) max_t_ * (size_t) diag_stride_ * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
             diag_ = nullptr;

@@ -754,11 +754,6 @@ int main(int argc, char** argv) {
         else if (a == "--glue") do_glue = true;
         else if (a == "--glue-t") { num(glue_t); glue_one = true; }
         else if (a == "--glue-pool") num(glue_pool);
-        else if (a == "--exp" && i + 1 < argc) {   // --exp NAME=V
-            const std::string kv = argv[++i];
-            const size_t eq = kv.find('=');
-            if (eq != std::string::npos) basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
-        }
         else if (a == "--gu2") gu2 = true;   // also check the gate/up pair kernel (2560-value rows only)
         else if (a == "--bench-gu") { num(bo.gu); glue_one = true; }
         else if (a == "--bench-down") { num(bo.down); glue_one = true; }

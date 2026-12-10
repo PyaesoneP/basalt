@@ -29,7 +29,9 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
 | `--wait-stats` | serve | Host wait times in the decode loop. |
 | `--decode-timing` | serve | One line per request on where decode time went. |
-| `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
+| `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and `FILE.tk` with each verified row's target distribution beside the draft head's top-4. |
+| `--decode-events` | serve | At a request's end: GPU time per window's verify, commit and draft, and the idle gap. |
+| `--diag-logit-hash` | serve | A hash of each accepted row's head logits on stderr (`tools/gpu_identity.py --logits`). |
 
 ## Dumps and speculation tests
 
@@ -86,10 +88,3 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 `basalt-device` (in the build folder): `--list-devices`, `--link-rates`, `--selftest`.
 
-## Experiment keys (`--exp`)
-
-`--exp NAME=VALUE[,...]` sets experiment switches. They carry no stability promise and go away with their experiment.
-
-- `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
-- `spec_log=1`: with `--draft-log`, also write each row's target distribution.
-- `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.

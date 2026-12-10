@@ -227,8 +227,8 @@ int QfnRuntime::init_batch() {
     bt_slotwin = 0;
     bt_dr_off = 0;
     bt_dr_acc = 0;
-    // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr (solo and batch alike)
-    logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+    // --diag-logit-hash: a hash of the head logits of every accepted row, on stderr (solo and batch alike)
+    logit_hash = basalt::core::diagnostics().logit_hash;
 
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
