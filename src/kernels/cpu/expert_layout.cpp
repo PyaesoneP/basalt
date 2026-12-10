@@ -88,20 +88,6 @@ bool cpu_avxvnni_int8_ok() {
     return ok;
 }
 
-bool cpu_avx1_ok() {
-    // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
-    // From the upstream fork (rwkeyes).
-    static const bool ok = [] {
-        if (cpu_isa_cap() < 1) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        platform::cpuid(1, 0, r);
-        if (!((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return false;   // OSXSAVE, AVX
-        const unsigned long long xcr0 = platform::xgetbv0();
-        return (xcr0 & 0x6) == 0x6;
-    }();
-    return ok;
-}
-
 bool cpu_neon_ok() {
     static const bool ok = platform::kArm64 && platform::cpu_has_arm_dotprod();
     return ok;
