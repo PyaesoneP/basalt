@@ -523,15 +523,9 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
 // NVFP4 multi-token AVX-512 kernel against the single-token ggml dot this CPU would otherwise run (gate/up with s_gate,
 // s_up and SwiGLU, down with s_down): bitwise equal for every token count 1..9 (9 crosses the 8-token pass) and for
 // a row range that splits a down row pair; then a single-thread microbench, ggml dot vs the kernel, 1/2/4/8 tokens.
-// The x86 build's AVX2 or AVX-512 NVFP4 table; an Arm64 build has neither (and returns before asking).
+// The AVX2 or AVX-512 table.
 const ggml_type_traits_cpu* x86_table(bool avx2, ggml_type t) {
-    if constexpr (basalt::platform::kX86) {
-        return avx2 ? ggml_get_type_traits_cpu_avx2(t) : ggml_get_type_traits_cpu_avx512(t);
-    } else {
-        (void) avx2;
-        (void) t;
-        return nullptr;
-    }
+    return avx2 ? ggml_get_type_traits_cpu_avx2(t) : ggml_get_type_traits_cpu_avx512(t);
 }
 const ggml_type_traits_cpu* x86_nvfp4_table(bool avx2) { return x86_table(avx2, GGML_TYPE_NVFP4); }
 
@@ -642,17 +636,11 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
     for (auto& v : x) v = nd(rng);
     // (1) the dots
     {
-        // x86-64: the AVX2 table always (the engine's floor there), the AVX-512 one where the CPU has it; Arm64: NEON
-        const ggml_type_traits_cpu* isa[2] = {nullptr, nullptr};
+        // the AVX2 table always (the engine's floor), the AVX-512 one where the CPU has it
         const char* name[2] = {"avx2", "avx512"};
-        if constexpr (basalt::platform::kArm64) {
-            isa[0] = ggml_get_type_traits_cpu_neon(GGML_TYPE_NVFP4);
-            name[0] = "neon";
-            name[1] = "(none)";
-        } else {
-            isa[0] = ggml_get_type_traits_cpu_avx2(GGML_TYPE_NVFP4);
-            isa[1] = cpu::cpu_avx512_ok() ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_NVFP4) : nullptr;
-        }
+        const ggml_type_traits_cpu* isa[2] = {
+            ggml_get_type_traits_cpu_avx2(GGML_TYPE_NVFP4),
+            cpu::cpu_avx512_ok() ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_NVFP4) : nullptr};
         std::vector<uint8_t> xq(ggml_row_size(GGML_TYPE_Q8_0, H)), hq(ggml_row_size(GGML_TYPE_Q8_0, FF));
         std::vector<float> h(FF);
         for (auto& v : h) v = 0.05f * nd(rng);
@@ -660,7 +648,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
         ggml_quantize_chunk(GGML_TYPE_Q8_0, h.data(), hq.data(), 0, 1, FF);
         for (int i = 0; i < 2; ++i) {
             if (isa[i] == nullptr) {
-                if (i == 0 || basalt::platform::kX86) std::printf("          nvfp4 %s dot: not on this CPU\n", name[i]);
+                std::printf("          nvfp4 %s dot: not on this CPU\n", name[i]);
                 continue;
             }
             std::vector<float> want, got;
@@ -1140,12 +1128,8 @@ struct IsaTable {
 };
 // The ggml dot tables this build has, and whether this CPU runs each.
 std::vector<IsaTable> isa_tables() {
-    if constexpr (basalt::platform::kArm64) {
-        return {{"neon", ggml_get_type_traits_cpu_neon, cpu::cpu_neon_ok()}};
-    } else {
-        return {{"avx2", ggml_get_type_traits_cpu_avx2, cpu::cpu_avx2_ok()},
-                {"avx512", ggml_get_type_traits_cpu_avx512, cpu::cpu_avx512_ok()}};
-    }
+    return {{"avx2", ggml_get_type_traits_cpu_avx2, cpu::cpu_avx2_ok()},
+            {"avx512", ggml_get_type_traits_cpu_avx512, cpu::cpu_avx512_ok()}};
 }
 }  // namespace
 
@@ -1480,12 +1464,6 @@ int check_q8k_quant() {
 //      3e-2 with the raw x and h (every format's activation rounding) and 1e-5 for the down rows against the
 //      double expert on the CPU's own Q8_0-rounded h.
 int check_mxfp4(int gu, int seed) {
-    if constexpr (basalt::platform::kArm64) {   // the CPU MXFP4 dot is the x86 ggml one; the NEON file has none
-        (void) gu;
-        (void) seed;
-        std::printf("mxfp4: no CPU MXFP4 dot on Arm64, nothing to check\n");
-        return 0;
-    }
     constexpr int64_t HD = 5120, FD = 2304;
     int failures = 0;
     cpu::NativeFmt f;

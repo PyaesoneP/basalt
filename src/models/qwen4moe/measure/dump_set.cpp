@@ -1,7 +1,6 @@
 // basalt/program/measure/dump_set.cpp - see dump_set.hpp.
 //
 // Lifted out of `main()` unchanged: same reads, same headers, same report lines, same log text.
-#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4moe/shared_names.hpp"
 #include "dump_set.hpp"
 
@@ -24,7 +23,7 @@ int write_host_dumps(const HostDumpContext& c, std::string& err) {
 
     if (!o.dump_mixed.empty()) {
         std::vector<float> mx((size_t) g.n_embd);
-        if (basalt::core::device_copy(mx.data(), ss.block.mixed, mx.size() * sizeof(float), cudaMemcpyDeviceToHost) !=
+        if (cudaMemcpy(mx.data(), ss.block.mixed, mx.size() * sizeof(float), cudaMemcpyDeviceToHost) !=
             cudaSuccess) {
             basalt::log::error("basalt generate", "reading mixed back failed");
             return 1;
@@ -45,7 +44,7 @@ int write_host_dumps(const HostDumpContext& c, std::string& err) {
     // ---- the residual, for bisecting the head against the layers (see `dump_residual`'s note)
     if (!o.dump_residual.empty()) {
         std::vector<float> R((size_t) g.hc * g.n_embd);
-        if (basalt::core::device_copy(R.data(), ss.R, R.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpy(R.data(), ss.R, R.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             basalt::log::error("basalt generate", "reading R back failed");
             return 1;
         }

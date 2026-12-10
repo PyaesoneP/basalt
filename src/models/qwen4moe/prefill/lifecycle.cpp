@@ -1,4 +1,3 @@
-#include "basalt/core/device_copy.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4moe/prefill/prefill.hpp"
@@ -181,7 +180,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             ok = false;
         } else {
             m.owned.push_back(m.ident_table);
-            if (basalt::core::device_copy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            if (cudaMemcpy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
                 ok = false;
         }
     }

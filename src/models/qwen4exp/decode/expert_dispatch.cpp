@@ -34,15 +34,12 @@
 #include <vector>
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
-#if defined(BASALT_ARCH_X86)
 #include <immintrin.h>
-#endif
 
 namespace basalt::core {
 
 namespace {
 // one router row (int8, a scale per 32 values) on an activation quantized the same way, as int16
-#if defined(BASALT_ARCH_X86)
 BASALT_TARGET_AVX2_FMA_F16C float ahead_dot(const int8_t* w, const float* ws, const int16_t* x, const float* xs, int nb) {
     __m256 acc = _mm256_setzero_ps();
     for (int b = 0; b < nb; ++b) {
@@ -57,17 +54,6 @@ BASALT_TARGET_AVX2_FMA_F16C float ahead_dot(const int8_t* w, const float* ws, co
     v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
     return _mm_cvtss_f32(v);
 }
-#else
-float ahead_dot(const int8_t* w, const float* ws, const int16_t* x, const float* xs, int nb) {
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        int32_t p = 0;
-        for (int i = 0; i < 32; ++i) p += (int32_t) w[b * 32 + i] * (int32_t) x[b * 32 + i];
-        acc += (float) p * ws[b] * xs[b];
-    }
-    return acc;
-}
-#endif
 
 // Layer l's router on the previous layer's FFN input: each token's top experts, weighted by their softmax over them,
 // summed per expert no GPU holds; the likeliest are read ahead.

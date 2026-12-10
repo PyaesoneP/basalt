@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]   # the Arm64 build is the DGX Spark's (12.1, NEON)
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     steps:
@@ -148,7 +148,7 @@ jobs:
           -DWERROR=ON
           -DBASALT_MODELS=all
           -DBUILD_TESTING=ON
-          -DCMAKE_CUDA_ARCHITECTURES=${{ runner.arch == 'ARM64' && '121' || '120' }}
+          -DCMAKE_CUDA_ARCHITECTURES=120
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
@@ -174,7 +174,6 @@ jobs:
           fi
 
       - name: AVX-512 stays inside the dispatched kernels
-        if: runner.arch == 'X64'
         run: python tools/check_isa_isolation.py build
 
       - name: CPU tests

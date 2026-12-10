@@ -1,61 +1,33 @@
 // include/basalt/platform/compiler.hpp - the compiler- and CPU-specific spellings the host code needs, behind
 // one name each, so no source file asks which compiler it is built with.
 //
-// Two architectures: x86-64 (the CPU kernels are AVX2 / AVX-512) and Arm64 (NEON). Every function is inline and maps
-// to the one instruction or builtin each compiler gives for it. The x86 probes (cpuid, xgetbv0) answer zero on Arm64,
-// so shared code may ask them and take its "the CPU has none of this" path.
+// x86-64 only (the CPU kernels are AVX2 / AVX-512). Every function is inline and maps to the one instruction or
+// builtin the compiler gives for it.
 #pragma once
 
 #include <cstdint>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#define BASALT_ARCH_X86 1
+#if !defined(__x86_64__)
+#error "basalt builds for x86-64"
+#endif
 #include <immintrin.h>
 #include <cpuid.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#define BASALT_ARCH_ARM64 1
-#include <arm_neon.h>
-#else
-#error "basalt builds for x86-64 and Arm64"
-#endif
 
 // Marks a function that uses AVX2, FMA and F16C intrinsics in a translation unit built without those flags.
-#if !defined(BASALT_ARCH_X86)
-#define BASALT_TARGET_AVX2_FMA_F16C
-#else
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
-#endif
 
 namespace basalt::platform {
 
-/// Which architecture this build targets. Shared code calls an x86 kernel only inside `if constexpr (kX86)` (or from a
-/// file CMake builds for x86 alone), and a NEON one only under kArm64.
-#if defined(BASALT_ARCH_X86)
-inline constexpr bool kX86 = true, kArm64 = false;
-#else
-inline constexpr bool kX86 = false, kArm64 = true;
-#endif
-
 /// CPUID leaf `leaf`, subleaf `sub`: r[0..3] = EAX, EBX, ECX, EDX.
 inline void cpuid(unsigned leaf, unsigned sub, unsigned (&r)[4]) {
-#if !defined(BASALT_ARCH_X86)
-    (void) leaf;
-    (void) sub;
-    r[0] = r[1] = r[2] = r[3] = 0;
-#else
     __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
 }
 
 /// XCR0, which says which register state the OS saves (read only after CPUID reports OSXSAVE).
 inline unsigned long long xgetbv0() {
-#if !defined(BASALT_ARCH_X86)
-    return 0;
-#else
     unsigned lo = 0, hi = 0;
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     return ((unsigned long long) hi << 32) | lo;
-#endif
 }
 
 /// The index of the lowest set bit of a nonzero mask.
@@ -63,47 +35,27 @@ inline int ctz32(unsigned m) {
     return __builtin_ctz(m);
 }
 
-/// One iteration of a spin wait. x86: `pause`, which yields the pipeline to the core's SMT sibling and takes tens of
-/// cycles. Arm64: `isb`, which drains the pipeline and costs about as much; `yield` is a no-op on the cores this runs
-/// on, and a wait that counts its pauses (64 between two driver queries) would spin several times faster with it.
+/// One iteration of a spin wait: `pause`, which yields the pipeline to the core's SMT sibling and takes tens of
+/// cycles.
 inline void cpu_relax() {
-#if defined(BASALT_ARCH_X86)
     _mm_pause();
-#else
-    __asm__ volatile("isb");
-#endif
 }
 
 /// After the host's stores to memory another agent reads (a GPU kernel polling page-locked RAM, a pool worker), before
-/// the store that publishes them. x86: `sfence`, which also drains non-temporal stores. Arm64 orders no two stores by
-/// itself: `dmb ishst` puts every earlier store before every later one.
+/// the store that publishes them: `sfence`, which also drains non-temporal stores.
 inline void store_fence() {
-#if defined(BASALT_ARCH_X86)
     _mm_sfence();
-#else
-    __asm__ volatile("dmb ishst" ::: "memory");
-#endif
 }
 
 /// After the load that saw another agent's flag, before the loads of what the flag covers. x86 keeps loads in program
-/// order and needs nothing. Arm64 may satisfy the later loads first (they would read what was there before the
-/// flag rose): `dmb ishld` holds them until the flag's load has completed.
+/// order and needs nothing.
 inline void load_fence() {
-#if defined(BASALT_ARCH_X86)
-#else
-    __asm__ volatile("dmb ishld" ::: "memory");
-#endif
 }
 
 /// A read prefetch of the line at `p` into every cache level (`near`) or into L2 and beyond.
 inline void prefetch(const void* p, bool near = true) {
-#if defined(BASALT_ARCH_X86)
     if (near) _mm_prefetch((const char*) p, _MM_HINT_T0);
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
-#else
-    if (near) __builtin_prefetch(p, 0, 3);
-    else __builtin_prefetch(p, 0, 2);
-#endif
 }
 
 /// The fp32 -> half -> fp32 round trip, round to nearest even, by the compiler's half type.
@@ -113,11 +65,7 @@ inline float f16_round(float x) {
 
 /// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512_BF16 with AVX512BW.
 inline bool cpu_has_avx512_bf16() {
-#if !defined(BASALT_ARCH_X86)
-    return false;
-#else
     return __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512bw");
-#endif
 }
 
 }  // namespace basalt::platform

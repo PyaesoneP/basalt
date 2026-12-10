@@ -16,9 +16,6 @@
 #include <sched.h>
 #include <unistd.h>
 #include "affinity_linux.hpp"
-#if defined(__aarch64__)
-#include <sys/auxv.h>
-#endif
 
 namespace basalt::platform {
 
@@ -316,12 +313,5 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
 int current_cpu() { return sched_getcpu(); }
 
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-bool cpu_has_arm_dotprod() { return (getauxval(AT_HWCAP) & (1ul << 20)) != 0; }    // HWCAP_ASIMDDP
-bool cpu_has_arm_i8mm() { return (getauxval(AT_HWCAP2) & (1ul << 13)) != 0; }      // HWCAP2_I8MM
-#else
-bool cpu_has_arm_dotprod() { return false; }
-bool cpu_has_arm_i8mm() { return false; }
-#endif
 
 }  // namespace basalt::platform

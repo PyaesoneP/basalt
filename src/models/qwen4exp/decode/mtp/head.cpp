@@ -1,5 +1,3 @@
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include <cmath>
@@ -52,7 +50,7 @@ namespace {
 // What to change when the draft head's token subset does not fit the VRAM left.  Text only, after the failure.
 void draft_head_hint(int64_t n_tokens, uint64_t bytes) {
     size_t free_b = 0, total_b = 0;
-    const bool have_free = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+    const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
     std::string free_s;
     if (have_free) {
         char b[64];
@@ -141,7 +139,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
             rows_mapped_ = mapped;
             if (mapped) {
-                basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
                 vram_ += map.size() * 4;
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (rows read from the main head)",
                              (long long) n_dvocab_);
@@ -149,11 +147,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 // unused context rows read the first row's weights for the gather, then take their id -1
                 std::vector<int32_t> gmap = map;
                 for (int32_t& v : gmap) if (v < 0) v = ids[0];
-                basalt::core::device_copy(dvocab_, gmap.data(), gmap.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dvocab_, gmap.data(), gmap.size() * 4, cudaMemcpyHostToDevice);
                 basalt::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_,
                                              nullptr);
                 cudaDeviceSynchronize();
-                basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
                 vram_ += (uint64_t) (n_dvocab_ * row_bytes) + map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (%.1f MiB)", (long long) n_dvocab_,
                              (double) (n_dvocab_ * row_bytes) / 1048576.0);
@@ -287,8 +285,8 @@ bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
             draft_head_hint(n_raw, q.size() + raw.size());
             return false;
         }
-        basalt::core::device_copy(dhead_, q.data(), q.size(), cudaMemcpyHostToDevice);
-        basalt::core::device_copy(dvocab_, ids, raw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dhead_, q.data(), q.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dvocab_, ids, raw.size(), cudaMemcpyHostToDevice);
         dtype_ = GGML_Q8_0;
         rows_mapped_ = false;
         n_xcap_ = 0;

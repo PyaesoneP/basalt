@@ -23,7 +23,7 @@ int main() {
     using namespace basalt::platform;
     unsigned r[4] = {};
     cpuid(0, 0, r);
-    if (kX86) {
+    {
         char vendor[13] = {};
         std::memcpy(vendor, &r[1], 4);
         std::memcpy(vendor + 4, &r[3], 4);
@@ -32,11 +32,7 @@ int main() {
         check(r[0] >= 1 && vendor[0] != 0, "cpuid leaf 0 names a vendor");
         cpuid(1, 0, r);
         if (((r[2] >> 27) & 1u) != 0) check((xgetbv0() & 0x1) != 0, "XCR0 reports x87 state when OSXSAVE is set");
-    } else {
-        check((r[0] | r[1] | r[2] | r[3]) == 0 && xgetbv0() == 0, "the x86 probes answer zero off x86");
-        check(!cpu_has_avx512_bf16(), "no AVX-512 off x86");
     }
-    check(kX86 != kArm64, "one architecture");
 
     check(ctz32(1) == 0 && ctz32(0x80000000u) == 31 && ctz32(0x00f0u) == 4 && ctz32(0xffffffffu) == 0, "ctz32");
     for (int i = 0; i < 4; ++i) cpu_relax();
