@@ -30,12 +30,14 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
     try {
         const basalt::GgufModel model(shards);
         const basalt::TensorInfo* tensor = model.find("output.weight");
-        if (!tensor || !basalt::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2) {
-            err = "native head: expected a natively supported output.weight";
+        const bool bf16 = tensor && tensor->type == kHeadBf16;   // the pack's BF16 head: its raw rows
+        if (!tensor || (!bf16 && !basalt::kernels::native_mmvq_supported((int) tensor->type)) || tensor->shape.size() != 2) {
+            err = "native head: expected a BF16 or natively supported output.weight";
             return false;
         }
-        out = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) tensor->shape[0],
-                                                        (int) tensor->shape[1]);
+        out = bf16 ? 2 * tensor->shape[0] * tensor->shape[1]
+                   : basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) tensor->shape[0],
+                                                               (int) tensor->shape[1]);
         if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
             out += basalt::kernels::q6k_vproxy_bytes((int64_t) tensor->shape[1]);
         return true;
@@ -60,12 +62,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         size_t at = 0;
         const basalt::TensorInfo* tensor = model.find("output.weight", &at);
         const basalt::GgufFile& gguf = model.shard(at);
-        if (!tensor || !basalt::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        const bool bf16 = tensor && tensor->type == kHeadBf16;
+        if (!tensor || (!bf16 && !basalt::kernels::native_mmvq_supported((int) tensor->type)) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
-            err = "native head: expected a natively supported output.weight with the canonical head dimensions";
+            err = "native head: expected a BF16 or natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = bf16 ? 2 * (uint64_t) n_in * (uint64_t) n_out
+                                    : basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         // an EXL3 file tensor is the trellis alone; its device blob adds the two scale vectors (exl3_native.hpp)
         const uint64_t file_bytes = basalt::kernels::exl3n::is_type((int) tensor->type)
                                         ? basalt::kernels::exl3n::trellis_bytes((int) tensor->type, n_in, n_out)
@@ -80,7 +84,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         void* weights = nullptr;
         void* scratch = nullptr;
         cudaError_t status = cudaMalloc(&weights, bytes);
-        if (status == cudaSuccess)
+        if (status == cudaSuccess && !bf16)   // the Q8_1 rows of the quantized head's input (the BF16 head reads fp32)
             status = cudaMalloc(&scratch, basalt::kernels::native_q8_1_bytes((int) n_in, 1));
         if (status != cudaSuccess) {
             if (scratch) cudaFree(scratch);

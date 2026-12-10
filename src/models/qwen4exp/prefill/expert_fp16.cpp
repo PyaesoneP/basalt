@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/exl3_native.hpp"
+#include "basalt/kernels/fp8block.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -20,6 +21,8 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         if (f.exl3)
             basalt::kernels::exl3n::dequant_expert_f16(f.gu_type, f.x3_suh, f.x3_svh, f.x3_tr, blob_dev,
                                                        (int) f.n_embd, (int) f.n_ff, m.dq_gu[q], m.dq_d[q], m.cs);
+        else if (f.fp8)   // FP8 block-128: the codes times their block scales, gate/up interleaved (fp8block.hpp)
+            basalt::kernels::fp8b::dequant_expert_f16(f.n_embd, f.n_ff, blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
         else {
             // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
             const float* tail = f.tail ? (const float*) (blob_dev + f.bytes - f.tail) : nullptr;
@@ -33,9 +36,9 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
     }
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
-    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
-    swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
-    m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
+    swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
+    m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
     return true;
 }
 

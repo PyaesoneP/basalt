@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include <algorithm>
@@ -13,8 +14,18 @@ namespace basalt::prefill::detail {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = basalt::kernels::cpu::H, HC = 4, D = N * HC, LR = 320, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+// The active shape's widths (models/qwen4exp/shape.hpp), read at run time: `sync_dims` copies them in at the prompt path's
+// entries (init, bytes_needed, layout_fits), before anything here reads them.
+struct Dims {
+    int64_t N, D, LR, K, NE, FF, C, ZV, HV;   // FF: the experts' (and the shared expert's) width
+    constexpr explicit Dims(const basalt::models::qwen4exp::Shape& s)
+        : N(s.embd), D(4 * s.embd), LR(s.lr), K(s.k), NE(s.ne), FF(s.ff), C(s.conv()), ZV(s.value()), HV(s.gdn_v) {}
+};
+inline Dims g_dims{basalt::models::qwen4exp::kFlash};
+inline void sync_dims() { g_dims = Dims(basalt::models::qwen4exp::active_shape()); }
+inline const int64_t &N = g_dims.N, &D = g_dims.D, &LR = g_dims.LR, &K = g_dims.K, &NE = g_dims.NE, &FF = g_dims.FF,
+                     &C = g_dims.C, &ZV = g_dims.ZV, &HV = g_dims.HV;
+constexpr int64_t HC = 4;
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
@@ -62,5 +73,13 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
                  std::string& err, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
+// A dense projection as the pack stores its weight: the native GGUF blocks read the F16 rows `x16`; a BF16 tensor (a pack
+// that keeps the checkpoint's BF16) reads the BF16 rows `xbf`.
+bool dense_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* x16, const uint16_t* xbf, float* Y, int64_t T,
+                const std::string& name, std::string& err);
+// The same for a projection whose input exists only as F16 rows (T rows of n_in): a BF16 weight narrows them to BF16 in
+// place first.
+bool dense_proj_h(Gemm& gm, const core::WeightRef* w, uint16_t* x16, int64_t n_in, float* Y, int64_t T,
+                  const std::string& name, std::string& err, void* stream);
 extern double g_pinned_share;
 }  // namespace basalt::prefill::detail

@@ -263,6 +263,37 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     }
 }
 
+namespace {
+__global__ void shared_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                     float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = gate[i];
+    out[i] = a / (1.0f + expf(-a)) * up[i];
+}
+}  // namespace
+
+__global__ void shared_sigmoid_rows_kernel(float* __restrict__ out, const float* __restrict__ gate, int64_t n,
+                                           int64_t N) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * N) return;
+    out[i] *= 1.0f / (1.0f + expf(-gate[i / N]));
+}
+
+void shared_sigmoid_rows_f32(float* out, const float* gate, int64_t n, int64_t N, void* stream) {
+    if (n <= 0 || N <= 0) return;
+    shared_sigmoid_rows_kernel<<<(unsigned) ((n * N + 255) / 256), 256, 0, (cudaStream_t) stream>>>(out, gate, n, N);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_sigmoid_rows_f32: ") + cudaGetErrorString(e));
+}
+
+void shared_swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    shared_swiglu_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, out, n);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_swiglu_f32: ") + cudaGetErrorString(e));
+}
+
 void moe_combine(const float* parts, const float* weights, const float* shared, float* y, int64_t n_embd,
                  int64_t k, void* stream) {
     if (n_embd <= 0 || k <= 0) return;

@@ -22,8 +22,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                     *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                     *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
-        !native_of(wout, v.name("ssm_out.weight"), err))
+    // the projections as the pack stores them: native blocks on the q8_1 rows (with the fused variants below), or BF16
+    // tensors on the fp32 rows (the plain sequence at the end)
+    const bool bf16 = wqkv->native_data == nullptr;
+    if (!bf16 && (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+                  !native_of(wout, v.name("ssm_out.weight"), err)))
         return false;
     const int64_t gi = gdn_idx[(size_t) l];
     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
@@ -33,6 +36,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     float* gate = v_.gate_L_ + (size_t) gi * MT * HV;
     float* beta = v_.beta_L_ + (size_t) gi * MT * HV;
     PdlScope ps(pdl);   // the layer's GDN kernels, after the hc read
+    if (bf16) {
+        if (!bf16_rows(wqkv, xm, N, qkv, C, N, C, n, cs, err)) return false;
+        stamp(l, 2);
+    } else {
     if (gs_split) {   // CUDA0's key heads in place (dec_gdn_rec's head map); the peer's arrive in the combine
         const GsLayer& GL = v_.gs_layers_[(size_t) gi];
         const int C0 = (int) (C / HK * v_.gs_nk0_), Z0 = (int) (ZV / HK * v_.gs_nk0_);
@@ -153,6 +160,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         goto gdn_done;
     }
     }
+    }
     if (v_.batch_rec_) {   // each row from its segment's conv history, the slots read from the table
         gdn_conv_l2_seg(v_.segb_, (size_t) gi * gdn_floats + (size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
                         qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs);
@@ -163,7 +171,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                  (const float*) wsa->data, gate, beta, (int) N, (int) HV,
                  n, cs);
     stamp(l, 4);
-    dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+    if (bf16) {
+        if (!bf16_rows(wg, xm, N, v_.z_, ZV, N, ZV, n, cs, err)) return false;
+    } else
+        dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
@@ -173,6 +184,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,
                         (int) HV, T, nullptr, cs, 0);
     stamp(l, 6);
+    if (bf16) return bf16_rows(wout, v_.y_, ZV, v_.bo_, N, ZV, N, n, cs, err);
     native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
     gdn_done:;

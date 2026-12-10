@@ -71,6 +71,11 @@ bool Verifier::WindowRecorder::head() {
         }
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
+                if (v_.head_->type() == kHeadBf16) {   // the pack's BF16 head: logits[t, v] = output.weight[v] . head_mixed[t]
+                    if (!bf16_rows_raw((const uint16_t*) v_.head_->weights(), v_.head_mixed_, N, v_.head_logits_,
+                                       v_.n_vocab_, N, (int64_t) v_.n_vocab_, T, cs, err))
+                        return false;
+                } else {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
@@ -134,6 +139,7 @@ bool Verifier::WindowRecorder::head() {
                     q80p_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 else
                     native_mmvq(v_.head_->type(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;

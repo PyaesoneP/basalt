@@ -61,6 +61,10 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
 /// `x` (n_tok, n_embd) f32, `gate`/`up`
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
+/// out[i] = silu(gate[i]) * up[i] for n fp32 values (out may be gate). The window's shared expert on BF16 projections.
+void shared_swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream);
+/// out[t, i] *= sigmoid(gate[t]) for n rows of N values: the shared expert's scalar gate (ffn_gate_inp_shexp . x).
+void shared_sigmoid_rows_f32(float* out, const float* gate, int64_t n, int64_t N, void* stream);
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream);

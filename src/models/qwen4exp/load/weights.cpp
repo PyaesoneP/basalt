@@ -1,7 +1,112 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cuda_runtime.h>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
 namespace basalt::models::qwen4exp::generate {
+
+namespace {
+
+// The readers take these vectors as F32. The pack holds the checkpoint's BF16; each is widened once on the device with
+// the arithmetic its row needs (the RMSNorm gain 1 + w, the SSM decay -exp(A)). Matching is by the GGUF name (blk.N.<suffix>).
+// PlusOne: 1 + w (the RMSNorm gain; the checkpoint stores the zero-centred weight). NegExp: -exp(a) (the SSM decay
+// rate A = -exp(A_log)). Identity: the values as they are.
+enum class Widen { Identity, PlusOne, NegExp };
+struct WidenRule {
+    const char* suffix;
+    Widen mode;
+};
+const WidenRule kWidenRules[] = {
+    {"hc_attn_norm.weight", Widen::PlusOne},
+    {"hc_ffn_norm.weight", Widen::PlusOne},
+    {"output_hc_norm.weight", Widen::PlusOne},
+    {"attn_q_norm.weight", Widen::PlusOne},
+    {"attn_k_norm.weight", Widen::PlusOne},
+    {"indexer.q_norm.weight", Widen::PlusOne},
+    {"indexer.k_norm.weight", Widen::PlusOne},
+    {"ple_norm_conv.weight", Widen::PlusOne},
+    {"ple_norm_key.weight", Widen::PlusOne},
+    {"ple_norm_query.weight", Widen::PlusOne},
+    {"ssm_a", Widen::NegExp},
+    {"ssm_dt.bias", Widen::Identity},
+    {"ssm_norm.weight", Widen::Identity},
+    {"ssm_conv1d.weight", Widen::Identity},
+    {"ple_conv1d.weight", Widen::Identity},
+};
+
+bool ends_with_name(const std::string& name, const char* suffix) {
+    const std::string s = suffix;
+    if (name == s) return true;
+    return name.size() > s.size() && name.compare(name.size() - s.size(), s.size(), s) == 0 &&
+           name[name.size() - s.size() - 1] == '.';
+}
+
+// BF16 bits to F32 (exact), then the row's arithmetic in double, rounded once to F32 (the converter's own rule).
+float widen_value(uint16_t bits, Widen mode) {
+    const float w = __builtin_bit_cast(float, (uint32_t) bits << 16);
+    switch (mode) {
+        case Widen::PlusOne: return 1.0f + w;
+        case Widen::NegExp: return (float) (-std::exp((double) w));
+        default: return w;
+    }
+}
+
+// The pack's BF16 vectors of the readers' table, read from the pack file on the host and uploaded as F32 before any
+// reader captures a pointer to them. The index names each row's file and offset (`name file kind src_off src_bytes ...`).
+bool widen_pack_vectors(const basalt::core::PackFiles& pack, basalt::core::WeightTable& wt, std::string& err) {
+    std::ifstream idx(pack.index.path, std::ios::binary);
+    if (!idx) { err = "widen: cannot open " + pack.index.path; return false; }
+    idx.seekg((std::streamoff) pack.index.offset);
+    std::string text((size_t) pack.index.bytes, '\0');
+    if (!idx.read(text.data(), (std::streamsize) text.size())) { err = "widen: cannot read the index"; return false; }
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream f(line);
+        std::string name;
+        int file = 0, kind = 0;
+        unsigned long long src_off = 0, src_bytes = 0;
+        if (!(f >> name >> file >> kind >> src_off >> src_bytes) || kind != 4) continue;   // 4: BF16 in the pack
+        const WidenRule* rule = nullptr;
+        for (const WidenRule& r : kWidenRules)
+            if (ends_with_name(name, r.suffix)) rule = &r;
+        if (rule == nullptr) continue;
+        const basalt::core::WeightRef* row = wt.find(name);
+        if (row == nullptr || row->kind != basalt::core::WeightKind::Bf16InF32 || row->elements * 2 != (int64_t) src_bytes) {
+            err = "widen: " + name + " is not the BF16 row it should be";
+            return false;
+        }
+        if (file < 0 || file >= 4 || pack.files[file].path.empty()) { err = "widen: " + name + ": no pack file"; return false; }
+        std::ifstream vals(pack.files[file].path, std::ios::binary);
+        if (!vals) { err = "widen: cannot open " + pack.files[file].path; return false; }
+        vals.seekg((std::streamoff) (pack.files[file].offset + src_off));
+        std::vector<uint16_t> bf((size_t) src_bytes / 2);
+        if (!vals.read(reinterpret_cast<char*>(bf.data()), (std::streamsize) src_bytes)) {
+            err = "widen: cannot read " + name;
+            return false;
+        }
+        std::vector<float> f32(bf.size());
+        for (size_t i = 0; i < bf.size(); ++i) f32[i] = widen_value(bf[i], rule->mode);
+        void* dev = nullptr;
+        if (cudaMalloc(&dev, f32.size() * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(dev, f32.data(), f32.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            err = "widen: upload of " + name + " failed";
+            return false;
+        }
+        if (!wt.rebind(name, dev)) { err = "widen: no row " + name; return false; }
+    }
+    return true;
+}
+
+}  // namespace
 
 int weights(Context& context) {
     auto& o = *context.o;
@@ -83,6 +188,12 @@ int weights(Context& context) {
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);
+    }
+    // a pack that keeps the checkpoint's BF16 vectors (as its hc_attn_norm is): those the readers take as F32 are widened
+    // once on the device (exact)
+    if (const basalt::core::WeightRef* hn = wt.find("blk.0.hc_attn_norm.weight");
+        hn != nullptr && hn->kind == basalt::core::WeightKind::Bf16InF32 && !widen_pack_vectors(pack_files, wt, err)) {
+        return fatal_start_error(err);
     }
     basalt::log::info("basalt generate", "%llu MiB of weights from %s laid out in %.1f s (%zu tensors "
                          "skipped: served from the source tensors)",

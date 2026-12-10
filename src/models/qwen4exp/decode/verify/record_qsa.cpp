@@ -34,9 +34,17 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                     *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                     *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+    // the projections as the pack stores them: native blocks on the q8_1 rows, or BF16 tensors on the fp32 rows
+    const bool bf16 = wq->native_data == nullptr;
+    if (!bf16 && (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+                  !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err)))
         return false;
+    // a projection of the mixed rows into n_out columns of y
+    auto in_proj = [&](int tag, const WeightRef* w, float* y, int64_t n_out, cudaStream_t q) {
+        if (bf16) return bf16_rows(w, xm, N, y, n_out, N, n_out, n, q, err);
+        dense_proj(tag, w->native_type, w->native_data, v_.xq_, y, (int) N, (int) n_out, n, q);
+        return true;
+    };
     auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
         native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
         native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, cs);
@@ -88,21 +96,20 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
+    const bool qhalf = !bf16 && qsaf_wide && !v_.batch_rec_ && N == 2560 &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
     // the indexer appends gate the scores, the K/V appends the attention chunks: each on its own branch,
     // joined after the query post, which runs beside them
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
-            if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+            if (!read_q8 && !bf16) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
-            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[1]);
+            if (!in_proj(32, wv, v_.vcur_, NKV * HD, v_.qs_[1])) return false;
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
@@ -123,8 +130,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         {
             PdlScope pz(pdl, true);
-            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[0]);
+            if (!in_proj(32, wk, v_.kcur_, NKV * HD, v_.qs_[0])) return false;
         }
         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         {
@@ -139,8 +145,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (qhalf)
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
                                0, cs);
-            else
-                dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+            else if (!in_proj(8, wq, v_.qfull_, NH * 2 * HD, cs))
+                return false;
         }
         cudaStreamWaitEvent(cs, v_.qev_[4], 0);
         for (int i = 7; i <= 9; ++i) stamp(l, i);
@@ -160,13 +166,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     } else {
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
-        if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+        if (!read_q8 && !bf16) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
-        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
-        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (!in_proj(32, wk, v_.kcur_, NKV * HD, cs) || !in_proj(32, wv, v_.vcur_, NKV * HD, cs)) return false;
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -210,8 +215,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     stamp(l, 9);
     {
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
-        dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
-                   (int) (NH * 2 * HD), n, cs);
+        if (!in_proj(8, wq, v_.qfull_, NH * 2 * HD, cs)) return false;
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
@@ -254,7 +258,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     stamp(l, 10);
     bool gated_merge = false;   // the fused chunks and their merge both run, and the merge applies the gate
     bool chunk_attn = false;    // the fused chunks run (the gate, if any, is the caller's)
-    bool attn_q8 = false;   // the merge wrote the q8_1 rows
+    bool attn_q8 = false;   // the merge wrote the q8_1 rows (the out projection's native input)
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
@@ -263,9 +267,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         stamp(l, 12);
         gated_merge = true;
-        attn_q8 = true;
+        attn_q8 = !bf16;
         qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
-                         v_.qfull_, v_.attn32_, v_.xq_);
+                         v_.qfull_, v_.attn32_, attn_q8 ? v_.xq_ : nullptr);
     } else {
     {
         {
@@ -287,7 +291,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // un-rotated one. It takes the same chunks and the caller gates after the rotation.
     gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
-    attn_q8 = gated_merge;
+    attn_q8 = gated_merge && !bf16;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
@@ -311,6 +315,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 14);
     PdlScope ps(pdl);   // after the gate kernel
+    if (bf16) return bf16_rows(wo, v_.attn32_, NH * HD, v_.bo_, N, NH * HD, N, n, cs, err);
     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
     return true;

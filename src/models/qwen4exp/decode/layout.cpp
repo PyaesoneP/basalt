@@ -90,20 +90,22 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         if (r->ne1 != w.ne1) return fail(err, v, w.suffix, "ne1", r->ne1, w.ne1);
     }
 
-    // ---- the 1-D set.  EVERY ONE OF THESE IS `F32` EXCEPT the shared expert's scalar gate, which is BF16 -
-    // and that single exception is the one a reader would not guess, so it is written down rather than
-    // inferred from the tensor count.
+    // ---- the 1-D set.  The pack stores these as one kind: F32, or the checkpoint's BF16 (the loader widens those to F32
+    // on the device and the row keeps its stored kind: weights.cpp, widen_pack_vectors), as hc_attn_norm is.  The
+    // shared expert's scalar gate is BF16 either way, and read as BF16.
+    const WeightRef* hn = v.get("hc_attn_norm.weight");
+    const WeightKind vk = hn != nullptr && hn->kind == WeightKind::Bf16InF32 ? WeightKind::Bf16InF32 : WeightKind::F32;
     const Want1 want1[] = {
-        {"hc_attn_norm.weight", g.hc_dim(), WeightKind::F32, false, false},
-        {"hc_ffn_norm.weight", g.hc_dim(), WeightKind::F32, false, false},
+        {"hc_attn_norm.weight", g.hc_dim(), vk, false, false},
+        {"hc_ffn_norm.weight", g.hc_dim(), vk, false, false},
         {"ffn_gate_inp_shexp.weight", g.n_embd, WeightKind::Bf16InF32, false, false},
-        {"ssm_a", g.ssm_v_heads, WeightKind::F32, false, true},
-        {"ssm_dt.bias", g.ssm_v_heads, WeightKind::F32, false, true},
-        {"ssm_norm.weight", g.ssm_state_size, WeightKind::F32, false, true},
-        {"attn_q_norm.weight", g.head_dim, WeightKind::F32, true, false},
-        {"attn_k_norm.weight", g.head_dim, WeightKind::F32, true, false},
-        {"indexer.q_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
-        {"indexer.k_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
+        {"ssm_a", g.ssm_v_heads, vk, false, true},
+        {"ssm_dt.bias", g.ssm_v_heads, vk, false, true},
+        {"ssm_norm.weight", g.ssm_state_size, vk, false, true},
+        {"attn_q_norm.weight", g.head_dim, vk, true, false},
+        {"attn_k_norm.weight", g.head_dim, vk, true, false},
+        {"indexer.q_norm.weight", g.idx_key_dim, vk, true, false},
+        {"indexer.k_norm.weight", g.idx_key_dim, vk, true, false},
     };
     for (const Want1& w : want1) {
         if (w.qsa_only && !qsa) continue;

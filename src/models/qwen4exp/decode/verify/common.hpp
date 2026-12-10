@@ -61,6 +61,12 @@ constexpr int kCommitBlocks = 32;
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
+// y[t, o] = sum_i W[o, i] x[t, i] over the window's n rows: W the pack's BF16 tensor (n_out rows of n_in), x fp32 rows
+// (stride ldx), y fp32 rows (stride ldy). Up to 8 rows per launch; each row's bits are the single-row kernel's.
+bool bf16_rows(const WeightRef* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
+               int n, void* s, std::string& err);
+bool bf16_rows_raw(const uint16_t* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
+                   int n, void* s, std::string& err);
 double card_bandwidth(int dev);
 
 }  // namespace basalt::core::verify_detail

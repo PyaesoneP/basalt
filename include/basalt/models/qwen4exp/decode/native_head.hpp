@@ -8,6 +8,9 @@
 namespace basalt::core {
 class LoadPlan;
 
+/// The ggml type id of BF16: a head the pack keeps as the checkpoint has it (its raw rows, read on fp32 inputs).
+inline constexpr int kHeadBf16 = 30;
+
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
 /// Any type the native MMVQ takes (Q5_K in the Q2_0 / IQ3_XXS files, IQ4_XS in IQ2_XS).

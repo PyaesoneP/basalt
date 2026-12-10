@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/f16_bf16.hpp"
 #include "basalt/log.hpp"
 #include <string>
 
@@ -37,6 +38,16 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     gm.bf16_w(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
     return true;
+}
+bool dense_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* x16, const uint16_t* xbf, float* Y, int64_t T,
+                const std::string& name, std::string& err) {
+    return w->native_data ? native_proj(gm, w, x16, Y, T, name, err) : bf16_proj(gm, w, xbf, Y, T, name, err);
+}
+bool dense_proj_h(Gemm& gm, const core::WeightRef* w, uint16_t* x16, int64_t n_in, float* Y, int64_t T,
+                  const std::string& name, std::string& err, void* stream) {
+    if (w->native_data) return native_proj(gm, w, x16, Y, T, name, err);
+    basalt::kernels::f16_to_bf16_inplace(x16, T * n_in, stream);
+    return bf16_proj(gm, w, x16, Y, T, name, err);
 }
 
 }

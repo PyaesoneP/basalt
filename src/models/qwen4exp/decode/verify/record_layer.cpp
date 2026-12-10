@@ -33,6 +33,28 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+// The window's shared expert on the pack's BF16 projections, fp32 rows: h = silu(x Wg) * (x Wu) (into the gate
+// buffer), out = h Wd, and g = x . w_gate, one scalar per row (the combine applies its sigmoid).
+static bool shared_window(int n, const float* xm, const WeightRef* wsg, const WeightRef* wsu, const WeightRef* wsd,
+                          const WeightRef* wgi, float* gate, float* up, float* gate_dot, float* out, int64_t N,
+                          int64_t FF, void* s, std::string& err) {
+    if (!bf16_rows(wsg, xm, N, gate, FF, N, FF, n, s, err)) return false;
+    if (!bf16_rows(wsu, xm, N, up, FF, N, FF, n, s, err)) return false;
+    basalt::kernels::shared_swiglu_f32(gate, up, gate, (int64_t) n * FF, s);
+    if (!bf16_rows(wsd, gate, FF, out, N, FF, N, n, s, err)) return false;
+    if (wgi == nullptr || wgi->kind != basalt::core::WeightKind::Bf16InF32 || wgi->data == nullptr) {
+        err = "verify: the shared expert's gate is not BF16";
+        return false;
+    }
+    for (int t0 = 0; t0 < n; t0 += 8) {
+        const int nt = std::min(8, n - t0);
+        basalt::kernels::bf16_gemv_fp32_mmvf_multi(xm + (size_t) t0 * N, N, (const uint16_t*) wgi->data,
+                                                   gate_dot + t0, 1, N, 1, nt, s);
+    }
+    // the output is scaled by sigmoid(gate) here: the combine adds the shared rows as they are
+    basalt::kernels::shared_sigmoid_rows_f32(out, gate_dot, n, N, s);
+    return true;
+}
 // pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l) {
     using namespace basalt::kernels;
@@ -384,6 +406,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
         if (!wgi || !wsg || !wsu || !wsd) return false;
+        if (wsg->native_data == nullptr) {   // BF16 projections (the pack keeps the checkpoint's) on the fp32 rows
+            {
+                PdlScope psh(false);   // the side chain's kernels follow each other
+                if (!shared_window(n, xm, wsg, wsu, wsd, wgi, v_.sh_gate_, v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff,
+                                   sh_stream, err))
+                    return false;
+            }
+            if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
+        } else {
         if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
             !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
             return false;
@@ -407,8 +438,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
+        }
     }
     if (dm) {}   // the route kernel wrote nat_xq_
+    else if (basalt::kernels::cpu::expert_layout().native && basalt::kernels::cpu::expert_layout().fmt[(size_t) l].fp8)
+        cudaMemcpyAsync(v_.nat_xq_, xm, (size_t) n * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);   // FP8: float rows
     else if (basalt::kernels::cpu::expert_layout().native)
         quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
     else
