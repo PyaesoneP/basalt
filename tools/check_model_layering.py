@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODELS = ("qwen4exp",)
+MODELS = tuple(sorted(p.name for p in (ROOT / "src/models").iterdir() if p.is_dir()))
 NAMES = re.compile(r"qwen4exp|qwen4moe|Flash-Next|Qwen3\.8|Qwen4-35B|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
@@ -27,7 +27,8 @@ def statements(text, verb):
             yield words[0], words[1:]
 
 
-files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("src/models/*/**/*.cmake")) + sorted(ROOT.glob("src/models/*/*.cmake"))
+files = sorted(f for pat in ("**/CMakeLists.txt", "**/*.cmake") for f in ROOT.glob(pat)
+               if not f.relative_to(ROOT).parts[0].startswith(("build", "third_party", ".")))
 text = "\n".join(f.read_text(encoding="utf-8") for f in dict.fromkeys(files))
 
 
