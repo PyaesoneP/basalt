@@ -139,7 +139,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/batch_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -712,14 +712,12 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/request_prefill.cpp
             src/program/serve/request_restore.cpp
             src/program/serve/prompt_handles.cpp
-            src/program/serve/session_engine.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tokenizer spec ${_gpu_runtime_target})
 
 add_executable(basalt src/program/generate.cpp
-                       src/program/generate/adapter.cpp
                        src/program/generate/configure.cpp
                        src/program/cli/arguments.cpp
                        src/program/cli/serve.cpp
@@ -1542,11 +1540,6 @@ target_include_directories(stage_tuner_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(stage_tuner_test PRIVATE warnings)
 basalt_cpu_test(NAME stage_tuner_test COMMAND stage_tuner_test)
 set_tests_properties(stage_tuner_test PROPERTIES TIMEOUT 60)
-add_executable(gpu_check_test tests/model/gpu_check_test.cpp src/model/gpu_check.cpp)
-target_include_directories(gpu_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(gpu_check_test PRIVATE warnings)
-basalt_cpu_test(NAME gpu_check_test COMMAND gpu_check_test)
-set_tests_properties(gpu_check_test PROPERTIES TIMEOUT 60)
 add_executable(chunk_plan_test tests/prefill/chunk_plan_test.cpp)
 target_include_directories(chunk_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(chunk_plan_test PRIVATE warnings)

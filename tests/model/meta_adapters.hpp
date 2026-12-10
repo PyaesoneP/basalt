@@ -24,6 +24,7 @@ public:
     model::TokenNames token_names() const override { return {}; }
     PreTokenizer pretokenizer() const override { return {}; }
     program::grammar::ToolForm tool_form() const override { return {}; }
+    int run(program::CommonOptions&, std::vector<program::GpuCard>&) const override { return 2; }
 
 private:
     const char* arch_;

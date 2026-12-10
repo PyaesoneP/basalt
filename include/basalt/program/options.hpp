@@ -113,15 +113,8 @@ struct CommonOptions {
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
-    std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
-    int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
-    bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
-    std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch N sessions (model/batch_check.hpp)
-    bool diag_gpu_check = false;           ///< --diag-gpu-check: the several-GPUs conformance check over --tokens-file (model/gpu_check.hpp)
     bool diag_gpu_same = false;            ///< --diag-gpu-same: gpu-mode split with both stages on one GPU (split_same), the split's bitwise reference
-    std::string diag_gpu_trace;            ///< --diag-gpu-trace FILE: the check writes its logits and picks there
-    std::string diag_gpu_ref;              ///< --diag-gpu-ref FILE: the check compares its run with that trace
     std::vector<std::string> images;       ///< --image FILE ... with --image-at N: the picture's block goes before token N
     std::vector<int64_t> image_at;
     bool image_pad_given = false;

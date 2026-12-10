@@ -26,7 +26,7 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+    int run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
         return run_engine(static_cast<Options&>(o), cards);
     }
 

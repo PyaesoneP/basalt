@@ -81,39 +81,6 @@ struct Result {
     bool ok() const { return status == Status::Ok; }
 };
 
-struct LoadRequest {
-    std::vector<std::string> paths;   ///< pack or GGUF shards
-    std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
-    int diag_tier_ram = -1;           ///< diagnostic: fixed RAM-tier experts per layer (-1 = sized from free memory)
-    int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
-    GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
-    int64_t max_context = 0;          ///< --max-context, or the default every model shares
-    int sessions = 1;                 ///< sessions the model will be asked for (--batch)
-    bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
-    std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
-    int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
-    uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
-    int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
-    kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
-    bool pool_affinity_given = false;
-    int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
-    bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
-    int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
-    int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
-    bool draft = false;               ///< run the drafter the pack carries, if any
-    int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
-    std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
-    int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
-    bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
-    std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
-    std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
-    RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
-    RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
-    int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
-    bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
-    int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
-};
-
 struct DecodeRequest {
     const int32_t* tokens = nullptr;  ///< window of tokens, row 0 is the next position
     int n_tokens = 0;
@@ -313,35 +280,6 @@ public:
     }
 };
 
-/// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that
-/// places every byte the plan queued (core::place_start), and the model's attach.
-class LoadedModel {
-public:
-    virtual ~LoadedModel() = default;
-    virtual const ModelDesc& desc() const = 0;
-    /// The context the loaded model runs with, when it sizes that itself (0: the caller's --max-context stands).
-    virtual int64_t context() const { return 0; }
-    /// Everything the model will hold is decided and allocated, in the order its sizing depends on (its weights, then what
-    /// is sized from the memory left: caches, tiers, prompt stages), and every byte it reads is queued in `reads`; no byte
-    /// is placed.  The model makes its req.sessions sessions here, into `sessions`, when what it sizes from the memory left
-    /// must see their state; else in attach().
-    virtual Result plan(const LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<ModelSession>>& sessions) = 0;
-    /// Once every queued byte has landed: the model connects what the reads filled (prompt stages, copies made from the
-    /// weights, checks of what was placed) and makes its sessions if plan() did not; they are then ready to run.
-    virtual Result attach(const LoadRequest& req, std::vector<std::unique_ptr<ModelSession>>& sessions) = 0;
-    /// The model's gpu-mode peer (model/peer_hooks.hpp); null for a model that runs no peer.
-    virtual PeerHooks* peer() const { return nullptr; }
-    /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
-    /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
-    virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
-};
-
-/// A started model and its sessions.
-struct Started {
-    std::unique_ptr<LoadedModel> model;
-    std::vector<std::unique_ptr<ModelSession>> sessions;
-};
-
 /// The texts of the model's own tokens in the pack's vocabulary (a name may hold one `*` for a suffix that differs between files): the defaults of --eos-ids, --turn-token, --image-pad-id,
 /// and a video group's pad ("" for a model that reads no video).
 struct TokenNames {
@@ -364,21 +302,10 @@ public:
     virtual std::string validate(const GgufFile& meta) const = 0;
     /// Geometry from the file's metadata.
     virtual ModelDesc describe(const GgufFile& meta) const = 0;
-    /// The model a start runs, before its plan; null for a model with its own start (run()).
-    virtual std::unique_ptr<LoadedModel> make_model() const { return nullptr; }
-    /// The start: the model's plan, the bytes it queued announced as the start's total and placed in one pass, its attach;
-    /// then the load bar ends.
-    Result start(const LoadRequest& req, Started& out) const;
-    /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
-    /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
-    virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
-    /// A model with its own start and serving runs them here to the exit code; nullopt: the shared server runs start()'s sessions.
-    virtual std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const {
-        (void) o; (void) cards;
-        return std::nullopt;
-    }
+    /// Starts and serves the model (or runs the CLI path) to the process's exit code.
+    virtual int run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const = 0;
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.

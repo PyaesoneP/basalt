@@ -1,5 +1,4 @@
 #include "run.hpp"
-#include "session_model.hpp"
 #include "../cli/gpu.hpp"
 #include "../cli/startup.hpp"
 
@@ -27,8 +26,7 @@ int run(int argc, char** argv) {
     if (const auto code = cli::select_gpus(common, chosen_cards, adapter)) return *code;
     // ---- where every loader reads from: the sections of the .basalt file
     if (const auto code = cli::prepare_model_process(common)) return *code;
-    if (const std::optional<int> code = adapter->run(common, chosen_cards)) return *code;
-    return run_session_model(common, *adapter);
+    return adapter->run(common, chosen_cards);
 }
 
 }
