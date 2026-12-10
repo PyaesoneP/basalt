@@ -85,31 +85,24 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
-        """`described`: tensors whose shard may stop after its header; their names land in `short`.
-            `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
-            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
+    def __init__(self, paths):
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
-        self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
-        self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
-                n = self.size_of(t.name, t)
-                if n is not None and g.data_start + t.offset + n > size and t.name in described:
-                    self.short.add(t.name)
-                elif n is None or g.data_start + t.offset + n > size:
+                n = t.expected_bytes()
+                if n is None or g.data_start + t.offset + n > size:
                     raise ConvertError(f"{p.name}: unsupported or truncated tensor {t.name}")
                 if t.name in self.where:
                     raise ConvertError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, p)
 
     def bytes(self, name: str) -> np.ndarray:
-        return self.bytes_len(name, self.size_of(name, self.where[name][1]))
+        return self.bytes_len(name, self.where[name][1].expected_bytes())
 
     def bytes_len(self, name: str, n: int) -> np.ndarray:
         """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
@@ -122,7 +115,7 @@ class SourceModel:
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""
         g, t, p = self.where[name]
-        return p, g.data_start + t.offset, self.size_of(name, t)
+        return p, g.data_start + t.offset, t.expected_bytes()
 
 
 def is_expert(name: str) -> bool:

@@ -3,36 +3,19 @@
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
-    python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
-    python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
-        [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
-    python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint EXL3_DIR --out MODEL.basalt --compat-bf16 [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
-        [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
-  --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
-                     (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
-                     tensor with a section of its own (the Engram table) whose shard stops after its header is copied
-                     from BASE's section of the same tensor
+  --sections-from BASE.basalt  with --gguf: the drafter and vision sections are copied from BASE byte for byte
+                     (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-* and --draft-vocab
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
-  --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
-                     weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
-  --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
-                     to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
-                     E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
   --verify PACK      read PACK back against its source --gguf: every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
-                     A pack made with --nvfp4 is checked by repeating its roundings
-  --dspark FILE      deepseek41 only: the DSpark drafter GGUF, stored whole as the dspark/gguf section
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
@@ -56,13 +39,6 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --dense-q8-0       Q8_0 projections instead of Q6_K (the 8-bit dense variant)
   The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
 
-From NVIDIA's DeepSeek-V4.1 NVFP4 checkpoint (a deepseek41 BASE; tools/convert/checkpoint_deepseek41.py)
-  --checkpoint DIR   config.json, model.safetensors.index.json and the shards. The routed experts are repacked as above
-                     (w1 gate, w3 up, w2 down); the FP8 projections become Q8_0 of their exact values (BF16 where BASE
-                     reads BF16); the MXFP4 Engram rows are kept. Tokenizer, metadata, vision and drafter are BASE's
-  --stream-shards    the shards may arrive while the conversion runs, in file order (another process downloads them), and
-                     each is deleted once its tensors are written: the disk holds the pack and a shard or two
-
 From an EXL3 (exllamav3) checkpoint (--sections-from with --checkpoint; tools/convert/checkpoint_exl3.py)
   --checkpoint DIR   turboderp's EXL3 Qwen3.8-Flash-Next checkpoint: config.json with quantization_config quant_method exl3,
                      the model-NNNNN-of-NNNNN shards and ngram_embedding.safetensors. Every linear stays EXL3 in the gguf
@@ -73,43 +49,14 @@ From an EXL3 (exllamav3) checkpoint (--sections-from with --checkpoint; tools/co
                      (the router, the hyper-connections, ...) is rounded to nearest-even; each conversion goes to meta.conversions
   The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
 
-From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_qwen35.py)
-  --checkpoint DIR   an NVFP4 checkpoint of a Qwen3.5-family dense model, NVIDIA Model Optimizer's
-                     (nvidia/Qwen3.8-27B-NVFP4) or compressed-tensors' (QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4): NVFP4
-                     projections keep their codes and scales, FP8 ones their E4M3 codes, NVFP4 GDN a / b become BF16 of
-                     their values, a BF16 head becomes FP8 E4M3 rows, the drafter's BF16 projections Q8_0, the vision
-                     tower an mmproj GGUF; tokenizer and metadata from the checkpoint's files. Everything comes from DIR.
-  --drafter DIR      z-lab's DFlash 2 block drafter for the model (z-lab/Qwen3.8-27B-DFlash2), added as dflash.* tensors;
-                     with a gemma4 checkpoint, Google's assistant drafter (google/gemma-4-*-it-assistant) as assistant.*
-  --head fp8|nvfp4   a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default) or rounded once
-                     to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
-  --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
-                     NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
-
-From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
-  --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
-                     tower, mtp.safetensors beside the shards)
-  --dflash2 DIR      a DFlash 2 block drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2), embedded as dflash2.*
-                     tensors in place of dspark.*
-
-From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
-  --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
-                     kept bit for bit, 128x128 FP8 dense projections rounded once to Q8_0, embeddings and head BF16,
-                     norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
-                     with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
+From Qwen's Qwen4-MoE checkpoint (no --sections-from; tools/convert/checkpoint_qwen4moe.py)
+  --checkpoint DIR   a checkpoint whose config.json says model_type qwen4_moe: the whole pack from DIR
 
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
   experts' gate and up) is written as Q6_K; everything else is copied byte for byte. --checkpoint DIR quantizes from the
   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
-
-Adding the drafter to a deepseek41 pack that exists
-  --dspark FILE --into PACK.basalt --undo-dir DIR
-                     writes dspark/gguf and a new meta past the file's end and replaces the header in one write: no other
-                     section moves or changes. DIR (new) keeps the old header and meta;
-  --roll-back --into PACK.basalt --undo-dir DIR
-                     puts them back and cuts the file to its old size.
 
 Options
   --name NAME        the model's name, reported by the server
@@ -142,7 +89,7 @@ sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section, undo_append  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
 
 FINGERPRINT_BYTES = 64 << 20
 
@@ -175,56 +122,6 @@ def source_record(path: Path) -> dict:
     return {"path": path.name, "size": path.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(path)}
 
 
-def check_dspark(path: Path) -> None:
-    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
-    from gguf_reader import GGUFFile
-    if not path.is_file():
-        die(f"missing input: {path}")
-    try:
-        g = GGUFFile(path)
-    except (ValueError, KeyError, struct.error) as e:
-        die(f"{path}: {e}")
-    if g.metadata.get("general.architecture") != "dflash":
-        die(f"{path} is not a DSpark (dflash) drafter GGUF")
-    for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
-            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
-
-
-def dspark_record(path: Path) -> dict:
-    return {"section": "dspark/gguf", "bytes": path.stat().st_size, "architecture": "dflash"}
-
-
-def add_dspark(a) -> None:
-    """--dspark with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
-    pack = Path(a.into)
-    if not pack.is_file():
-        die(f"missing input: {pack}")
-    if a.roll_back:
-        try:
-            undo_append(str(pack), a.undo_dir)
-        except (ValueError, OSError) as e:
-            die(str(e))
-        print(f"done: {pack} is back to {pack.stat().st_size} bytes")
-        return
-    dspark = Path(a.dspark)
-    check_dspark(dspark)
-    m = ModelFile(str(pack))
-    meta = json.loads(m.read("meta"))
-    if meta.get("arch") != "deepseek41":
-        die(f"{pack} is no deepseek41 pack")
-    meta["dspark"] = dspark_record(dspark)
-    meta["sources"].append(source_record(dspark))
-    try:
-        append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-    except (ValueError, FileExistsError) as e:
-        die(str(e))
-    m = ModelFile(str(pack))
-    if not m.verify("dspark/gguf") or not m.verify("meta"):
-        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
-    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
-
-
 def json_safe(v):
     """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
     if isinstance(v, float) and not math.isfinite(v):
@@ -252,15 +149,14 @@ def source_architecture(first_gguf: Path) -> str | None:
     return GGUFFile(first_gguf).metadata.get("general.architecture")
 
 
-def source_tensors(model: S.SourceModel, own_sections=()):
-    """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors and the tensors
-    that get a section of their own (`own_sections`) excluded."""
+def source_tensors(model: S.SourceModel):
+    """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors excluded."""
     kv, tensors = {}, []
     for p, g in zip(model.paths, model.files):
         for k, v in g.metadata.items():
             kv.setdefault(k, json_safe(v))
     for name, (g, t, p) in model.where.items():
-        if S.is_expert(name) or name in own_sections:
+        if S.is_expert(name):
             continue
         a, n = g.data_start + t.offset, t.expected_bytes()
         tensors.append((name, p, a, n, t))
@@ -390,32 +286,12 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
-    if not arch.side_sections:
-        given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
-                                ("--draft-vocab", a.draft_vocab))
-                 if v]
-        if given:
-            die(f"{arch.name} packs have no MTP drafter or hc8 sections; drop {', '.join(given)}")
-    hf_dir = Path(a.hf_dir) if getattr(a, "hf_dir", None) else None
-    if arch.needs_hf_dir != (hf_dir is not None):
-        die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
-    dspark = Path(a.dspark) if getattr(a, "dspark", None) else None
-    if dspark is not None:
-        if not arch.dspark_ok:
-            die(f"{arch.name} packs take no --dspark drafter")
-        check_dspark(dspark)
-    vision = arch.side_sections and not a.no_vision
-    if arch.mmproj_only and a.mmproj and not a.no_vision:
-        vision = True
-        with open(a.mmproj, "rb") as f:
-            head = f.read(1 << 20)
-        if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
-            die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
+    vision = not a.no_vision
     if a.sections_from:
         base = ModelFile(a.sections_from) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
-        if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision or getattr(a, "dspark", None):
+        if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision:
             die("--sections-from supplies the drafter and vision sections; do not combine it with "
-                "--mtp-source, --mtp-dense, --draft-vocab, --mmproj, --dspark or --no-vision")
+                "--mtp-source, --mtp-dense, --draft-vocab, --mmproj or --no-vision")
         base_meta = json.loads(base.read("meta"))
     mmproj = Path(a.mmproj) if a.mmproj else None
     side = [Path(x) for x in (a.draft_vocab, a.mtp_dense) if x]
@@ -432,29 +308,12 @@ def convert(a) -> None:
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
-        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
-        kv, tensors = source_tensors(model, arch.own_sections)
-        own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
-        if not arch.side_sections:
-            arch.check(kv, own)
+        model = S.SourceModel(paths)
+        kv, tensors = source_tensors(model)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
-        hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
-        mtp_ids = arch.mtp_layers(kv)
-        in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
-        mtp_gguf = None
-        if mtp_ids:
-            # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
-            # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
-            # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
-            tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
-            experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
-            mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
-        else:
-            dense = S.Dense(model, a.compat_bf16, arch)
-            experts = S.Experts(model)
+        dense = S.Dense(model, a.compat_bf16, arch)
+        experts = S.Experts(model)
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -470,7 +329,7 @@ def convert(a) -> None:
         die(err)
 
     vision_extra = []
-    if vision and base is None and not arch.mmproj_only:
+    if vision and base is None:
         fn = load_vision_helper()
         if fn is None:
             print("note: pack_vision.py (vision_sections) not found; only vision/mmproj is written")
@@ -497,45 +356,10 @@ def convert(a) -> None:
             offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
-            own_entries = {}
             copied = []
-            for name, section in arch.own_sections.items():
-                t = own[name]
-                if name in model.short:   # its shard stops after the header: the same tensor's section in the base
-                    size = arch.own_section_bytes(name, t)
-                    bt = base_meta.get("tensors", {}).get(name, {})
-                    if (bt.get("section"), bt.get("type_id"), bt.get("shape"), bt.get("bytes")) != \
-                            (section, t.type_id, [int(d) for d in t.shape], size) or section not in base.sections:
-                        die(f"{name}: its shard holds only the header, and {a.sections_from} has no section of that tensor")
-                    off, _ = base.section(section)
-                    job.file(section, a.sections_from, off, size)
-                    if not dry and w.entries[-1][3] != base.sections[section][2]:
-                        die(f"section {section}: the copy's SHA-256 differs from {a.sections_from}'s")
-                    copied.append(section)
-                else:
-                    src, off, _ = model.abs_range(name)
-                    size = arch.own_section_bytes(name, t)
-                    # Bound the copy by the nearest tensor that starts after it in the shard (the directory lists
-                    # tensors in name order, not offset order); the last tensor is bounded by the end of the file
-                    # (its own directory offset is all the shard tells us of it).
-                    g = model.where[name][0]
-                    after = [x.offset for x in g.tensors if x.offset > t.offset]
-                    if after:
-                        limit = g.data_start + min(after) - off
-                        if size > limit:
-                            die(f"{name}: its shard holds {limit} bytes from its offset before the next tensor, "
-                                f"the section needs {size}")
-                    else:
-                        avail = Path(src).stat().st_size - off
-                        if size > avail:
-                            die(f"{name}: its shard holds {avail} bytes from its offset, the section needs {size}")
-                    job.file(section, src, off, size)
-                own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                     "bytes": size, "offset": 0, "section": section}
             if base is not None:
-                prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 for name in base.names():
-                    if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
+                    if name != "vision/text_vocab" and name.startswith(("mtp/", "vision/")):
                         off, size = base.section(name)
                         job.file(name, a.sections_from, off, size)
                         if not dry and w.entries[-1][3] != base.sections[name][2]:
@@ -550,12 +374,6 @@ def convert(a) -> None:
                             break
                     else:
                         die("none of the source GGUF files carries the tokenizer metadata the vision sidecar needs")
-            if mtp_gguf is not None:
-                m_dense, m_experts = mtp_gguf
-                job.chunks("mtp/dense", m_dense.chunks())
-                job.bytes("mtp/dense.index", m_dense.index_text())
-                job.chunks("mtp/experts", m_experts.chunks(), m_experts.total)
-                job.bytes("mtp/experts.layout", m_experts.layout_text())
             if mtp is not None:
                 job.chunks("mtp/dense", mtp.dense_chunks())
                 job.bytes("mtp/dense.index", mtp.dense_index())
@@ -571,8 +389,7 @@ def convert(a) -> None:
                         job.chunks("mtp/experts", mtp.expert_chunks(), mtp.expert_bytes)
                 if draft_vocab is not None:
                     job.bytes("mtp/draft_vocab", draft_vocab)
-            if arch.side_sections:
-                job.hc8()
+            job.hc8()
             written = {e[0] for e in w.entries}
             if vision and base is None:
                 job.file("vision/mmproj", mmproj)
@@ -584,10 +401,8 @@ def convert(a) -> None:
                         job.bytes(name, data)
                     else:
                         job.file(name, src, off, size)
-            if dspark is not None:
-                job.file("dspark/gguf", dspark)
 
-            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])]
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -595,35 +410,16 @@ def convert(a) -> None:
                 "gguf_kv": kv,
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
+                               for n, _, _, nb, t in tensors}},
                 "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
                 "license": arch.license(kv),
-                **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
                                                   "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
                                                             if mtp.tuned else {"tuning": None})},
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
-                **({"dspark": dspark_record(dspark)} if dspark else {}),
-                **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
-                **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
             }
-            if mtp_gguf is not None:
-                meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
-                               "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
-                               "dense_shapes": {n: [int(d) for d in model.where[n][1].shape] for n in model.where if in_mtp(n)
-                                                and not S.is_expert(n)},
-                               "experts": {"layers": m_experts.layers, "gate_type_id": m_experts.layout[0][1],
-                                           "down_type_id": m_experts.layout[0][2], "bytes": m_experts.total}}
-            if hf_dir is not None:
-                lic = meta["license"]
-                meta.update(hf_meta)
-                if "license" in hf_meta:
-                    meta["license"] = {**lic, **hf_meta["license"]}
-                meta["sources"] += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
-                                     "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
-                                    for n in ("config.json", "LICENSE")]
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),
@@ -656,12 +452,6 @@ def convert(a) -> None:
     print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def convert_bf16(a) -> None:
-    """--nvfp4: the hy4flash release pack from the BF16 GGUF."""
-    import hy4flash_bf16
-    hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
-
-
 def warn_unofficial():
     msg = ("WARNING: packs converted yourself are significantly slower than the official .basalt files. "
            "Download them from https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt")
@@ -678,14 +468,6 @@ def from_checkpoint(a) -> None:
     import checkpoint as C
     import checkpoint_exl3 as X
     out, src = Path(a.out), Path(a.sections_from)
-    if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "deepseek41":
-        if a.dense_q8_0 or a.mtp_dense:
-            die("a deepseek41 BASE takes no --dense-q8-0 or --mtp-dense")
-        import checkpoint_deepseek41 as D
-        D.build(a, Job, fingerprint, source_record)
-        return
-    if a.stream_shards:
-        die("--stream-shards takes a deepseek41 BASE")
     partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
@@ -938,18 +720,7 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
-    ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
-    ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
-    ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
-    ap.add_argument("--experts-mxfp8", metavar="LAYERS",
-                    help="gemma4: the layers (e.g. 0,5,10-12) whose routed experts are MXFP8; the others are NVFP4")
-    ap.add_argument("--nvfp4", action="store_true",
-                    help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
-    ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
-    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark or --dfly: add it to this pack, whose other sections stay as they are")
-    ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
-    ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
@@ -961,46 +732,17 @@ def main():
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",
-                    help="an NVFP4, FP4-Local, or ERNIE-5.5 safetensors checkpoint: with --sections-from, the language model is read from it; "
-                         "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
+                    help="an NVFP4, FP4-Local or EXL3 safetensors checkpoint: with --sections-from, the language model is read "
+                         "from it; with --requant-dense-q6k, the BF16 projections; alone, a whole qwen4_moe pack")
     ap.add_argument("--dense-q8-0", action="store_true",
                     help="with --checkpoint and --sections-from: Q8_0 projections instead of Q6_K")
-    ap.add_argument("--stream-shards", action="store_true",
-                    help="with --checkpoint and a deepseek41 --sections-from: shards arrive in file order and are deleted once used")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
-                    "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors")
-    ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
-                    "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
-    ap.add_argument("--head", choices=("fp8", "nvfp4"),
-                    help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
-                         "(default) or to NVFP4")
-    ap.add_argument("--mlp-nvfp4", action="store_true",
-                    help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
-    if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
-        ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
-    if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
-        ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
-    if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")
-        if a.dfly:
-            from dfly_attach import add_dfly
-            add_dfly(a, source_record)
-        else:
-            add_dspark(a)
-        return
-    if a.dfly and not a.nvfp4:
-        ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
-    if a.dense_q6k and not a.nvfp4:
-        ap.error("--dense-q6k needs --nvfp4")
     if a.verify:
-        if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
+        if not a.gguf or a.out or a.sections_from or a.checkpoint:
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
@@ -1010,17 +752,15 @@ def main():
         sys.exit(0 if ok else 1)
     if not a.out:
         ap.error("--out is required")
-    if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
-        ap.error("--dspark goes with --gguf")
     if a.requant_dense_q6k:
-        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
+        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
         return
     if a.sections_from and a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
+        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
-                     "--stream-shards, --workers and --force")
+                     "--workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
         if a.mtp_dense and not Path(a.mtp_dense).is_file():
@@ -1028,61 +768,27 @@ def main():
         from_checkpoint(a)
         return
     if a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
-                or a.dry_run:
-            ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
-                     "--experts-mxfp8, --mlp-nvfp4, --workers and --force")
-        if a.drafter and not Path(a.drafter).is_dir():
-            ap.error(f"missing input: {a.drafter}")
-        if a.dflash2 and not Path(a.dflash2).is_dir():
-            ap.error(f"missing input: {a.dflash2}")
+        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run:
+            ap.error("--checkpoint without --sections-from takes only --out, --name, --workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
-        if a.experts_mxfp8 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
-            ap.error("--experts-mxfp8 goes with a gemma4 checkpoint")
-        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
-            ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
-        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
-            import checkpoint_qwen35moe as M
-            M.build(a, Job, fingerprint, die)
-            return
-        if checkpoint_model_type(Path(a.checkpoint)) == "qwen4_moe":
-            import checkpoint_qwen4moe as Q4
-            Q4.build(a, Job, fingerprint, die)
-            return
-        import checkpoint_exl3 as X
-        if X.is_exl3(json.loads((Path(a.checkpoint) / "config.json").read_text(encoding="utf-8"))):
-            ap.error("an EXL3 checkpoint takes --sections-from BASE.basalt (its tokenizer, drafter and vision come from BASE)")
-        import checkpoint_qwen35 as Q
-        Q.build(a, Job, fingerprint, die)
+        if checkpoint_model_type(Path(a.checkpoint)) != "qwen4_moe":
+            ap.error("--checkpoint without --sections-from takes a qwen4_moe checkpoint; an NVFP4 or EXL3 one takes "
+                     "--sections-from BASE.basalt (its tokenizer, drafter and vision come from BASE)")
+        import checkpoint_qwen4moe as Q4
+        Q4.build(a, Job, fingerprint, die)
         return
-    if a.dflash2:
-        ap.error("--dflash2 needs --checkpoint")
-    if a.dense_q8_0 or a.stream_shards:
-        ap.error("--dense-q8-0 and --stream-shards need --checkpoint and --sections-from")
+    if a.dense_q8_0:
+        ap.error("--dense-q8-0 needs --checkpoint and --sections-from")
     if not a.gguf:
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
-    if a.nvfp4:
-        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
-            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
-        if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
-            ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")
-        if not a.mmproj and not a.no_vision:
-            ap.error("--mmproj is required unless --no-vision")
-        convert_bf16(a)
-        return
-    src_arch = source_architecture(Path(a.gguf[0]))
-    arch = A.for_architecture(src_arch)
-    if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
-        if not a.no_vision and not a.mmproj and not a.sections_from:
-            ap.error("--mmproj is required unless --no-vision")
-        warn_unofficial()
-    else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+    arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
+    a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
+    if not a.no_vision and not a.mmproj and not a.sections_from:
+        ap.error("--mmproj is required unless --no-vision")
+    warn_unofficial()
     convert(a)
 
 

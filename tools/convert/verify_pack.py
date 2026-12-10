@@ -2,7 +2,7 @@
 
   * every section's SHA-256 (the header's) against its bytes;
   * every source tensor found exactly once, where the pack says: the dense index (`dense`, `mtp/dense`), the expert
-    layouts (`experts`, `mtp/experts`: each expert's slice of the role), or meta.tensors (`gguf` and the own sections);
+    layouts (`experts`, `mtp/experts`: each expert's slice of the role), or meta.tensors (`gguf`);
   * its type, shape and size as the pack records them, and its bytes by SHA-256 against the source's;
   * nothing in the pack's indexes that the source lacks; the section and tensor alignments;
   * the tokenizer and metadata the engine reads (vocabulary size, chat template, license, tensor table).
@@ -66,9 +66,6 @@ def parse_index(text: bytes) -> dict:
 
 
 def verify(pack: str, first_gguf, workers: int = 16) -> bool:
-    if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
-        import hy4flash_bf16
-        return hy4flash_bf16.verify(pack, first_gguf, workers)
     t0 = time.time()
     problems: list[str] = []
 
@@ -83,16 +80,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     else:
         ggufs = [Path(p) for p in first_gguf]
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
-    # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
-    # sizes its tensors, so this cannot wait for src.
     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
-    # A pack built with --sections-from may carry an own-section tensor whose source shard stops after its header;
-    # that absence is described, and those tensors' bytes are reported rather than compared. Only the sections the
-    # build recorded as copied may be short: without that record (a build that did not use --sections-from) a short
-    # own section is truncation.
-    copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
-    own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    src = S.SourceModel(paths)
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
@@ -115,7 +104,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         return file_map[off:off + size]
 
     # where each source tensor is: name -> (kind, args)
-    # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
+    # (the `gguf` section holds every tensor outside the experts, so a float tensor is there and
     # in the dense pool; any other second place is an error)
     where: dict[str, list] = {}
 
@@ -183,7 +172,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     kind["3"] = "F32"                  # stored as F32 in dense; the loader narrows to F16
     for name, loc in ((n, l) for n, ls in where.items() for l in ls):
         g, t, p = src.where[name]
-        nb = arch.own_section_bytes(name, t)
+        nb = t.expected_bytes()
         if loc[0] in ("dense", "mtp/dense"):
             _, off, ln, k = loc
             if name in converted:
@@ -220,9 +209,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         return sha(sec[off:off + n])
 
     def one(name):
-        if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
-            return name, None
-        raw = src.bytes(name)    # size_of's row geometry applies, so an own-section tensor hashes whole rows
+        raw = src.bytes(name)
         a = sha(raw)
         t = src.where[name][1]
         conv_res = None
@@ -244,19 +231,16 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     todo = [n for n in where if n in src.where]
     done = 0
-    mism, skipped = [], []
+    mism = []
     with ThreadPoolExecutor(12) as ex:
         for name, ok in ex.map(one, todo):
             done += 1
-            if ok is None:
-                skipped.append(name)
-                print(f"  {name}: copied from --sections-from; bytes not compared", flush=True)
-            elif not ok:
+            if not ok:
                 mism.append(name)
                 bad(f"{name}: bytes differ from the source")
             if done % 200 == 0:
                 print(f"  {done}/{len(todo)} tensors checked", flush=True)
-    print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
+    print(f"tensors: {len(todo)} checked, {len(mism)} differ")
 
     # summary by role
     role = defaultdict(lambda: [0, 0])
@@ -267,19 +251,17 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             if loc[0] == "gguf":
                 key = "gguf (" + t.type_name + ")"
             role[key][0] += 1
-            role[key][1] += arch.own_section_bytes(name, t)
+            role[key][1] += t.expected_bytes()
     print("by section:")
     for k, (n, b) in sorted(role.items()):
         print(f"  {k:<28} {n:>5} tensors {b / (1 << 30):>10.3f} GiB")
     print(f"  source: {len(src.where)} tensors, "
-          f"{sum(arch.own_section_bytes(name, t) for name, (_, t, _) in src.where.items()) / (1 << 30):.3f} GiB;"
+          f"{sum(t.expected_bytes() for name, (_, t, _) in src.where.items()) / (1 << 30):.3f} GiB;"
           f" located {len(where)} (float tensors are in the dense pool and in gguf)")
 
     # what the engine reads from the metadata and the tokenizer
     kv = meta.get("gguf_kv", {})
     toks = kv.get("tokenizer.ggml.tokens") or []
-    if len(toks) != int(kv.get("hy_v4_flash.vocab_size", len(toks))):
-        bad(f"vocabulary of {len(toks)} tokens, vocab_size {kv.get('hy_v4_flash.vocab_size')}")
     for f in ("tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json",
               "tokenizer/chat_template.jinja", "meta"):
         if f not in m.sections:
@@ -293,9 +275,6 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         bad("tokenizer/chat_template.jinja differs from the GGUF's template")
     if not meta.get("license", {}).get("text"):
         bad("meta.license has no text")
-    eng = meta.get("engram")
-    if eng and eng["bytes"] != m.section(eng["section"])[1]:
-        bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
     return not problems
