@@ -12,6 +12,8 @@
 // specification, and fitting formulas to it would hide exactly the errors this is supposed to catch.
 #pragma once
 
+#include "basalt/models/qwen4exp/shape.hpp"
+
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -19,10 +21,10 @@
 
 namespace basalt::plan {
 
-// ---- model geometry (the real Qwen3.8-Flash-Next artifact) ------------------
+// ---- model geometry (the active shape's, models/qwen4exp/shape.hpp) ---------
 struct Geometry {
-    int n_layers = 48;
-    int n_qsa_layers = 12; // layers 3, 7, ... 47 - the full-attention ones
+    int n_layers = models::qwen4exp::active_shape().layers;
+    int n_qsa_layers = models::qwen4exp::active_shape().layers / 4; // layers 3, 7, 11, ... - the full-attention ones
     int n_kv_heads = 2;
     int head_dim = 256;
     int kv_group = 64; // INT8 KV is grouped-64: one fp16 scale per 64 elements
@@ -49,9 +51,9 @@ struct Geometry {
     /// GDN geometry.  the model definition: `ssm.state_size = 128`, `ssm.time_step_rank = 48` (the v heads),
     /// `ssm.conv_kernel = 4`, and `n_embd_r() = (d_conv-1) * (ssm_d_inner + 2*n_group*d_state) = 3 * 10240`.
     int ssm_state_size = 128;
-    int ssm_v_heads = 48;
+    int ssm_v_heads = models::qwen4exp::active_shape().gdn_v;
     int ssm_d_conv = 4;
-    int ssm_conv_channels = 10240;
+    int ssm_conv_channels = models::qwen4exp::active_shape().conv();
 
     /// 36 of the 48 layers are GDN; the rest are QSA.  Declared as a derivation rather than a third constant,
     /// because a `n_gdn_layers = 36` alongside `n_layers` and `n_qsa_layers` is a third thing to keep in step.
