@@ -2,9 +2,7 @@
 //
 // The n-gram table (26.8 GiB) stays on the SSD and out of the process's memory. A memory map cannot promise that;
 // a positional read can. Linux reads it with O_DIRECT preads issued from a thread pool (submit only queues), so
-// many reads are in flight and the OS file cache never holds it. Windows reads the same file with overlapped reads
-// completed through an I/O completion port, with FILE_FLAG_NO_BUFFERING unless `open` is told the file is mapped
-// elsewhere; the queue of reads is the same either way.
+// many reads are in flight and the OS file cache never holds it.
 //
 // Contract of every read: offset, length and buffer address are multiples of `alignment()` (4096 here).
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
@@ -31,15 +29,13 @@ public:
     /// `workers` is 0 for the platform default, or 1..256 issuing threads. On Linux, if the file system rejects
     /// `O_DIRECT` with `EINVAL` (such as `tmpfs`, `FUSE`, or some `ZFS`/`overlayfs` mounts), `open` falls back to
     /// buffered reads and `bypasses_cache()` returns false.
-    /// `mapped_elsewhere`: the process also maps the file or reads it through the file cache. Windows then reads it
-    /// through the file cache too, because NTFS runs the unbuffered reads of a file that has a mapped view or cached
-    /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
-    /// does not change.
+    /// `mapped_elsewhere`: the process also maps the file or reads it through the file cache; `O_DIRECT` is still
+    /// preferred when the file system supports it. The alignment contract does not change.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
     void close();
     bool is_open() const;
-    /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
-    /// fell back to buffered reads after `O_DIRECT` returned `EINVAL`.
+    /// Whether the open file is read around the file cache. False when `open` fell back to buffered reads after
+    /// `O_DIRECT` returned `EINVAL`.
     bool bypasses_cache() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }

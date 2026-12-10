@@ -25,9 +25,6 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CUDA_VERSION: "13.0.2"
-
 jobs:
   # native=true when the builds must run: always outside pull requests, else when a changed file is not one of the Python-only paths below
   changes:
@@ -123,12 +120,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022]   # the Arm64 build is the DGX Spark's (12.1, NEON)
+        os: [ubuntu-24.04, ubuntu-24.04-arm]   # the Arm64 build is the DGX Spark's (12.1, NEON)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -136,7 +130,6 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -149,19 +142,17 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Configure
-        env:
-          WERROR: ${{ runner.os == 'Linux' && 'ON' || 'OFF' }}
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DWERROR="$WERROR"
+          -DWERROR=ON
           -DBASALT_MODELS=all
           -DBUILD_TESTING=ON
           -DCMAKE_CUDA_ARCHITECTURES=${{ runner.arch == 'ARM64' && '121' || '120' }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
-          -DPython3_EXECUTABLE="$(python -c 'import sys;print(sys.executable.replace(chr(92),"/"))')"
+          -DPython3_EXECUTABLE="$(python -c 'import sys;print(sys.executable)')"
 
       - name: Build
         run: cmake --build build -j "$(nproc)" -- -k 0
@@ -189,7 +180,7 @@ jobs:
       - name: CPU tests
         run: |
           mkdir -p build/tmp
-          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
+          export TMPDIR="$PWD/build/tmp"
           ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
 
       - name: Upload test logs
@@ -217,7 +208,6 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
           # its own cache under another prefix: a one-model build holds a subset of the objects, and a full build restores by the ubuntu-24.04- prefix
           cache-key: single-${{ matrix.model }}-ubuntu-24.04
 
@@ -243,5 +233,5 @@ jobs:
       - name: CPU tests
         run: |
           mkdir -p build/tmp
-          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
+          export TMPDIR="$PWD/build/tmp"
           ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300

@@ -548,20 +548,6 @@ class ProcessEngine:
             for q in slot_q:
                 q.put(None)
 
-    _NT_CRASH_CODES = {
-        0x40000015: "STATUS_FATAL_APP_EXIT",
-        0xC0000005: "STATUS_ACCESS_VIOLATION",
-        0xC0000006: "STATUS_IN_PAGE_ERROR",
-        0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
-        0xC0000094: "STATUS_INTEGER_DIVIDE_BY_ZERO",
-        0xC00000FD: "STATUS_STACK_OVERFLOW",
-        0xC0000135: "STATUS_DLL_NOT_FOUND",
-        0xC000013A: "STATUS_CONTROL_C_EXIT",
-        0xC0000374: "STATUS_HEAP_CORRUPTION",
-        0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
-        0xE06D7363: "C++ exception",
-    }
-
     @staticmethod
     def _rotate_log(path: str, max_bytes: int = 10 << 20) -> None:
         try:
@@ -572,7 +558,7 @@ class ProcessEngine:
 
     @classmethod
     def _format_exit_status(cls, rc: int | None) -> str:
-        """Human-readable exit status, decoding POSIX signals and Windows NTSTATUS crash codes."""
+        """Human-readable exit status, decoding POSIX signals."""
         if rc is None:
             return "the engine ended (no exit status)"
         if rc < 0:
@@ -580,10 +566,6 @@ class ProcessEngine:
                 return f"the engine was killed by {signal.Signals(-rc).name}"
             except ValueError:
                 return f"the engine was killed by signal {-rc}"
-        if rc in cls._NT_CRASH_CODES:
-            return f"the engine crashed (0x{rc:08X} {cls._NT_CRASH_CODES[rc]})"
-        if rc >= 0x80000000:
-            return f"the engine crashed (0x{rc:08X})"
         return f"the engine exited (code {rc})"
 
     def _died(self) -> EngineDied:

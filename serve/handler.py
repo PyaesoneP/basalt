@@ -1400,8 +1400,7 @@ def make_handler(target: Service | Router):
 
 
 class Server(ThreadingHTTPServer):
-    # On Windows SO_REUSEADDR lets a second process hijack an already-bound port; use SO_EXCLUSIVEADDRUSE instead.
-    allow_reuse_address = os.name != "nt"
+    allow_reuse_address = True
     request_queue_size = 256      # socketserver's backlog of 5 resets some clients of a burst of simultaneous connections
 
     router: Router | None = None
@@ -1413,11 +1412,6 @@ class Server(ThreadingHTTPServer):
             self.address_family = socket.AF_INET6
         self.log_stop = threading.Event()
         super().__init__(server_address, request_handler_cls, *args, **kwargs)
-
-    def server_bind(self):
-        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
 
     def shutdown(self):
         self.log_stop.set()

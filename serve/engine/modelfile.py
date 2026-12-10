@@ -73,7 +73,7 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError names what is missing."""
     engine = Path(engine_bin).resolve()
-    side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
+    side = engine.parent / VISION_EXE
     if "vision/mmproj" not in mf.sections:
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
     if sidecar and not side.is_file():

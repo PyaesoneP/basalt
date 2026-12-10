@@ -139,7 +139,7 @@ class TestServeSoak(unittest.TestCase):
                     rc = soak.run_soak(a, grace_s=0.1, post_stop_s=0.05, final_sleep_s=0)
                 self.assertEqual(rc, 1)
                 self.assertTrue(out_log.is_file())
-                out_log.unlink()  # fails on Windows if log handle leaked
+                out_log.unlink()  # the log handle was closed
         finally:
             unblock.set()
             soak._SERVED.pop(base_hang, None)
@@ -245,25 +245,22 @@ class TestPplGate(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertEqual(rc, 1)
             self.assertLess(elapsed, 5.0)
-            (out_dir / "engine.log").unlink()  # fails on Windows if log handle leaked
+            (out_dir / "engine.log").unlink()  # the log handle was closed
 
 
 class TestCheckIsaIsolation(unittest.TestCase):
-    def test_dedicated_avx512_matches_msvc_and_ninja_paths(self):
+    def test_dedicated_avx512_matches_ninja_paths(self):
         for ok in (
             Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/expert.cpp.o"),
-            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/expert.cpp.obj"),
-            Path("build/kernels_cpu.dir/Release/expert.obj"),
-            Path("build/kernels_cpu.dir/Debug/expert.obj"),
-            Path("build/kernels_cpu.dir/Release/iq_avx512.obj"),
-            Path("build/ggml_dots_avx512.dir/Release/ggml_cpu_dots.obj"),
-            Path("build/tools/vision/vision_core.dir/Release/gemm_cpu_avx512.obj"),
+            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/iq_avx512.cpp.o"),
+            Path("build/CMakeFiles/ggml_dots_avx512.dir/src/kernels/cpu/ggml/ggml_cpu_dots.c.o"),
+            Path("build/tools/vision/CMakeFiles/vision_core.dir/src/vision/gemm_cpu_avx512.cpp.o"),
         ):
             self.assertTrue(isa.is_dedicated_avx512(ok), str(ok))
         for bad in (
-            Path("build/kernels_cpu.dir/Release/native_expert.obj"),
-            Path("build/model_qwen4exp_prefill.dir/Release/shared_expert.obj"),
-            Path("build/other.dir/Release/expert.obj"),
+            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/native_expert.cpp.o"),
+            Path("build/CMakeFiles/model_qwen4exp_prefill.dir/src/models/qwen4exp/prefill/shared_expert.cpp.o"),
+            Path("build/CMakeFiles/other.dir/expert.cpp.o"),
             Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/pool.cpp.o"),
         ):
             self.assertFalse(isa.is_dedicated_avx512(bad), str(bad))
@@ -275,7 +272,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
                 self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
             self.assertIn("no object files", err.getvalue())
 
-            obj = Path(d) / "kernels_cpu.dir" / "Release" / "expert.obj"
+            obj = Path(d) / "kernels_cpu.dir" / "src" / "kernels" / "cpu" / "expert.cpp.o"
             obj.parent.mkdir(parents=True)
             obj.write_bytes(b"fake")
 
@@ -287,7 +284,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
                 self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
             self.assertIn("invalid object", err.getvalue())
 
-            # EVEX in dedicated MSVC Release/expert.obj passes; EVEX in non-dedicated object fails.
+            # EVEX in the dedicated expert.cpp.o passes; EVEX in a non-dedicated object fails.
             disasm = "0000000000000000 <my_avx512_kernel>:\n  10:\t62 f1 7d 48 6f 00 \tvmovdqa64 (%rax),%zmm0\n"
             fake_ok = subprocess.CompletedProcess([], 0, stdout=disasm, stderr="")
             with mock.patch.object(isa, "disassembler", return_value="fake-objdump"), \
@@ -295,7 +292,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(isa.main(["check_isa_isolation.py", d]), 0)
 
-            bad_obj = Path(d) / "kernels_cpu.dir" / "Release" / "native_expert.obj"
+            bad_obj = obj.parent / "native_expert.cpp.o"
             bad_obj.write_bytes(b"fake")
             with mock.patch.object(isa, "disassembler", return_value="fake-objdump"), \
                     mock.patch.object(subprocess, "run", return_value=fake_ok), \
@@ -304,20 +301,15 @@ class TestCheckIsaIsolation(unittest.TestCase):
 
 
 class TestCMakeInvariants(unittest.TestCase):
-    def test_cmake_ordering_and_windows_settings(self):
+    def test_cmake_ordering_and_labels(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertLess(cmake.index("find_package(Python3 COMPONENTS Interpreter QUIET)"),
                         cmake.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
-        self.assertIn(".venv/Scripts/python.exe", cmake)
         self.assertIn('BASALT_BENCH_BUILD_TYPE="$<CONFIG>"', cmake)
         # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label.
         raw_add_tests = re.findall(r"^\s*add_test\((.*)\)$", cmake, re.M)
         self.assertEqual(len(raw_add_tests), 2)  # _basalt_labelled_test(${ARGN}) and model_layering (labelled cpu)
         self.assertIn("NAME model_layering", raw_add_tests[1])
-
-        vision = (ROOT / "tools" / "vision" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn("/Zc:__cplusplus", vision)
-        self.assertIn("/Zc:preprocessor", vision)
 
 
 if __name__ == "__main__":

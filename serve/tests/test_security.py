@@ -5,7 +5,6 @@ import contextlib
 import http.client
 import io
 import json
-import os
 import socket
 import sys
 import tempfile
@@ -433,7 +432,7 @@ class ServerBind(unittest.TestCase):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok", max_context=4096), tok,
                       ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
-        self.assertEqual(Server.allow_reuse_address, os.name != "nt")
+        self.assertTrue(Server.allow_reuse_address)
         first = Server(("127.0.0.1", 0), make_handler(svc))
         port = first.server_address[1]
         try:

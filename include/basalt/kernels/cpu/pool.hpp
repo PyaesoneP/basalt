@@ -110,7 +110,7 @@ public:
     /// tasks of its own group's range first and then the others', so what a group read into its L3 before the batch
     /// (warming the same ranges between batches) is read from there. A down task whose expert's gate/up rows are not done
     /// runs gate/up tasks of any group meanwhile, so no group waits on another group's unclaimed work. False, with
-    /// nothing changed, unless 2..kMaxGroups groups and at least as many workers (and on Windows).
+    /// nothing changed, unless 2..kMaxGroups groups and at least as many workers.
     bool split_by_groups(const std::vector<std::vector<int>>& groups);
     static constexpr int kMaxGroups = 4;
     int groups() const { return n_groups_; }

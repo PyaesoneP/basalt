@@ -31,7 +31,7 @@ inline bool any_integrated_device() {
 ///
 /// cudaMemcpy from pageable host memory may return once the bytes are staged, before they reach the device (the runtime's
 /// documentation says so). On a discrete card nothing in the engine has been seen to notice. On the integrated GPU it
-/// does, on Windows and on Linux alike: a pageable copy of a table, then a kernel launched on a non-blocking stream,
+/// does: a pageable copy of a table, then a kernel launched on a non-blocking stream,
 /// then a copy of one word of that table on the same stream, then that stream synchronized, leaves the OLD word in
 /// some 190 of 200 tries - the first copy lands after the last. Synchronizing the default stream after the pageable
 /// copy makes it land (0 of 200); so does a copy through a stream of its own. A discrete card takes cudaMemcpy alone,

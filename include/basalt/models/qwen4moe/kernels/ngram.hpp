@@ -124,8 +124,8 @@ struct PleIoOptions {
     uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
     /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
-    /// the prompt or token path. Needs RAM for the full table. Locked through the platform helper (`mlock` on
-    /// Linux, the working-set minimum plus `VirtualLock` on Windows); `locked()` reports the outcome.
+    /// the prompt or token path. Needs RAM for the full table. Locked with `mlock` through the platform helper;
+    /// `locked()` reports the outcome.
     bool lock = false;
     /// Direct mode: keep the SSD awake while rows are asked for - one page of the table
     /// after this long without a read (0 = off), until `keepalive_window_s` after the last request for rows

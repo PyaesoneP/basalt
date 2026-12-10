@@ -12,11 +12,7 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-#include <io.h>
-#else
 #include <fcntl.h>
-#endif
 
 namespace {
 
@@ -37,12 +33,8 @@ bool contains(const std::vector<int>& fds, int fd) {
 }
 
 bool closed_fd(int fd) {
-#if defined(_WIN32)
-    return _get_osfhandle(fd) == -1;
-#else
     errno = 0;
     return ::fcntl(fd, F_GETFD) == -1 && errno == EBADF;
-#endif
 }
 
 }  // namespace

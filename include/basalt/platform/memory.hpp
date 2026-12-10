@@ -1,8 +1,7 @@
 // include/basalt/platform/memory.hpp - keep a large host region resident.
 //
 // An unlocked expert arena is trimmed under memory pressure, which makes the CPU pool's speed vary between
-// runs. With the n-gram table out of RAM there is headroom to lock it: mlock on Linux, the process working-set
-// minimum plus VirtualLock on Windows.
+// runs. With the n-gram table out of RAM there is headroom to lock it with mlock.
 #pragma once
 
 #include <cstdint>
@@ -34,25 +33,23 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 /// The matching release for `alloc_aligned`. A null is fine.
 void free_aligned(void* p);
 
-/// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
-/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
+/// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
 void advise_hugepages(void* p, uint64_t bytes);
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
-/// view. False when the OS refused or the range leaves the view. Windows takes the pages out of the process's working
-/// set (they then wait on the standby list as available memory) and does not report a refusal: it is a hint there.
+/// view. False when the OS refused or the range leaves the view.
 bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint64_t bytes);
 
 /// What backs a host region from `alloc_region`.
 enum class RegionBacking { LargePages, NormalPages };
 
-/// A host region of `bytes` for a large arena, with the best page size the OS gives it: 2 MiB huge pages (hugetlb on
-/// Linux, large pages on Windows) first, then ordinary pages the OS is asked to back with huge ones where it can.
+/// A host region of `bytes` for a large arena, with the best page size the OS gives it: 2 MiB huge pages (hugetlb)
+/// first, then ordinary pages the OS is asked to back with huge ones where it can.
 /// `got` says which, and `note` says what was done or why the better one was refused, for the startup print. The
-/// bytes are zero-filled and committed (Windows) or demand-faulted (Linux). A non-empty `shared_file` instead maps one
+/// bytes are demand-faulted. A non-empty `shared_file` instead maps one
 /// file whose first 4 KiB identify the pack (`shared_hash`, which must not be 0) and whose remaining bytes are the
-/// region - Linux only, meant for tmpfs; elsewhere it fails with a note. `mapping_base` and `mapping_bytes` are what
+/// region, meant for tmpfs. `mapping_base` and `mapping_bytes` are what
 /// `free_region` releases: the region itself, or the file mapping that its header precedes; both are 0 when nothing
 /// was allocated. nullptr on failure.
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,
@@ -68,13 +65,8 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
 
 // Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
 // without registering the same pages on every adapter; other platforms keep their existing allocation path.
-#if defined(_WIN32)
-inline constexpr bool kBoundHostRegistration = true;
-inline constexpr bool kPreferHostVmm = true;
-#else
 inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
-#endif
 uint64_t system_page_size();
 inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }
 
@@ -150,17 +142,6 @@ void stop_memory_watchdog();
 /// Whether an available-RAM reading of `avail` is below `floor` (a reading of 0, unknown, is not).
 inline bool ram_below_floor(uint64_t avail, uint64_t floor) { return avail > 0 && avail < floor; }
 
-/// Whether the guard gives the mapped view back now.  `avail` is the reading, `after` the reading right after the last
-/// give-back (0 = none yet) and `since_ms` the time since it.  Within `lead` of `floor`, the first give-back is due at
-/// once; later ones need the cooldown over and the reading down by `refill` since `after`, i.e. the view has been
-/// read in again.  A reading that stays low with nothing refilling therefore causes no repeated give-backs.
-inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t after, uint64_t since_ms,
-                        uint64_t refill = 256ull << 20, uint64_t cooldown_ms = 250) {
-    if (!ram_below_floor(avail, floor + lead)) return false;
-    if (after == 0) return true;
-    return since_ms >= cooldown_ms && avail + refill <= after;
-}
-
 /// The guard's judgement of the RAM while serving. `Low`: below its floor, where the engine sheds what it can spare and
 /// a request waits a while before it starts. `Critical`: where a running request stops.
 enum class RamLevel { Ok, Low, Critical };
@@ -198,7 +179,7 @@ struct MemoryStalls {
     double some = 0.0;   ///< time some task waited on memory
     double full = 0.0;   ///< time every runnable task waited on memory
 };
-/// The stall reading now (Linux: /proc/pressure/memory; none on Windows).
+/// The stall reading now (/proc/pressure/memory).
 MemoryStalls memory_stalls();
 /// The `some` and `full` lines' avg10 of a pressure file's text; `known` false when either is missing.
 MemoryStalls parse_memory_stalls(const std::string& text);
@@ -256,13 +237,6 @@ uint64_t ram_guard_drops();
 void ram_guard_pause(bool paused);
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
-/// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
-/// reads again; see reclaim_due for when it gives back again.
-/// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts
-/// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
-/// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
-void ram_guard_reclaim_view(const void* base, uint64_t bytes);
-
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`
 /// bytes of RAM available.  The file tier passes only the expert bytes it really reads from the file (the experts
@@ -273,8 +247,6 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
     return room >= read_bytes;
 }
 
-/// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
-bool read_ahead_enabled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.
 /// A hint, never an error: the system skips what it will not prefetch and says nothing about it, and without the
 /// hint the pages still arrive - one fault at a time, where they are touched.  The range is asked for in 128 KiB
@@ -284,10 +256,7 @@ void advise_willneed(const void* p, uint64_t bytes);
 /// separate ask per range serializes them; batching the ranges keeps the storage queue full. A hint, never an
 /// error, and only a mapped view is reached this way.
 void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n);
-/// The same for [offset, offset + bytes) of an open descriptor.  Linux asks its page cache.  Windows asks nothing:
-/// the cache manager takes no range hint for a handle, and a read through a descriptor is a cached read unless the
-/// caller opted out of that cache - which already reads ahead around a sequential reader.  Bytes reached only
-/// through a descriptor are therefore warmed as they are read, not ahead of it.
+/// The same for [offset, offset + bytes) of an open descriptor, asked of the page cache.
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
 
 }  // namespace basalt::platform

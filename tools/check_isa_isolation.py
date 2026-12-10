@@ -3,8 +3,7 @@
 
 Two things run without a CPU check: any object that is not a dedicated AVX-512 kernel file, and the
 static initializers of every object (they run before main). So the check fails on an AVX-512
-instruction (EVEX prefix) in either of those. A function that tests MSVC's `__isa_available` before
-its vector loop is already guarded by the compiler and passes. Usage: check_isa_isolation.py BUILD_DIR [--list]
+instruction (EVEX prefix) in either of those. Usage: check_isa_isolation.py BUILD_DIR [--list]
 """
 import pathlib
 import re
@@ -14,17 +13,15 @@ import sys
 
 # Objects built with AVX-512 flags on purpose; their kernels are reached through a run-time CPU check.
 AVX512_OBJECTS = ("iq_avx512", "nvfp4_avx512", "ggml_dots_avx512", "gemm_cpu_avx512", "src/kernels/cpu/expert.cpp")
-# Multi-config MSVC generators place src/kernels/cpu/expert.cpp at kernels_cpu.dir/<Config>/expert.obj.
-MSVC_EXPERT_OBJ = re.compile(r"(?:^|/)kernels_cpu\.dir/(?:[^/]+/)?expert\.obj$")
 # EVEX-encoded instructions start with byte 0x62 in 64-bit mode, whatever registers they name.
 # A long instruction wraps onto continuation lines that carry no mnemonic, so the mnemonic is required.
 EVEX = re.compile(r"^\s*[0-9a-f]+:[\t ]+62 [0-9a-f ]*\t\s*[a-z]")
-STATIC_INIT = re.compile(r"^\?\?__E|^_GLOBAL__sub_I_|^__cxx_global_var_init|^_GLOBAL__I_")
+STATIC_INIT = re.compile(r"^_GLOBAL__sub_I_|^__cxx_global_var_init|^_GLOBAL__I_")
 
 
 def is_dedicated_avx512(obj):
     posix = obj.as_posix()
-    return any(k in posix for k in AVX512_OBJECTS) or bool(MSVC_EXPERT_OBJ.search(posix))
+    return any(k in posix for k in AVX512_OBJECTS)
 
 
 def disassembler():
@@ -32,8 +29,7 @@ def disassembler():
         path = shutil.which(name)
         if path:
             return path
-    win = pathlib.Path("C:/Program Files/LLVM/bin/llvm-objdump.exe")
-    return str(win) if win.exists() else sys.exit("no objdump found")
+    sys.exit("no objdump found")
 
 
 def scan(tool, obj):
@@ -44,16 +40,13 @@ def scan(tool, obj):
     out = res.stdout
     sym = None
     found = {}
-    guarded = set()
     for line in out.splitlines():
         m = re.match(r"[0-9a-f]+ <(.+)>:", line)
         if m:
             sym = m.group(1)
-        elif sym and "__isa_available" in line:
-            guarded.add(sym)
         elif sym and EVEX.match(line):
             found.setdefault(sym, [0, line.strip()])[0] += 1
-    return {k: v for k, v in found.items() if k not in guarded}
+    return found
 
 
 def main(argv=None):
@@ -66,7 +59,7 @@ def main(argv=None):
     if not build.is_dir():
         print(f"build directory not found: {build}", file=sys.stderr)
         return 1
-    objs = sorted(list(build.rglob("*.o")) + list(build.rglob("*.obj")))
+    objs = sorted(build.rglob("*.o"))
     if not objs:
         print(f"no object files found under {build}", file=sys.stderr)
         return 1

@@ -83,11 +83,6 @@ class DeathNote(unittest.TestCase):
         self.assertNotIn("somebody else", got)
         self.assertIn("exited (code 1)", got)
 
-    def test_windows_ntstatus_crash_code_is_decoded(self):
-        got = note("basalt crash: error: EXCEPTION_ACCESS_VIOLATION (0xC0000005) in decode (17)\n", 0xC0000005)
-        self.assertIn("crashed (0xC0000005 STATUS_ACCESS_VIOLATION)", got)
-        self.assertIn("EXCEPTION_ACCESS_VIOLATION", got)
-
     def test_multiline_stall_report_is_preserved(self):
         log = (
             "basalt serve: error: stall report (at layer 18, stuck 60 s)\n"
@@ -95,8 +90,8 @@ class DeathNote(unittest.TestCase):
             "  memory: 4096 MiB resident, 0 MiB in swap\n"
             "basalt serve: info: trailing unrelated line\n"
         )
-        got = note(log, 0xC0000409)
-        self.assertIn("STATUS_STACK_BUFFER_OVERRUN", got)
+        got = note(log, -6)
+        self.assertIn("SIGABRT", got)
         self.assertIn("pool: 0 waiting", got)
         self.assertIn("memory: 4096 MiB resident", got)
 
@@ -107,7 +102,7 @@ class DeathNote(unittest.TestCase):
             log_path = "/tmp/fake-engine.log"
             restarted = False
             def alive(self): return self.restarted
-            def death_note(self): return "the engine crashed (0xC0000005 STATUS_ACCESS_VIOLATION), last error in its log: boom"
+            def death_note(self): return "the engine was killed by SIGSEGV, last error in its log: boom"
             def restart(self, tries=None): self.restarted = True
 
         svc = Service.__new__(Service)
@@ -124,7 +119,7 @@ class DeathNote(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             svc._ensure_loaded()
         out = buf.getvalue()
-        self.assertIn("STATUS_ACCESS_VIOLATION", out)
+        self.assertIn("SIGSEGV", out)
         self.assertIn("/tmp/fake-engine.log", out)
         self.assertIn("restarting it", out)
 

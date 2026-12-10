@@ -1,18 +1,12 @@
 // tests/platform/path_utf8_test.cpp - a path the engine carries as UTF-8 reaches the OS as those same bytes, and the
 // bytes the OS names come back as UTF-8. CPU only, no model: one temp directory and a few files.
 //
-// What is being proven is the seam, not the file system: `fopen` and `_open` read a path in the machine's ANSI code
-// page on Windows, so an accent or a CJK name survives at one call site and is replaced by "?" at another. Every
-// open here goes through `basalt::platform`, which converts to UTF-16 on Windows and hands the bytes to the OS on
-// Linux, so the same assertion holds on both.
+// What is being proven is the seam, not the file system: every open here goes through `basalt::platform`, which hands
+// the bytes to the OS as they are.
 //
 // The second case (`--name`) is about the other half: the path a user typed. This program runs itself as a child
 // with the fixture name as one argument, and the child checks that the bytes it was given are the bytes the program
-// was compiled with. Windows decodes argv with the process's ANSI code page, which only becomes UTF-8 when the image
-// carries the application manifest (src/platform/basalt.exe.manifest), so this case fails in a build without it.
-// The fixture directory itself is made through `std::filesystem`, whose narrow strings the C++ library also reads
-// with the process code page: without the manifest that directory and the one the seam asks for are two different
-// places, so the cases above fail too, which is the point of the test.
+// was compiled with.
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
@@ -178,12 +172,7 @@ int long_path_case() {
     std::printf("path_utf8 %-56s %zu chars\n", "path length", file.size());
     check(wrote && read_file(file, bytes), "a path past 260 chars opens");
     // The tree's own paths are long, so the removal walks it through the prefixed form of its root.
-#if defined(_WIN32)
-    const std::wstring abs = std::filesystem::absolute(basalt::platform::to_wide(base)).make_preferred().wstring();
-    const std::filesystem::path root(L"\\\\?\\" + abs);
-#else
     const std::filesystem::path root(base);
-#endif
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     check(!ec && !std::filesystem::exists(root, ec), "the directory past 260 chars is removed");
