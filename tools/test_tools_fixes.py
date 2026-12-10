@@ -302,10 +302,13 @@ class TestCheckIsaIsolation(unittest.TestCase):
 
 class TestCMakeInvariants(unittest.TestCase):
     def test_cmake_ordering_and_labels(self):
-        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertLess(cmake.index("find_package(Python3 COMPONENTS Interpreter QUIET)"),
-                        cmake.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
-        self.assertIn('BASALT_BENCH_BUILD_TYPE="$<CONFIG>"', cmake)
+        tests = (ROOT / "tests/tests.cmake").read_text(encoding="utf-8")
+        self.assertLess(tests.index("find_package(Python3 COMPONENTS Interpreter QUIET)"),
+                        tests.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
+        self.assertIn('BASALT_BENCH_BUILD_TYPE="$<CONFIG>"', (ROOT / "src/program/program.cmake").read_text(encoding="utf-8"))
+        files = [ROOT / "CMakeLists.txt"] + sorted(ROOT.glob("cmake/*.cmake")) + sorted(ROOT.glob("src/**/*.cmake")) + \
+            sorted(ROOT.glob("tests/**/*.cmake"))
+        cmake = "\n".join(f.read_text(encoding="utf-8") for f in files)
         # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label.
         raw_add_tests = re.findall(r"^\s*add_test\((.*)\)$", cmake, re.M)
         self.assertEqual(len(raw_add_tests), 2)  # _basalt_labelled_test(${ARGN}) and model_layering (labelled cpu)

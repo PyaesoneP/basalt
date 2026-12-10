@@ -1,4 +1,100 @@
-# QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
+# qwen4exp: Qwen3.8-Flash-Next and Qwen4-35B-A3B (packs that name themselves qwen4exp or qwen4moe). Included from
+# CMakeLists.txt when BASALT_MODELS has it; its tests are in tests/models/qwen4exp/tests.cmake.
+
+
+
+if(PEER_ADA)
+  set_source_files_properties(
+    src/models/qwen4exp/kernels/dec_moe.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
+endif()
+
+# Match the pinned llama.cpp CUDA arithmetic contract for these kernels.
+set_source_files_properties(
+    src/models/qwen4exp/kernels/native_gr_norm.cu
+    src/models/qwen4exp/kernels/native_moe.cu
+    src/models/qwen4exp/kernels/native_gdn.cu
+    src/models/qwen4exp/kernels/native_gr_postops.cu
+    src/models/qwen4exp/kernels/native_router.cu
+    src/models/qwen4exp/kernels/native_gdn_preprocess.cu
+    src/models/qwen4exp/kernels/native_qsa.cu
+    src/models/qwen4exp/kernels/native_rope.cu
+    src/models/qwen4exp/kernels/native_ple_postops.cu
+    src/models/qwen4exp/kernels/native_qsa_indexer.cu
+    src/models/qwen4exp/kernels/qsa_dec_fused.cu
+    src/models/qwen4exp/kernels/q5k_head.cu
+    src/models/qwen4exp/kernels/q6k_head.cu
+    src/models/qwen4exp/kernels/q80_proxy.cu
+    src/models/qwen4exp/kernels/q80_vhead.cu
+    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+
+add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
+  src/models/qwen4exp/load/engine_local.cpp
+  src/models/qwen4exp/load/peers.cpp
+  src/models/qwen4exp/load/split.cpp
+  src/models/qwen4exp/serve/probe_peer.cpp
+  src/models/qwen4exp/load/helpers.cpp
+  src/models/qwen4exp/load/model.cpp
+  src/models/qwen4exp/load/layer_plan.cpp
+  src/models/qwen4exp/load/weights.cpp
+  src/models/qwen4exp/load/vision.cpp
+  src/models/qwen4exp/load/sessions.cpp
+  src/models/qwen4exp/load/sources.cpp
+  src/models/qwen4exp/load/cache_size.cpp
+  src/models/qwen4exp/load/cache_fill.cpp
+  src/models/qwen4exp/load/token_path.cpp
+  src/models/qwen4exp/load/resident_plan.cpp
+  src/models/qwen4exp/load/resident_load.cpp
+  src/models/qwen4exp/load/prompt_split.cpp
+  src/models/qwen4exp/load/dispatch.cpp
+  src/models/qwen4exp/load/prefill.cpp
+  src/models/qwen4exp/load/decode.cpp
+  src/models/qwen4exp/serve/batch.cpp
+  src/models/qwen4exp/serve/qfn_commands.cpp
+  src/models/qwen4exp/serve/qfn_restore.cpp
+  src/models/qwen4exp/serve/qfn_image.cpp
+  src/models/qwen4exp/serve/qfn_prompt.cpp
+  src/models/qwen4exp/serve/qfn_finish.cpp
+  src/models/qwen4exp/serve/conversation.cpp
+  src/models/qwen4exp/serve/kv.cpp
+  src/models/qwen4exp/serve/loans.cpp
+  src/models/qwen4exp/serve/loan_moves.cpp
+  src/models/qwen4exp/serve/memory.cpp
+  src/models/qwen4exp/serve/prompt.cpp
+  src/models/qwen4exp/serve/prompt_read.cpp
+  src/models/qwen4exp/serve/prompt_split.cpp
+  src/models/qwen4exp/serve/prompt_windows.cpp
+  src/models/qwen4exp/serve/qfn_decode.cpp
+  src/models/qwen4exp/serve/slot_session.cpp
+  src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/tier_profile.cpp
+  src/models/qwen4exp/serve/tiers.cpp
+  src/models/qwen4exp/serve/verify.cpp
+  src/models/qwen4exp/serve/vision.cpp
+  src/models/qwen4exp/measure/gpu_modes.cpp
+  src/models/qwen4exp/measure/dump_set.cpp
+  src/models/qwen4exp/cli/options.cpp
+  src/models/qwen4exp/cli/control_vectors.cpp
+  src/models/qwen4exp/cli/report.cpp
+  src/models/qwen4exp/load/qfn_run.cpp)
+target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories})
+target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
+
+add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
+target_link_libraries(basalt-plan PRIVATE plan)
+
+add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
+
+target_link_libraries(basalt-device PRIVATE core)
+
+add_executable(basalt-load src/models/qwen4exp/plan/load_main.cpp)
+target_link_libraries(basalt-load PRIVATE core kernels)
+
 
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
@@ -136,3 +232,16 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+
+target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
+
+target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share)
+# the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
+# the fused prompt experts: on the MMQ device code, with its flags
+add_library(model_qwen4exp_moe_fused STATIC src/models/qwen4exp/prefill/moe_fused.cu src/models/qwen4exp/prefill/moe_fused_iq.cu)
+target_include_directories(model_qwen4exp_moe_fused PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(model_qwen4exp_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
+
+  target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)
