@@ -18,3 +18,7 @@ __pycache__/
 # engine copies shipped beside the source tree (bin-qwen4exp/, bin-qwen4moe/) and the usage totals the engine writes (mode 0600)
 /bin-*/
 basalt_config.totals*.json
+
+# config snapshots and ctest output
+*.bak-*
+/Testing/
