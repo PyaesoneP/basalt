@@ -35,6 +35,9 @@ int main() {
     };
 #ifdef BASALT_MODEL_QWEN4EXP
     expect("qwen4exp", true);
+    // the Qwen4-35B-A3B pack names its architecture qwen4moe: the same adapter, under a second name
+    check(model::find_adapter("qwen4moe") == model::find_adapter("qwen4exp"), "qwen4moe runs on the qwen4exp adapter");
+    ++built;
 #else
     expect("qwen4exp", false);
 #endif

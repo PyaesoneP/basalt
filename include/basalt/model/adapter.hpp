@@ -190,6 +190,8 @@ public:
     virtual ~ModelAdapter() = default;
     /// Architecture name: the pack `meta.arch` and the GGUF `general.architecture`.
     virtual const char* arch() const = 0;
+    /// Other architecture names whose packs this adapter also runs (a family whose converters name its packs apart).
+    virtual std::vector<std::string> other_archs() const { return {}; }
     /// Refuses a file that is not this model; empty string when it is.
     virtual std::string validate(const GgufFile& meta) const = 0;
     /// Geometry from the file's metadata.

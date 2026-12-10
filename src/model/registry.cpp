@@ -16,8 +16,13 @@ std::unique_ptr<program::CommonOptions> ModelAdapter::make_options() const {
 int ModelAdapter::planned_spec(const program::CommonOptions& o) const { return o.spec >= 2 ? o.spec : 0; }
 
 namespace {
-std::map<std::string, std::unique_ptr<ModelAdapter>>& table() {
-    static std::map<std::string, std::unique_ptr<ModelAdapter>> t;
+// every adapter, and each architecture name it runs
+std::vector<std::unique_ptr<ModelAdapter>>& owned() {
+    static std::vector<std::unique_ptr<ModelAdapter>> v;
+    return v;
+}
+std::map<std::string, const ModelAdapter*>& table() {
+    static std::map<std::string, const ModelAdapter*> t;
     return t;
 }
 
@@ -37,13 +42,14 @@ bool contains(const std::vector<std::string>& v, const std::string& s) { return 
 }  // namespace
 
 void register_adapter(std::unique_ptr<ModelAdapter> a) {
-    const std::string name = a->arch();
-    table()[name] = std::move(a);
+    table()[a->arch()] = a.get();
+    for (const std::string& name : a->other_archs()) table()[name] = a.get();
+    owned().push_back(std::move(a));
 }
 
 const ModelAdapter* find_adapter(const std::string& arch) {
     const auto it = table().find(arch);
-    return it == table().end() ? nullptr : it->second.get();
+    return it == table().end() ? nullptr : it->second;
 }
 
 std::vector<std::string> adapter_names() {

@@ -16,11 +16,11 @@
 namespace basalt::models::qwen4exp {
 namespace {
 
-constexpr const char* kPrefix = "qwen4exp.";
-
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return "qwen4exp"; }
+    // the Qwen4-35B-A3B pack's converter (checkpoint_qwen4moe.py) names its architecture qwen4moe
+    std::vector<std::string> other_archs() const override { return {"qwen4moe"}; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -39,7 +39,11 @@ public:
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
     int quality_window() const override { return 0; }
 
-    const char* model_name(const core::Json&) const override { return "Qwen3.8-Flash-Next"; }
+    const char* model_name(const core::Json& kv) const override {
+        std::string why;
+        const int s = shape_of_meta(kv, why);
+        return kShapes[s < 0 ? kFlashShape : s].name;
+    }
 
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};

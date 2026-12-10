@@ -8,6 +8,7 @@
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
 
@@ -26,6 +27,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
+        // the pack's widths pick the shape every kernel and planner below runs on (shape.hpp), before any of them sizes
+        try {
+            const basalt::GgufFile pack_meta(o.model);
+            std::string why;
+            if (!select_shape(pack_meta, why)) return fatal_start_error(o.model + ": " + why);
+        } catch (const std::exception& e) {
+            return fatal_start_error(o.model + ": " + e.what());
+        }
         if (srcs.dense.empty() || srcs.dense_index.empty() || (srcs.experts.empty() && srcs.experts_idx.empty()) ||
             srcs.experts_layout.empty() || srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");

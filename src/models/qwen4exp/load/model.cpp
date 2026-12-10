@@ -2,6 +2,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -14,7 +15,7 @@ int model(Context& context) {
 
     basalt::core::LoadProgress::planning();
     basalt::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
-    int64_t K = 10;
+    int64_t K = models::qwen4exp::active_shape().k;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -26,9 +27,10 @@ int model(Context& context) {
             // everything else in the geometry is unchanged
             try {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
-                keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
+                const std::string arch = meta_arch(model_gguf);   // the pack's own key prefix
+                if (const basalt::MetaValue* v = meta_get(model_gguf, arch, "expert_count")) g.n_expert = (int64_t) v->u;
+                if (const basalt::MetaValue* v = meta_get(model_gguf, arch, "expert_used_count")) K = (int64_t) v->u;
+                keys = basalt::model::rope_keys(model_gguf, arch);
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
                              o.model.c_str(), e.what());
