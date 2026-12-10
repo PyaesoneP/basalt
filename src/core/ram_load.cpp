@@ -1,6 +1,5 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
-#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -16,45 +15,6 @@
 #include <utility>
 
 namespace basalt::core {
-
-bool host_pin_budget(uint64_t& limit, std::string& why) {
-    if constexpr (!platform::kBoundHostRegistration) return platform::pin_budget(limit, why);
-    limit = 0;
-    why.clear();
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    std::vector<cudaDeviceProp> props((size_t) count);
-    std::vector<bool> valid((size_t) count, false);
-    for (int d = 0; d < count; ++d) {
-        if (cudaGetDeviceProperties(&props[(size_t) d], d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-        uint64_t unused = 0;
-        std::string note;
-        const auto& prop = props[(size_t) d];
-        if (!platform::pin_budget(unused, note, prop.luid, prop.luidDeviceNodeMask)) continue;
-        valid[(size_t) d] = true;
-        // Create mapping consumers before registering portable pages, without changing the caller's device.
-        const cudaError_t initialized = cudaInitDevice(d, 0, 0);
-        if (initialized != cudaSuccess) {
-            why = "CUDA" + std::to_string(d) + " context initialization refused: " + cudaGetErrorString(initialized);
-            (void) cudaGetLastError();
-            return true;
-        }
-    }
-    bool known = false;
-    for (int d = 0; d < count; ++d) {
-        if (!valid[(size_t) d]) continue;
-        const auto& prop = props[(size_t) d];
-        uint64_t allowance = 0;
-        std::string note;
-        if (!platform::pin_budget(allowance, note, prop.luid, prop.luidDeviceNodeMask, count > 1)) continue;
-        if (!known || allowance < limit) {
-            limit = allowance;
-            why = "CUDA" + std::to_string(d) + " " + note;
-        }
-        known = true;
-    }
-    return known;
-}
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
     std::vector<uint64_t> cuts{0};
@@ -79,17 +39,9 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 
 namespace {
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device) {
     RamPin p;
     if (device) *device = nullptr;
-    uint64_t allowance = 0;
-    const bool known = host_pin_budget(allowance, p.cap_why);
-    if (known) remaining = std::min(remaining, allowance);
-    if (remaining < bytes) {
-        p.capped = true;
-        p.cap = remaining;
-        p.refused = "over the pin budget";
-    }
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
         void* at = (uint8_t*) base + off;
@@ -112,7 +64,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         return false;
     };
     const uint8_t* alias = nullptr;
-    if (bytes && !p.capped && register_range(0, bytes, alias)) {
+    if (bytes && register_range(0, bytes, alias)) {
         p.registered_bytes = bytes;
         if (device) *device = alias;
     } else if (bytes && bounds.size() >= 2) {
@@ -120,8 +72,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         const uint64_t page = platform::system_page_size();
         for (size_t i = 0; i + 1 < bounds.size(); ++i) {
             const uint64_t off = bounds[i], end = bounds[i + 1];
-            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
-                (p.capped && end > p.cap)) break;
+            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page) break;
             alias = nullptr;
             if (!register_range(off, end - off, alias)) break;
             p.slice_starts.push_back(off);
@@ -132,7 +83,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         if (device && !p.slice_devices.empty()) *device = p.slice_devices.front();
         if (p.registered_bytes == bytes) p.refused.clear();
     }
-    if (!bytes) p.refused = "over the pin budget";
+    if (!bytes) p.refused = "nothing to register";
     if (p.registered_bytes < lock_bytes) {
         p.lock_off = p.registered_bytes;
         const auto lr = platform::lock_resident((uint8_t*) base + p.lock_off, lock_bytes - p.lock_off);
@@ -145,7 +96,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
 
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device) {
-    if (platform::kBoundHostRegistration || bounds.size() >= 2)
+    if (bounds.size() >= 2)
         return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
     RamPin p;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
@@ -156,7 +107,7 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         p.lock_note = lr.note;
     };
     if (register_bytes == 0) {
-        p.refused = "over the pin budget";
+        p.refused = "nothing to register";
         lock_rest(0);
         return p;
     }
@@ -182,7 +133,6 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
 }
 
 void unpin_ram(void* base, const RamPin& p) {
-    if (p.allocation_backed) return;
     if (p.locked_bytes > 0) platform::unlock_resident((uint8_t*) base + p.lock_off, p.locked_bytes);
     if (p.sliced) {
         for (uint64_t off : p.slice_starts) (void) cudaHostUnregister((uint8_t*) base + off);
@@ -213,85 +163,47 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     data_ = std::exchange(other.data_, nullptr);
     bytes_ = std::exchange(other.bytes_, 0);
     capacity_ = std::exchange(other.capacity_, 0);
-    allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin) {
+bool RamAllocation::allocate(uint64_t bytes) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
-    if constexpr (platform::kPreferHostVmm) {
-        if (pin) data_ = vmm::alloc_host(bytes, capacity_);
-        allocation_pinned_ = data_ != nullptr;
-    }
-    if (!data_) {
-        data_ = alloc_ram(bytes);
-        if (data_) capacity_ = ram_padded(bytes);
-    }
+    data_ = alloc_ram(bytes);
     if (!data_) return false;
+    capacity_ = ram_padded(bytes);
     bytes_ = bytes;
     return true;
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) vmm::free_host(data_, capacity_);
-    else platform::free_aligned(data_);
+    platform::free_aligned(data_);
     data_ = nullptr;
     bytes_ = capacity_ = 0;
-    allocation_pinned_ = false;
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device) {
     if (device) *device = nullptr;
     if (!allocation.data()) return {};
-    if (allocation.allocation_pinned()) {
-        RamPin p;
-        p.registered_bytes = allocation.capacity();
-        p.allocation_backed = true;
-        if (device) *device = allocation.data();
-        return p;
-    }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
 
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {
-    std::vector<uint8_t*> ordinary;
+    std::vector<uint8_t*> spans;
     std::vector<uint64_t> bytes;
-    bool has_ordinary = false;
     for (const auto& a : allocations) {
-        ordinary.push_back(a.allocation_pinned() ? nullptr : a.data());
+        spans.push_back(a.data());
         bytes.push_back(a.bytes());
-        has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
-    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
-    for (size_t i = 0; i < allocations.size(); ++i)
-        if (allocations[i].allocation_pinned()) pins[i] = pin_ram(allocations[i], {}, mapped);
-    return pins;
+    return pin_ram_spans(spans, bytes, mapped);
 }
 
 std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped) {
-    uint64_t budget = 0, total = 0;
-    std::string why;
-    for (uint64_t b : bytes) total += ram_padded(b);
-    const bool limited = (platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why))
-                         && budget < total;
     std::vector<RamPin> pins(spans.size());
-    uint64_t pinned = 0;
-    for (size_t i = 0; i < spans.size(); ++i) {
-        if (spans[i] == nullptr) continue;
-        const uint64_t padded = ram_padded(bytes[i]);
-        const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
-        if constexpr (platform::kBoundHostRegistration) {
-            // DXGI usage can lag registration. Also charge each span against the initial allowance.
-            const uint64_t remaining = limited ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
-            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
-        } else {
-            pins[i] = pin_ram(spans[i], room ? padded : 0, bytes[i], {}, mapped);
-        }
-        pinned += pins[i].registered_bytes;
-    }
+    for (size_t i = 0; i < spans.size(); ++i)
+        if (spans[i] != nullptr) pins[i] = pin_ram(spans[i], ram_padded(bytes[i]), bytes[i], {}, mapped);
     return pins;
 }
 

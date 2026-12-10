@@ -62,10 +62,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             slice_bytes = 1;   // sliced; the uniform constructor records the size
             slice_starts = p.slice_starts;
             registered_slices = p.slices;
-            char gib[32];
-            std::snprintf(gib, sizeof gib, "%.1f", (double) p.cap / (double) (1ull << 30));
             note = "cudaHostRegister of the whole arena FAILED (" + p.refused + "); " +
-                   (p.capped ? "slices capped at " + std::string(gib) + " GiB (" + p.cap_why + "); " : std::string()) +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
             if (registered_bytes < bytes) note = p.lock_note + "; " + note;
@@ -81,7 +78,7 @@ PinnedArena::~PinnedArena() {
         if (locked_bytes) basalt::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
             for (uint64_t off : slice_starts) cudaHostUnregister((uint8_t*) base + off);
-        } else if (!platform::kBoundHostRegistration || registered_bytes > 0) {
+        } else {
             cudaHostUnregister(base);
         }
         basalt::platform::free_region(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);

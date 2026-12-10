@@ -610,8 +610,7 @@ void FileExpertSource::close() {
     stage_layer_ = -1;
     stage_gen_ = 0;
     if (complement_arena_ != nullptr) {
-        if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
-        else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
+        if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
         else {
             if (complement_partial_) unregister_complement();
             if (complement_locked_ > 0)
@@ -1631,7 +1630,7 @@ bool FileExpertSource::plan_cache_complement(
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
-            // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
+            // registered after the read
             if (allocation.allocate(bytes)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;
@@ -1664,7 +1663,7 @@ bool FileExpertSource::plan_cache_complement(
             }
         }
     std::vector<uint64_t> bounds;   // where a registration the driver refuses whole may be cut: blob starts
-    if (register_arena && !allocation.allocation_pinned()) {
+    if (register_arena) {
         std::vector<uint64_t> starts;
         for (uint64_t off : offsets) if (off != kNoComplement) starts.push_back(off);
         uint64_t at = spare_at;
@@ -1752,27 +1751,21 @@ void FileExpertSource::pin_landed_complement() {
     const auto reg_t0 = std::chrono::steady_clock::now();
     if (pc.register_arena) {
         RamPin rp = pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
-        if (rp.allocation_backed) {
-            partial_pin = bytes;
-            note = "CUDA-pinned through host VMM";
+        partial_pin = std::min(bytes, rp.registered_bytes);
+        lock_off = rp.lock_off;
+        locked = rp.locked_bytes;
+        slice_at = std::move(rp.slice_starts);
+        slice_dev = std::move(rp.slice_devices);
+        if (rp.sliced) {
+            note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " + std::to_string(slice_at.size()) +
+                   " ranges";
+            if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
+        } else if (device != nullptr) {
+            note = "page-locked and mapped";
         } else {
-            partial_pin = std::min(bytes, rp.registered_bytes);
-            lock_off = rp.lock_off;
-            locked = rp.locked_bytes;
-            slice_at = std::move(rp.slice_starts);
-            slice_dev = std::move(rp.slice_devices);
-            if (rp.sliced || rp.capped) {
-                note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
-                       std::to_string(slice_at.size()) + " ranges";
-                if (rp.capped) note += "; " + rp.cap_why;
-                if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
-            } else if (device != nullptr) {
-                note = "page-locked and mapped";
-            } else {
-                note = "page-locking refused (" + rp.refused + ")";
-            }
-            if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+            note = "page-locking refused (" + rp.refused + ")";
         }
+        if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
     } else {
         // no memory the driver could register: the copy is locked in the working set instead
         const basalt::platform::LockResult lr = basalt::platform::lock_resident((uint8_t*) arena, bytes);
@@ -1793,14 +1786,12 @@ void FileExpertSource::pin_landed_complement() {
 
 uint64_t FileExpertSource::pin_pending() const {
     const PendingComplement& pc = pending_complement_;
-    return pc.pin_after_reads && pc.register_arena && !complement_allocation_.allocation_pinned()
-               ? complement_allocation_.capacity() : 0;
+    return pc.pin_after_reads && pc.register_arena ? complement_allocation_.capacity() : 0;
 }
 
 void FileExpertSource::release_complement() {
     if (complement_arena_ == nullptr) return;
-    if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
-    else if (pending_complement_.pinned_ok) (void) cudaFreeHost(complement_arena_);
+    if (pending_complement_.pinned_ok) (void) cudaFreeHost(complement_arena_);
     else {
         if (complement_pin_limit_ > 0) {   // registered after the reads
             if (complement_slice_at_.empty()) (void) cudaHostUnregister(complement_arena_);
@@ -2381,7 +2372,6 @@ void FileExpertSource::repin_join() {
 
 // Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE.
 void FileExpertSource::unregister_complement() {
-    if (complement_allocation_.allocation_pinned()) return;
     if (unpinned_ || complement_arena_ == nullptr) return;
     if (pin_units_.size() >= 2 && pin_state_) {
         for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
@@ -2395,10 +2385,6 @@ void FileExpertSource::unregister_complement() {
 }
 
 bool FileExpertSource::unpin_complement(std::string& err) {
-    if (complement_allocation_.allocation_pinned()) {
-        err = "host VMM keeps the expert RAM pinned";
-        return false;
-    }
     if (unpinned_) return true;
     if (!complement_ready_ || complement_arena_ == nullptr || !complement_partial_ ||
         complement_pin_limit_ != complement_bytes_ || complement_device_ == nullptr ||

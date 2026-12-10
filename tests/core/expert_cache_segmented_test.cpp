@@ -74,7 +74,7 @@ int main() {
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
         const size_t freed = free_vram() - before;
-        if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (WDDM rounds a little)
+        if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (it rounds a little)
             std::fprintf(stderr, "freed %zu bytes\n", freed);
             return fail("VRAM not given back");
         }

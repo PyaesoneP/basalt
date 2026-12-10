@@ -1,6 +1,5 @@
 // Registration ownership, independent mapped aliases and host endpoints on every visible card.
 #include "basalt/core/ram_load.hpp"
-#include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
@@ -51,27 +50,10 @@ int main() {
     uint8_t a[64]{}, b[64]{};
     require(ram_pin_alias({0, 32}, {a, b}, 40) == b + 8, "second slice reused the first alias");
     require(ram_pin_alias({0, 32}, {a}, 40) == nullptr, "incomplete alias table accepted");
-    require(pin_reserve(0) == (1ull << 30) && pin_reserve(100ull << 30) == (5ull << 30), "budget reserve");
 
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return 77;
     ck(cudaSetDevice(0));
-    uint64_t allowance = 0;
-    std::string why;
-    const bool known = host_pin_budget(allowance, why);
-    int current = -1;
-    ck(cudaGetDevice(&current));
-    require(current == 0, "budget probe changed the current card");
-    std::printf("portable allowance: %s %llu MiB %s\n", known ? "known" : "driver",
-                (unsigned long long) (allowance >> 20), why.c_str());
-    if (cards > 1) {
-        ck(cudaSetDevice(1));
-        (void) host_pin_budget(allowance, why);
-        ck(cudaGetDevice(&current));
-        require(current == 1, "budget probe switched away from the helper card");
-        ck(cudaSetDevice(0));
-    }
-
     constexpr uint64_t chunk = 2ull << 20;
     auto* host = alloc_ram(3 * chunk);
     require(host != nullptr, "allocate registration fixture");
@@ -114,13 +96,11 @@ int main() {
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.
     std::vector<RamAllocation> allocations(2);
     require(allocations[0].allocate(chunk + 1), "allocate shared expert span");
-    require(allocations[1].allocate(chunk + 1, false), "allocate ordinary fallback span");
-    require(!allocations[1].allocation_pinned(), "pageable allocation became allocation-pinned");
+    require(allocations[1].allocate(chunk + 1), "allocate a second span");
     for (auto& span : allocations) std::memset(span.data(), 0x71, (size_t) span.bytes());
     auto pins = pin_ram_spans(allocations, false);
     for (size_t i = 0; i < allocations.size(); ++i) {
         require(pins[i].registered_bytes >= allocations[i].bytes(), "shared pin did not cover its span");
-        require(pins[i].allocation_backed == allocations[i].allocation_pinned(), "wrong pin ownership");
         roundtrip(allocations[i].data(), (size_t) allocations[i].bytes(), cards);
         unpin_ram(allocations[i].data(), pins[i]);
     }
@@ -145,38 +125,6 @@ int main() {
     allocations.clear();
     ck(cudaGetLastError());
 
-    if constexpr (kPreferHostVmm) {
-        const bool host_vmm = vmm::host_granularity() > 0;
-        if (!host_vmm) std::printf("host VMM unavailable; ordinary registration tested\n");
-        if (host_vmm) {
-            // One expert can straddle the boundary between two physical backing allocations.
-            constexpr uint64_t boundary = 2ull << 30;
-            RamAllocation spanning;
-            require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
-            std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
-            roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
-            int32_t* gpu = nullptr;
-            ck(cudaMalloc(&gpu, 128));
-            const auto* src = spanning.data() + boundary - 64;
-            basalt::kernels::copy_i32_from_mapped(gpu, (const int32_t*) src, 32, nullptr);
-            int32_t back[32]{};
-            ck(cudaMemcpy(back, gpu, sizeof back, cudaMemcpyDeviceToHost));
-            require(std::memcmp(back, src, sizeof back) == 0, "GPU read across physical backing boundary");
-            ck(cudaFree(gpu));
-        }
-        for (int i = 0; host_vmm && i < 3; ++i) {
-            uint64_t mapped = 0;
-            uint8_t* p = vmm::alloc_host(chunk + 1, mapped);
-            require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "host mapping extent");
-            std::memset(p, 0xa7, chunk + 1);
-            std::printf("host VMM roundtrip %d\n", i);
-            roundtrip(p, chunk + 1, cards);
-            vmm::free_host(p, mapped);
-        }
-        uint64_t mapped = 99;
-        require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");
-        require(vmm::alloc_host(~uint64_t(0), mapped) == nullptr && mapped == 0, "host mapping overflow");
-    }
     ck(cudaGetLastError());
     std::printf("PASS: host registration and endpoints on %d cards\n", cards);
 }
