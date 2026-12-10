@@ -42,8 +42,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
         else if (a == "--diag-gpu-same") o.diag_gpu_same = true;
-        else if (a == "--image") o.images.push_back(next("--image"));
-        else if (a == "--image-at") o.image_at.push_back(std::atoll(next("--image-at")));
         else if (a == "--image-pad-id") { o.image_pad_id = std::atoll(next("--image-pad-id")); o.image_pad_given = true; }
         else if (a == "--greedy") o.greedy = true;
         else if (a == "--seed") {
