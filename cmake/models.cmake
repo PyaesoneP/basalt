@@ -3,7 +3,7 @@
 # `if(BASALT_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(BASALT_BUILTIN_MODELS qwen4exp qwen4moe)
+set(BASALT_BUILTIN_MODELS qwen4exp)   # qwen4exp also runs packs that name themselves qwen4moe (Qwen4-35B-A3B)
 
 # BASALT_MODELS is required, with no default: a configure that leaves it out stops and says how to set it. "all" follows
 # BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The cache keeps the word, not the list: a list

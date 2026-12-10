@@ -1,6 +1,6 @@
 // tests/kernels/fp8moe_parity.cu - the routed experts of a decode window (moe_decode_gpu) against a double-precision
-// reference. Random experts at the 35B shape and the Flash-Next shape. With a path argument, the 35B shape runs on the
-// checkpoint's own experts (written by scripts/extract_layer0_experts.py).
+// reference. Random experts at the 35B shape and the Flash-Next shape. With a path argument, the 35B shape runs instead on
+// the first 16 expert blobs of that file (the blob layout: codes, then the fp32 scale grids), such as a checkpoint's own.
 #include "basalt/kernels/fp8block.hpp"
 
 #include <cuda_runtime.h>

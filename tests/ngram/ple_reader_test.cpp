@@ -8,11 +8,7 @@
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/model_file.hpp"
-#if defined(BASALT_PLE_QWEN4MOE)
-#include "basalt/models/qwen4moe/kernels/ngram.hpp"
-#else
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#endif
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/direct_file.hpp"
 
@@ -530,7 +526,6 @@ int warm_rows_check(const std::string& dir) {
     return g_fail ? 1 : 0;
 }
 
-#if defined(BASALT_PLE_QWEN4MOE)
 // PleTable::prefetch_batch (a window's tokens as one reader request) on the synthetic table: gather_batch of the
 // window returns the mapped table's values whether the ring was empty, started with the window's tokens (prefetched
 // one by one, as drafted), held other tokens, held more tokens than the window, or the window is longer than the
@@ -664,9 +659,16 @@ int window_prefetch_check(const std::string& dir) {
 // batch whose rows land in every segment - so a wrong bucket, offset or straddle handling shows as a float
 // mismatch rather than as plausible data.
 int fp8_table_check(const std::string& dir) {
+    // at the A3B shape's width, the one an FP8 table comes in; the shape before is restored on return
+    namespace q4 = basalt::models::qwen4exp;
+    struct ShapeGuard {
+        int was = q4::active_shape_index_ref();
+        ~ShapeGuard() { q4::active_shape_index_ref() = was; }
+    } shape_guard;
+    q4::active_shape_index_ref() = q4::kA3bShape;
     const int fail0 = g_fail;
     std::mt19937 rng(11);
-    constexpr uint32_t rb = (uint32_t) k::ple_row_bytes_fp8();   // 128
+    const uint32_t rb = (uint32_t) k::ple_row_bytes_fp8();   // 128
     struct Seg { uint64_t rows, off, size; std::string path; };
     std::vector<Seg> segs = {
         { 5000, 1984, 0, dir + "/ple_fp8_selftest_a.bin" },   // the real index's first segment offset
@@ -790,7 +792,6 @@ int fp8_table_check(const std::string& dir) {
     std::printf("PleTable::open_fp8 readers: %s\n", g_fail != fail0 ? "FAILED" : "OK");
     return g_fail != fail0 ? 1 : 0;
 }
-#endif
 
 }  // namespace
 
@@ -828,12 +829,8 @@ int main(int argc, char** argv) {
         const int q5_1 = q5_1_decode_check();
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
-        int window = 0;
-        int fp8 = 0;
-#if defined(BASALT_PLE_QWEN4MOE)
-        window = window_prefetch_check(dir);
-        fp8 = fp8_table_check(dir);
-#endif
+        const int window = window_prefetch_check(dir);
+        const int fp8 = fp8_table_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
                : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm
                : window != 0 ? window : fp8;

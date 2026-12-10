@@ -6,13 +6,10 @@
 // wider batch (700 rows, rows 0..511 unchanged) because a prompt chunk can be wider than one window.
 //
 // Geometries are the models' dense prompt products: ssm_out / attn_output 2560 x 6144, attn_k / attn_v 512 x 2560,
-// attn_gate 6144 x 2560 and the shared expert's gate/up 640 x 2560, on random FP16 and BF16 weights and activations.
+// attn_gate 6144 x 2560 and the shared expert's gate/up 640 x 2560 (Flash-Next), and the A3B shape's 2048 x 4096,
+// 4096 x 2048 and 512 x 2048, on random FP16 and BF16 weights and activations.
 // Exit 77 without a CUDA device.
-#if defined(BASALT_WIDTH_QWEN4MOE)
-#include "basalt/models/qwen4moe/prefill/gemm.hpp"
-#else
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -145,6 +142,7 @@ int main(int argc, char** argv) {
 
     const Geometry geometries[] = {
         {2560, 6144, "ssm_out"}, {2560, 2560, "attn_kv"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},
+        {2048, 4096, "ssm_out a3b"}, {4096, 2048, "attn_gate a3b"}, {512, 2048, "shared_ff a3b"},
     };
     basalt::prefill::Gemm gemm;
     std::string err;

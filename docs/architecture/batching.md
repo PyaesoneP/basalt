@@ -130,7 +130,7 @@ whose pool already grows with its conversation and lends the rest of the card to
 
 Every model batches through the shared driver and the shared rounds: no separate batching path.
 
-- **Qwen3.8-Flash-Next and Qwen4-35B-A3B** (`src/models/qwen4exp`, `src/models/qwen4moe`) keep their own serving runtime (prompt split, elastic KV arena, peer
+- **Qwen3.8-Flash-Next and Qwen4-35B-A3B** (`src/models/qwen4exp`) keep their own serving runtime (prompt split, elastic KV arena, peer
   expert tier, conversation cache); its slots batch through the shared rounds and driver (see Retrofits).
 
 ## Retrofits

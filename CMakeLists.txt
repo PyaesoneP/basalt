@@ -152,60 +152,6 @@ if(BUILD_TESTING)
 endif()
 endif()
 
-if(BASALT_MODEL_QWEN4MOE)
-add_library(model_qwen4moe STATIC src/models/qwen4moe/adapter.cpp src/models/qwen4moe/flags.cpp
-  src/models/qwen4moe/load/engine_local.cpp
-  src/models/qwen4moe/load/peers.cpp
-  src/models/qwen4moe/load/split.cpp
-  src/models/qwen4moe/serve/probe_peer.cpp
-  src/models/qwen4moe/load/helpers.cpp
-  src/models/qwen4moe/load/model.cpp
-  src/models/qwen4moe/load/layer_plan.cpp
-  src/models/qwen4moe/load/weights.cpp
-  src/models/qwen4moe/load/vision.cpp
-  src/models/qwen4moe/load/sessions.cpp
-  src/models/qwen4moe/load/sources.cpp
-  src/models/qwen4moe/load/cache_size.cpp
-  src/models/qwen4moe/load/cache_fill.cpp
-  src/models/qwen4moe/load/token_path.cpp
-  src/models/qwen4moe/load/resident_plan.cpp
-  src/models/qwen4moe/load/resident_load.cpp
-  src/models/qwen4moe/load/prompt_split.cpp
-  src/models/qwen4moe/load/dispatch.cpp
-  src/models/qwen4moe/load/prefill.cpp
-  src/models/qwen4moe/load/decode.cpp
-  src/models/qwen4moe/serve/batch.cpp
-  src/models/qwen4moe/serve/qfn_commands.cpp
-  src/models/qwen4moe/serve/qfn_restore.cpp
-  src/models/qwen4moe/serve/qfn_image.cpp
-  src/models/qwen4moe/serve/qfn_prompt.cpp
-  src/models/qwen4moe/serve/qfn_finish.cpp
-  src/models/qwen4moe/serve/conversation.cpp
-  src/models/qwen4moe/serve/kv.cpp
-  src/models/qwen4moe/serve/loans.cpp
-  src/models/qwen4moe/serve/loan_moves.cpp
-  src/models/qwen4moe/serve/memory.cpp
-  src/models/qwen4moe/serve/prompt.cpp
-  src/models/qwen4moe/serve/prompt_read.cpp
-  src/models/qwen4moe/serve/prompt_split.cpp
-  src/models/qwen4moe/serve/prompt_windows.cpp
-  src/models/qwen4moe/serve/qfn_decode.cpp
-  src/models/qwen4moe/serve/slot_session.cpp
-  src/models/qwen4moe/serve/slots.cpp
-  src/models/qwen4moe/serve/tier_profile.cpp
-  src/models/qwen4moe/serve/tiers.cpp
-  src/models/qwen4moe/serve/verify.cpp
-  src/models/qwen4moe/serve/vision.cpp
-  src/models/qwen4moe/measure/gpu_modes.cpp
-  src/models/qwen4moe/measure/dump_set.cpp
-  src/models/qwen4moe/cli/options.cpp
-  src/models/qwen4moe/cli/control_vectors.cpp
-  src/models/qwen4moe/cli/report.cpp
-  src/models/qwen4moe/load/qfn_run.cpp)
-target_include_directories(model_qwen4moe PRIVATE ${_gpu_include_directories})
-target_include_directories(model_qwen4moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_qwen4moe PUBLIC model tokenizer serve_shared model_qwen4moe_engine engine_session grammar model_qwen4moe_prefill spec ${_gpu_runtime_target})
-endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp)
@@ -432,25 +378,6 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-if(BASALT_MODEL_QWEN4MOE)
-set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
-    src/models/qwen4moe/kernels/native_gr_norm.cu
-    src/models/qwen4moe/kernels/native_moe.cu
-    src/models/qwen4moe/kernels/native_gdn.cu
-    src/models/qwen4moe/kernels/native_gr_postops.cu
-    src/models/qwen4moe/kernels/native_router.cu
-    src/models/qwen4moe/kernels/native_gdn_preprocess.cu
-    src/models/qwen4moe/kernels/native_qsa.cu
-    src/models/qwen4moe/kernels/native_rope.cu
-    src/models/qwen4moe/kernels/native_ple_postops.cu
-    src/models/qwen4moe/kernels/native_qsa_indexer.cu
-    src/models/qwen4moe/kernels/qsa_dec_fused.cu
-    src/models/qwen4moe/kernels/q5k_head.cu
-    src/models/qwen4moe/kernels/q6k_head.cu
-    src/models/qwen4moe/kernels/q80_proxy.cu
-    src/models/qwen4moe/kernels/q80_vhead.cu
-    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-endif()
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
@@ -463,9 +390,6 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
-endif()
-if(BASALT_MODEL_QWEN4MOE)
-include(src/models/qwen4moe/qwen4moe.cmake)
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
@@ -679,9 +603,6 @@ basalt_ship_to_bin(basalt-bench)
 add_subdirectory(tools/vision)
 if(BASALT_MODEL_QWEN4EXP)
 target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
-endif()
-if(BASALT_MODEL_QWEN4MOE)
-target_link_libraries(model_qwen4moe PUBLIC vision_cuda)
 endif()
 target_link_libraries(serve_shared PUBLIC vision_core)
 if(BUILD_TESTING)
@@ -1458,14 +1379,6 @@ target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 endif()
-if(BASALT_MODEL_QWEN4MOE)
-# the same selftest against qwen4moe's table and its batched window prefetch
-add_executable(ple_reader_qwen4moe_test tests/ngram/ple_reader_test.cpp)
-target_compile_definitions(ple_reader_qwen4moe_test PRIVATE BASALT_PLE_QWEN4MOE)
-target_include_directories(ple_reader_qwen4moe_test PRIVATE ${_gpu_include_directories})
-target_link_libraries(ple_reader_qwen4moe_test PRIVATE model_qwen4moe_kernels kernels kernels_cpu core ${_gpu_runtime_target})
-basalt_gpu_test(NAME ple_reader_qwen4moe_selftest COMMAND ple_reader_qwen4moe_test --selftest)
-endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
@@ -1629,16 +1542,6 @@ target_compile_options(model_qwen4exp_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUD
 target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 endif()
-if(BASALT_MODEL_QWEN4MOE)
-target_link_libraries(model_qwen4moe_prefill PUBLIC mmq peer_share)
-# the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
-# the fused prompt experts: on the MMQ device code, with its flags
-add_library(model_qwen4moe_moe_fused STATIC src/models/qwen4moe/prefill/moe_fused.cu src/models/qwen4moe/prefill/moe_fused_iq.cu)
-target_include_directories(model_qwen4moe_moe_fused PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(model_qwen4moe_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
-target_link_libraries(model_qwen4moe_moe_fused PUBLIC mmq ${_gpu_runtime_target})
-target_link_libraries(model_qwen4moe_prefill PUBLIC model_qwen4moe_moe_fused)
-endif()
 # the prompt experts' NVFP4 products (the codes convert with sm_120a instructions)
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
@@ -1647,18 +1550,8 @@ target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)
 endif()
-if(BASALT_MODEL_QWEN4MOE)
-  target_link_libraries(model_qwen4moe_prefill PUBLIC prefill_fp4)
-endif()
 if(BUILD_TESTING)
   # a token's dense prompt product at its full window width against the same rows in narrower and wider batches
-  if(BASALT_MODEL_QWEN4MOE)
-  add_executable(prefill_width_qwen4moe_test tests/cuda/prefill_width_test.cpp)
-  target_compile_definitions(prefill_width_qwen4moe_test PRIVATE BASALT_WIDTH_QWEN4MOE)
-  target_link_libraries(prefill_width_qwen4moe_test PRIVATE model_qwen4moe_prefill ${_gpu_runtime_target})
-  basalt_gpu_test(NAME prefill_width_qwen4moe_test COMMAND prefill_width_qwen4moe_test)
-  set_tests_properties(prefill_width_qwen4moe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_width_qwen4exp_test tests/cuda/prefill_width_test.cpp)
   target_link_libraries(prefill_width_qwen4exp_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -1762,6 +1655,13 @@ if(BUILD_TESTING)
   add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+  # the FP8 block-128 kernels (the A3B pack's experts) against a double-precision reference, at both shapes
+  add_executable(fp8block_parity tests/kernels/fp8block_parity.cu)
+  target_link_libraries(fp8block_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fp8block_parity COMMAND fp8block_parity)
+  add_executable(fp8moe_parity tests/kernels/fp8moe_parity.cu)
+  target_link_libraries(fp8moe_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fp8moe_parity COMMAND fp8moe_parity)
   add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
   target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})

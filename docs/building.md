@@ -23,12 +23,11 @@ CUDA sources, its kernels and its tests are skipped.
 
 | Model | Id |
 | --- | --- |
-| Qwen3.8-Flash-Next | `qwen4exp` |
-| Qwen4-35B-A3B | `qwen4moe` |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B | `qwen4exp` (it also runs the A3B packs, whose architecture id is `qwen4moe`) |
 
 ```sh
-cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only
-cmake -S . -B build "-DBASALT_MODELS=qwen4exp;qwen4moe"       # a list; quote the semicolon
+cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # the Qwen4 family
+cmake -S . -B build -DBASALT_MODELS=all                       # every model
 ```
 
 An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails
