@@ -121,9 +121,7 @@ int main() {
         std::ofstream(d.path / "n.basalt") << std::string(70000, 'x');
         check(!bad.open((d.path / "n.basalt").string(), e2), "a file without the magic is refused");
         const std::string v1 = write_model(d.path / "v1.basalt", {{"meta", meta}}, false, 1);
-        check(!bad.open(v1, e2) && e2.find("version 1") != std::string::npos &&
-                  e2.find("tools/migrations/basalt_v1_to_v2.py") != std::string::npos,
-              "a version 1 file is refused with the migration's name: " + e2);
+        check(!bad.open(v1, e2) && e2.find("version 1") != std::string::npos, "a version 1 file is refused: " + e2);
     }
 
     std::printf("2. meta and the GGUF view\n");

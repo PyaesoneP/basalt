@@ -20,8 +20,7 @@
 # because the venv's own scripts name it absolutely.
 #
 # Mounts:
-#   /data    basalt_config.json (v2; tools/migrations/config_v1_to_v2.py converts
-#            an older file) and, since HOME is pinned there, the server's folder
+#   /data    basalt_config.json (v2) and, since HOME is pinned there, the server's folder
 #            per model under ~/.cache/basalt: its engine log and, when the
 #            conversation disk tier is on, that tier
 #   /models  the .basalt model files

@@ -62,7 +62,7 @@ jobs:
             case "$f" in
               tools/tokenizer.py|tools/iq_fixture.py)
                 native=true; shared_native=true; continue ;;   # CPU tests run these
-              serve/*|tools/*.py|tools/convert/*|tools/migrations/*|tools/quality_suite/*|requirements*.txt|*.md|docs/*) continue ;;
+              serve/*|tools/*.py|tools/convert/*|tools/quality_suite/*|requirements*.txt|*.md|docs/*) continue ;;
             esac
             native=true
             owner=""
@@ -111,8 +111,6 @@ jobs:
         run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_tools_fixes.py tools/test_iq_fixture.py tools/quality_suite/test_score.py -q
       - name: Converter tests
         run: python -m unittest discover -s tools/convert -p "test_*.py"
-      - name: Migration tests
-        run: python -m unittest discover -s tools/migrations -p "test_*.py"
 
   build-test:
     needs: changes
