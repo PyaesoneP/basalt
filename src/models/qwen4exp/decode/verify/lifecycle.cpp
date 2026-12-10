@@ -10,6 +10,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
@@ -149,7 +150,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
+    if (!basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != basalt::models::qwen4exp::active_shape().k || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -248,7 +249,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * basalt::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        // the native experts' activations: Q8_1 rows, or float rows for an FP8 layer (T * N floats), whichever is larger
+        nat_xq_ = b.take<uint8_t>(std::max<uint64_t>((uint64_t) T * (N / 32) * 36, (uint64_t) T * N * sizeof(float)));
         nat_xf_ = b.take<float>(T * (uint64_t) N);
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),

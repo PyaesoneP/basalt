@@ -1,4 +1,7 @@
-// basalt/models/qwen4exp/geometry.hpp - Flash-Next's expert widths and its blob's layout.
+// basalt/models/qwen4exp/geometry.hpp - Flash-Next's expert widths and its 2-bit expert blob's layout.
+//
+// These are compile-time constants of the Q2 blob, which only Flash-Next packs carry.  Code that runs for every pack
+// reads the active shape's widths instead (shape.hpp, or ModelGeometry).
 #pragma once
 
 #include "basalt/kernels/cpu/expert.hpp"
