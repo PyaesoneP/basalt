@@ -466,7 +466,7 @@ of an FFmpeg build are under the GPL.
 Project Maya (https://github.com/mw00/project-maya) - the EXL3 kernel family
 ================================================================================
 
-src/kernels/vendor/exl3 (exl3.cu, exl3_legacy.cu, exl3_cpu.cpp, exl3_launch.h)
+src/kernels/vendor/exl3 (exl3.cu, exl3_cpu.cpp, exl3_launch.h)
 and include/basalt/kernels/vendor/exl3 (exl3.hpp, exl3_cpu.hpp) are Project
 Maya's EXL3 kernels (release v1.1.17, commit 8d9a9b5d), ported into Basalt
 with namespace and path adjustments and the HIP / Metal branches dropped;
