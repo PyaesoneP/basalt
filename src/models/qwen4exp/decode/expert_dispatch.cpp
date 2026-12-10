@@ -5,6 +5,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -184,13 +185,11 @@ void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
 
-    using namespace basalt::kernels::cpu;
-    // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
-    // produce a wrong answer - it produces a walk off the end of the blob into the next expert's bytes, which
-    // is finite and plausible.  Refuse, name the number, and let the driver report it.
-    if (n_embd != H) {
+    // Clause 3: a mismatched width does not produce a wrong answer - it produces a walk off the end of a row into the
+    // next one's values, which is finite and plausible.  Refuse, name the number, and let the driver report it.
+    if (n_embd != basalt::models::qwen4exp::active_shape().embd) {
         d.failed = true;
-        d.fail = "the expert kernel is compiled for a 2560-wide activation";
+        d.fail = "the activation is not the model's width";
         d.fail_layer = d.layers;
         return;
     }
@@ -211,6 +210,8 @@ static_assert(basalt::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify wi
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace basalt::kernels::cpu;
+    // the rows' width: the active shape's (geometry.hpp's H is Flash-Next's Q2 blob only)
+    const int64_t H = basalt::models::qwen4exp::active_shape().embd;
     if (d.failed) return;
     if (n_tok < 1 || n_tok > MAXT) {
         d.failed = true;
@@ -559,7 +560,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.fail = "the hit path has no fp32 activation scales";
             return;
         }
-        basalt::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, basalt::kernels::cpu::H,
+        basalt::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, basalt::models::qwen4exp::active_shape().embd,
                                               cs);
         basalt::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);

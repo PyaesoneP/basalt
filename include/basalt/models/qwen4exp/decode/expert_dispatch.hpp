@@ -5,6 +5,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include <memory>
 #include <vector>
 
@@ -33,7 +34,7 @@ struct ExpertDispatch {
     std::shared_ptr<AheadWorker> ahead_worker;   ///< the predictor's thread, started at the first layer
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
-    int64_t n_expert = basalt::kernels::cpu::NE;
+    int64_t n_expert = basalt::models::qwen4exp::active_shape().ne;
 
     /// Counters, for the driver to report rather than for control flow.
     int64_t layers = 0;
