@@ -22,11 +22,7 @@ PROMPTS = ("conv", "struct", "prose")
 
 
 def default_fixtures(model: str) -> Path:
-    base = ROOT / "data" / "bench"
-    low = Path(model).name.lower()
-    if "inkling" in low and (base / "inkling2" / "conv.ids").is_file():
-        return base / "inkling2"
-    return base
+    return ROOT / "data" / "bench"
 
 
 def fixture_ids(fixtures: Path, name: str) -> str:

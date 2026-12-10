@@ -77,8 +77,7 @@ def blocks(name: str, rows: int, cols: int, seed: int, scale: float = 1.0):
     `scale` is the fp16 block scale that `repair_scales` pins in. 1.0 is what the dequantization fixtures want,
     but it is not a sane *weight*: the sub-scales and indices stay random, so a repaired block dequantizes to an
     RMS of tens (IQ2_XXS 53, IQ3_XXS 137, IQ4_XS 1258 measured). A caller that writes these into a model it will
-    run has to scale them down with it - the expert tensors in the glm5next fixture do, or every block's FFN sums
-    them out of any useful range."""
+    run has to scale them down with it, or every block's FFN sums them out of any useful range."""
     n = rows * cols
     rng = np.random.RandomState((seed, hash(name) & 0xFFFF) if False else (seed, KERNEL_IDS[name]))
     if name == "Q2_0":                                 # ggufq has no type 42
