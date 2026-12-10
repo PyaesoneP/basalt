@@ -38,11 +38,6 @@ int main() {
 #else
     expect("qwen4exp", false);
 #endif
-#ifdef BASALT_MODEL_QWEN35
-    expect("qwen35", true);
-#else
-    expect("qwen35", false);
-#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     // the flags as the command line gives them, through the model's own parser and finish_flags
     const auto lossy_of = [](const model::ModelAdapter& a, std::vector<std::string> words) {
@@ -68,15 +63,6 @@ int main() {
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
-    }
-    if (const model::ModelAdapter* d = model::find_adapter("qwen35")) {
-        const auto o = d->make_options();
-        std::vector<std::string> words = {"basalt", "--route-prior"};
-        std::vector<char*> argv;
-        for (auto& w : words) argv.push_back(w.data());
-        int i = 1, code = 0;
-        model::FlagArgs args((int) argv.size(), argv.data(), i);
-        check(!d->parse_flag(argv[1], args, *o, code), "a dense model does not take the routing flags");
     }
     return failures ? 1 : 0;
 }
