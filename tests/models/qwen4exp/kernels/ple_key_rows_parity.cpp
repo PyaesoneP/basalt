@@ -58,7 +58,7 @@ uint16_t f_half(float f) { return __half_as_ushort(__float2half(f)); }
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    constexpr int N = k::NG_N_EMBD, H = k::NG_HC, D = k::NG_HC_DIM, HS = k::NG_HIST * k::NG_HC_DIM, MT = 8;
+    const int N = k::ng_n_embd(), H = k::NG_HC, D = k::ng_hc_dim(), HS = k::NG_HIST * k::ng_hc_dim(), MT = 8;
     std::mt19937 rng(196);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto randv = [&](size_t n, float sc, float off) { std::vector<float> v(n); for (auto& x : v) x = off + sc * nd(rng); return v; };

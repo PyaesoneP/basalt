@@ -328,7 +328,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.forget_slots();
     m.ple_emb = o.take<float>(T * N, ok);
-    m.ple_norm = o.take<float>((size_t) basalt::kernels::NG_HC_DIM, ok);
+    m.ple_norm = o.take<float>((size_t) basalt::kernels::ng_hc_dim(), ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -403,7 +403,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     }
     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
-    f((size_t) basalt::kernels::NG_HC_DIM);
+    f((size_t) basalt::kernels::ng_hc_dim());
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;

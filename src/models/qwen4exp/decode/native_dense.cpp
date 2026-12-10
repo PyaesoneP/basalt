@@ -317,7 +317,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        // A pack whose projections are all BF16 (the dense pool) has no native matrix to place: nothing to publish.
+        if (pending.empty()) return true;
         if (into == nullptr) {
             Loader loader;
             std::string upload_err;

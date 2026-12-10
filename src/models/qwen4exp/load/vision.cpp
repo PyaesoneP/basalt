@@ -18,7 +18,7 @@ int vision(Context& context) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     basalt::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) basalt::kernels::ng_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     {
@@ -41,8 +41,11 @@ int vision(Context& context) {
             // An EXL3 pack's n-gram table lives in the checkpoint's safetensors, not in the `gguf` section: the
             // `ngram.idx` section names the file, its rows' offset and the head bias (PleTable::open_exl3).
             std::vector<uint8_t> idx;
-            if (!basalt::core::read_range(context.srcs->ngram_idx, idx, err) ||
-                !ple_table.open_exl3(std::string(idx.begin(), idx.end()), "ngram.idx", err, pio)) {
+            if (!basalt::core::read_range(context.srcs->ngram_idx, idx, err)) return fatal_start_error(err);
+            const std::string text(idx.begin(), idx.end());
+            // an FP8 table (a qwen4exp pack) names its shards' files; an EXL3 table names one file
+            const bool fp8 = text.rfind("basalt fp8 ngram v1", 0) == 0;
+            if (!(fp8 ? ple_table.open_fp8(text, "ngram.idx", err, pio) : ple_table.open_exl3(text, "ngram.idx", err, pio))) {
                 return fatal_start_error(err);
             }
         } else if (!ple_table.open(o.model, err, pio)) {
@@ -100,21 +103,22 @@ int vision(Context& context) {
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
-        // The conv1d kernel reads F16, so this cast is a claim about the stored form.  A tensor kept as F32 would hand
-        // the kernel the low halves of the f32 words: a plausible wrong layer-1 routing, not an error.  The converter
-        // narrows it (index kind 3); a file that was not converted that way is refused here.  BF16 (kind 4) has the
-        // same size and is not F16.
+        // The conv1d kernel reads the stored form, so the cast is a claim about it.  F16 (index kind 3, or verbatim) is
+        // read as is; BF16 (kind 4, a full-quality pack) was widened to F32 on the device at load (weights.cpp), exactly.
+        // A tensor kept as F32 would hand an F16 read the low halves of the f32 words - a plausible wrong layer-1
+        // routing, not an error - so anything else is refused here.
         const bool f16 = wc->kind == basalt::core::WeightKind::F16InF32 ||
                          (wc->kind == basalt::core::WeightKind::Verbatim && wc->code_bits == 0);
-        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
-            basalt::log::error("basalt generate", "blk.1.ple_conv1d.weight is not stored as F16 (index kind %d, "
-                                 "%llu B for %lld values); the PLE conv1d kernel reads F16 - convert the model again "
-                                 "with tools/convert/convert.py",
+        const bool bf16 = wc->kind == basalt::core::WeightKind::Bf16InF32;
+        if (!(f16 || bf16) || wc->bytes != (uint64_t) wc->elements * 2) {
+            basalt::log::error("basalt generate", "blk.1.ple_conv1d.weight is not stored as F16 or BF16 (index kind %d, "
+                                 "%llu B for %lld values) - convert the model again with tools/convert/convert.py",
                          (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
             return 1;
         }
-        ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        if (bf16) ss.ple.w.conv1d_f32 = (const float*) wc->data;
+        else ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
+        ss.ple.consts = ple_table.consts();   // the hash constants of the table that is open
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -122,7 +126,7 @@ int vision(Context& context) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::ng_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
             basalt::log::error("basalt generate", "the PLE buffers failed");
             return 1;

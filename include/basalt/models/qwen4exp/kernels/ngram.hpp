@@ -23,21 +23,27 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "basalt/models/qwen4exp/shape.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace basalt::kernels {
 
 // ---- geometry, every value confirmed against the artifact ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+// The widths follow the active shape (n_embd 2560 for Flash-Next, 2048 for A3B); arrays are sized for the widest.
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+inline int ng_n_embd() { return basalt::models::qwen4exp::active_shape().embd; }   // n_embd
+/// qwen4exp.embedding_length_per_layer_input: 16 heads of it make n_embd (160 for Flash-Next, 128 for A3B)
+inline int ple_head_dim() { return ng_n_embd() / PLE_N_HEADS; }
+inline int ng_hc_dim() { return NG_HC * ng_n_embd(); }                      // 10240 for Flash-Next
+inline constexpr int NG_N_EMBD_MAX = 2560;
+inline constexpr int PLE_HEAD_DIM_MAX = NG_N_EMBD_MAX / PLE_N_HEADS;     // 160
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
@@ -45,17 +51,20 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
-inline constexpr int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // 110: a Q5_0 row
-inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;       // 120: a Q5_1 row
-inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // 170: a Q8_0 row
-inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;                // 320: a BF16 row
+inline int ple_row_bytes() { return (ple_head_dim() / 32) * 18; }           // 90: an IQ4_NL row
+inline int ple_row_bytes_q5_0() { return (ple_head_dim() / 32) * 22; }      // 110: a Q5_0 row
+inline int ple_row_bytes_q5_1() { return (ple_head_dim() / 32) * 24; }      // 120: a Q5_1 row
+inline int ple_row_bytes_q8_0() { return (ple_head_dim() / 32) * 34; }      // 170: a Q8_0 row
+inline int ple_row_bytes_bf16() { return ple_head_dim() * 2; }              // 320: a BF16 row
 // EXL3 (turboderp's `exl3_ngram_trellis`, read in place from `ngram_embedding.safetensors` through the index
 // tools/exl3_pack.py ngram writes): an FP16 scale and a tail-biting trellis of 160 K-bit steps, K <= 8, so a row is at
 // most 2 + 160 bytes.  The values come from the mul1 codebook and the row's hash head adds its bias, which is why
 // `PleTable::decode` (not a format table) turns this row into floats.
-inline constexpr int PLE_ROW_BYTES_EXL3_MAX = 2 + PLE_HEAD_DIM;           // 162: an EXL3 n-gram row
-inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
+inline constexpr int PLE_ROW_BYTES_EXL3_MAX = 2 + PLE_HEAD_DIM_MAX;       // 162: an EXL3 n-gram row
+// FP8 (open_fp8): one E4M3 code per value, the table's BF16 weight_scale multiplies every value. The rows are read in
+// place from the checkpoint's shard tensors (the index names each run of shards in its file).
+inline int ple_row_bytes_fp8() { return ple_head_dim(); }                   // 128: an FP8 row
+inline constexpr int PLE_ROW_BYTES_MAX = PLE_HEAD_DIM_MAX * 2;            // the widest row: BF16 at Flash-Next's width
 
 /// The artifact's own hash constants, transcribed from the GGUF metadata:
 ///
@@ -149,6 +158,11 @@ public:
     bool collect(float* out2560, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
+    /// Non-blocking prefetch of a window's `n_tokens` tokens (16 rows each, token-major) as one reader request, so
+    /// that `gather_batch` of the same rows collects it. Tokens already at the front of the ring (prefetched one by
+    /// one) are not read again. Never waits for a read: when the ring holds other tokens, or the window is longer than
+    /// 64 tokens, it issues nothing and `gather_batch` reads the window itself.
+    void prefetch_batch(const uint32_t* rows, size_t n_tokens);
     void wait_prefetches();
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
@@ -184,6 +198,14 @@ public:
     /// tools/exl3_pack.py ngram writes it).  `source` names the text in error messages ("ngram.idx" or the index's
     /// path).  Direct reads only: the rows come through PleReader as any table's.
     bool open_exl3(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
+    /// Opens the FP8 n-gram table from its index text (`ngram.idx` of a qwen4exp pack, tools/convert/checkpoint_qwen4exp.py):
+    /// "basalt fp8 ngram v1", the row count, the scale, the hash vectors (mult, head_offsets, head_vocab_sizes) and one
+    /// `seg <rows> <offset> <size> <path>` line per run of shards in a file. In Direct mode (the default) each file gets
+    /// one PleReader and the rows arrive as 4 KiB page reads; a filesystem without unbuffered reads falls back to the
+    /// read-only mappings (`Mmap`, `--ple-io ram`), which serve the same rows.
+    bool open_fp8(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
+    /// The hash constants of the open table: the index's for an FP8 table, the artifact's otherwise.
+    PleConsts consts() const;
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
@@ -210,6 +232,11 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+    /// FP8 rows through the per-segment readers (open_fp8, unbuffered): the rows are bucketed by segment -
+    /// the segments are contiguous row ranges - each bucket goes out as one reader request, and the decoded
+    /// values land at their input position in `out` (ple_head_dim() floats per row).  False on an I/O error;
+    /// rows no segment holds decode to zeros.  Const: the readers are the table's I/O state.
+    bool fp8_gather(const uint32_t* rows, size_t n_rows, float* out, std::string& err) const;
 };
 
 

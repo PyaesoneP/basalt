@@ -55,7 +55,9 @@ std::vector<fixture::Kv> arch_keys() {
     return {fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", 48),
             fixture::u32("qwen4exp.embedding_length", 2560), fixture::u32("qwen4exp.expert_count", 512),
             fixture::u32("qwen4exp.expert_used_count", 10), fixture::u32("qwen4exp.attention.head_count", 24),
-            fixture::u32("qwen4exp.attention.head_count_kv", 2)};
+            fixture::u32("qwen4exp.attention.head_count_kv", 2), fixture::u32("qwen4exp.ssm.time_step_rank", 48),
+            fixture::u32("qwen4exp.expert_feed_forward_length", 640),
+            fixture::u32("qwen4exp.hyper_connection.low_rank", 320)};
 }
 
 // A shape-only quantized row (what the converter writes for a tensor the source tensors serve) and, with `bf16_key`,

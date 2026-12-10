@@ -22,7 +22,7 @@ namespace k = basalt::kernels;
 
 constexpr uint32_t kTypeQ5_1 = 7;              // the ggml type id this reader names "Q5_1"
 constexpr uint32_t kRows = 4096;               // 480 KB of rows: a small table with a real header
-constexpr int kBlocks = k::PLE_HEAD_DIM / 32;  // 5 Q5_1 blocks of 32 values
+const int kBlocks = k::ple_head_dim() / 32;  // 5 Q5_1 blocks of 32 values
 
 template <typename T>
 void put(std::vector<uint8_t>& b, T v) {
@@ -40,9 +40,9 @@ float half_value(uint16_t h) {
 // The logical row: the per-block scale and min and the 160 codes.  The oracle value of element i is
 // code[i] * d + m on these, so a byte-layout mistake in the writer or the reader shows as a mismatch.
 struct RowSpec {
-    uint16_t d[kBlocks];
-    uint16_t m[kBlocks];
-    int code[k::PLE_HEAD_DIM];
+    uint16_t d[k::PLE_HEAD_DIM_MAX / 32];
+    uint16_t m[k::PLE_HEAD_DIM_MAX / 32];
+    int code[k::PLE_HEAD_DIM_MAX];
 };
 
 RowSpec row_spec(uint32_t row) {
@@ -55,22 +55,22 @@ RowSpec row_spec(uint32_t row) {
         }
     };
     switch (row) {
-    case 0: fill_dm(one, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 0; break;          // all-zero codes
-    case 1: fill_dm(one, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 31; break;         // max codes
-    case 2: fill_dm(one, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = i & 31; break;      // every code once
-    case 3: fill_dm(one, one); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 0; break;             // m = +1
-    case 4: fill_dm(one, neg1); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 31; break;           // negative m
-    case 5: fill_dm(neg1, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 0; break;         // negative d
-    case 6: fill_dm(neg1, neg1); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = (i & 1) ? 31 : 0; break;  // d and m negative
-    case 7: fill_dm(0x0400, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 31; break;      // smallest normal d
-    case 8: fill_dm(0x2400, 0x2400); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = (i * 7) & 31; break;  // small d and m
-    case 9: fill_dm(one, 0x8000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = i % 32; break;     // m = -0
-    case 10: fill_dm(0x0000, one); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 31; break;        // d = 0: the value is m
-    case 11: fill_dm(0x0000, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = i & 31; break; // d = m = 0
-    case 12: fill_dm(one, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 16 + (i & 15); break;  // high bit only
-    case 13: fill_dm(one, 0x0000); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = (i % 32) < 16 ? 31 : 0; break;  // split-half decode
-    case 14: fill_dm(0x7BFF, 0xC800); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = 31; break;    // max finite d, m = -8
-    case 15: fill_dm(0x0400, half); for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = (i & 1) ? 0 : 31; break;
+    case 0: fill_dm(one, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 0; break;          // all-zero codes
+    case 1: fill_dm(one, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 31; break;         // max codes
+    case 2: fill_dm(one, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = i & 31; break;      // every code once
+    case 3: fill_dm(one, one); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 0; break;             // m = +1
+    case 4: fill_dm(one, neg1); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 31; break;           // negative m
+    case 5: fill_dm(neg1, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 0; break;         // negative d
+    case 6: fill_dm(neg1, neg1); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = (i & 1) ? 31 : 0; break;  // d and m negative
+    case 7: fill_dm(0x0400, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 31; break;      // smallest normal d
+    case 8: fill_dm(0x2400, 0x2400); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = (i * 7) & 31; break;  // small d and m
+    case 9: fill_dm(one, 0x8000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = i % 32; break;     // m = -0
+    case 10: fill_dm(0x0000, one); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 31; break;        // d = 0: the value is m
+    case 11: fill_dm(0x0000, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = i & 31; break; // d = m = 0
+    case 12: fill_dm(one, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 16 + (i & 15); break;  // high bit only
+    case 13: fill_dm(one, 0x0000); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = (i % 32) < 16 ? 31 : 0; break;  // split-half decode
+    case 14: fill_dm(0x7BFF, 0xC800); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = 31; break;    // max finite d, m = -8
+    case 15: fill_dm(0x0400, half); for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = (i & 1) ? 0 : 31; break;
     default: {
         std::mt19937 rng(row * 2654435761u + 11u);
         for (int b = 0; b < kBlocks; ++b) {
@@ -79,7 +79,7 @@ RowSpec row_spec(uint32_t row) {
             if (rng() & 1) s.d[b] |= 0x8000;
             if (rng() & 3) s.m[b] |= 0x8000;
         }
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) s.code[i] = (int) (rng() & 31);
+        for (int i = 0; i < k::ple_head_dim(); ++i) s.code[i] = (int) (rng() & 31);
         break;
     }
     }
@@ -118,7 +118,7 @@ bool write_gguf(const std::string& path, const std::vector<RowSpec>& specs) {
     put<uint64_t>(b, name.size());
     b.insert(b.end(), name.begin(), name.end());
     put<uint32_t>(b, 2);
-    put<uint64_t>(b, k::PLE_HEAD_DIM);
+    put<uint64_t>(b, k::ple_head_dim());
     put<uint64_t>(b, kRows);
     put<uint32_t>(b, kTypeQ5_1);     // type
     put<uint64_t>(b, 0);             // offset within the data section
@@ -139,9 +139,9 @@ bool same(float got, float want) {
 void check_rows(const k::PleTable& table, const char* what, const std::vector<uint32_t>& rows,
                 const std::vector<RowSpec>& specs, long long& checked, int& bad) {
     for (uint32_t r : rows) {
-        float got[k::PLE_HEAD_DIM];
+        float got[k::PLE_HEAD_DIM_MAX];
         table.read_row(r, got);
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+        for (int i = 0; i < k::ple_head_dim(); ++i) {
             ++checked;
             const float want = want_value(specs[r], i);
             if (!same(got[i], want)) {
@@ -191,15 +191,15 @@ int main() {
     // The batched path: one token's sixteen rows, edge and random alike, through issue/collect.
     uint32_t batch[k::PLE_N_HEADS];
     for (int h = 0; h < k::PLE_N_HEADS; ++h) batch[h] = probes[(h * 5) % probes.size()];
-    std::vector<float> out(k::PLE_N_HEADS * k::PLE_HEAD_DIM);
+    std::vector<float> out(k::PLE_N_HEADS * k::ple_head_dim());
     if (!table.issue(batch) || !table.collect(out.data(), err)) {
         std::fprintf(stderr, "issue/collect: %s\n", err.c_str());
         return 1;
     }
     for (int h = 0; h < k::PLE_N_HEADS; ++h)
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+        for (int i = 0; i < k::ple_head_dim(); ++i) {
             ++checked;
-            if (!same(out[h * k::PLE_HEAD_DIM + i], want_value(specs[batch[h]], i))) {
+            if (!same(out[h * k::ple_head_dim() + i], want_value(specs[batch[h]], i))) {
                 if (bad < 8) std::fprintf(stderr, "batch row %u element %d differs\n", batch[h], i);
                 ++bad;
             }

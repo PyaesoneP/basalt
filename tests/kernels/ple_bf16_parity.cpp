@@ -59,13 +59,13 @@ bool write_gguf(const std::string& path) {
     put<uint64_t>(b, name.size());
     b.insert(b.end(), name.begin(), name.end());
     put<uint32_t>(b, 2);
-    put<uint64_t>(b, k::PLE_HEAD_DIM);
+    put<uint64_t>(b, k::ple_head_dim());
     put<uint64_t>(b, kRows);
     put<uint32_t>(b, kTypeBF16);     // type
     put<uint64_t>(b, 0);             // offset within the data section
     b.resize((b.size() + 31) / 32 * 32);
     for (uint32_t r = 0; r < kRows; ++r)
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) put<uint16_t>(b, row_bits(r, i));
+        for (int i = 0; i < k::ple_head_dim(); ++i) put<uint16_t>(b, row_bits(r, i));
     std::ofstream out(path, std::ios::binary);
     out.write((const char*) b.data(), (std::streamsize) b.size());
     return out.good();
@@ -74,9 +74,9 @@ bool write_gguf(const std::string& path) {
 void check_rows(const k::PleTable& table, const char* what, const std::vector<uint32_t>& rows,
                 long long& checked, int& bad) {
     for (uint32_t r : rows) {
-        float got[k::PLE_HEAD_DIM];
+        float got[k::PLE_HEAD_DIM_MAX];
         table.read_row(r, got);
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+        for (int i = 0; i < k::ple_head_dim(); ++i) {
             ++checked;
             if (!same(got[i], bf16_value(row_bits(r, i)))) {
                 if (bad < 8)
@@ -123,15 +123,15 @@ int main() {
     // The batched path: one token's sixteen rows, edge and random alike, through issue/collect.
     uint32_t batch[k::PLE_N_HEADS];
     for (int h = 0; h < k::PLE_N_HEADS; ++h) batch[h] = probes[(h * 5) % probes.size()];
-    std::vector<float> out(k::PLE_N_HEADS * k::PLE_HEAD_DIM);
+    std::vector<float> out(k::PLE_N_HEADS * k::ple_head_dim());
     if (!table.issue(batch) || !table.collect(out.data(), err)) {
         std::fprintf(stderr, "issue/collect: %s\n", err.c_str());
         return 1;
     }
     for (int h = 0; h < k::PLE_N_HEADS; ++h)
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+        for (int i = 0; i < k::ple_head_dim(); ++i) {
             ++checked;
-            if (!same(out[h * k::PLE_HEAD_DIM + i], bf16_value(row_bits(batch[h], i)))) {
+            if (!same(out[h * k::ple_head_dim() + i], bf16_value(row_bits(batch[h], i)))) {
                 if (bad < 8) std::fprintf(stderr, "batch row %u element %d differs\n", batch[h], i);
                 ++bad;
             }
