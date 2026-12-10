@@ -20,7 +20,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))   # the real tokenizer
-from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.models.qwen import literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve import service as service_module  # noqa: E402
 from serve.engine.errors import EngineDied, EngineStartError, GpuBusy  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
@@ -762,7 +763,7 @@ class ToolCallTerminators(unittest.TestCase):
                                                               "content": {"type": "string"}}}}]
 
     def run_parser(self, stream_tools, step):
-        from serve.frontend import OutputParser
+        from serve.models.qwen import OutputParser
         text = ("</think>\n\n<tool_call>\n<function=write>\n<parameter=path>\ndoc.md\n</parameter>\n"
                 f"<parameter=content>\n{self.CONTENT}\n</parameter>\n</function>\n</tool_call>")
         p = OutputParser(thinking=True, tools=self.SCHEMA, stream_tools=stream_tools)
@@ -795,7 +796,7 @@ class UnfinishedToolCall(unittest.TestCase):
     PROPS = {"path": {"type": "string"}, "content": {"type": "string"}}
 
     def test_parser(self):
-        from serve.frontend import OutputParser
+        from serve.models.qwen import OutputParser
         schema = [{"name": "write", "parameters": {"properties": self.PROPS}}]
         for text, content in ((self.CUT, None), (self.WHOLE, "all of it"),
                               (self.WHOLE[:-len("</tool_call>")], "all of it")):   # only </tool_call> missing: whole
@@ -3159,7 +3160,8 @@ class ThinkingBudget(unittest.TestCase):
     def assert_one_reply(self):
         """Every pass after the first (the first stops at the thinking budget) extends the one before with exactly what
         it wrote: nothing inserted, so the reply is the one a single pass gives."""
-        from serve.service import REASONING_CLOSE
+        from serve.models.qwen import Qwen
+        REASONING_CLOSE = Qwen.reasoning_close
         ps = self.engine.prompts
         for a, b in zip(ps, ps[1:]):
             said = self.tok.decode(b[len(a):])
@@ -3190,7 +3192,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(self.svc.history[-1]["prompt_ms"], TimedThinkingEngine.READ)
 
     def test_the_budget_wraps_up_the_thinking(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         code, b = self.openai(reasoning_budget_tokens=20)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -3222,7 +3225,8 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_a_token_repeated_in_the_thinking_ends_it(self):
         """256 of one token in a row inside the thinking: the thinking is ended and the model answers."""
-        from serve.service import REASONING_CLOSE
+        from serve.models.qwen import Qwen
+        REASONING_CLOSE = Qwen.reasoning_close
         self.engine.THOUGHT = "Let me see. " + "0" * 400
         code, b = self.openai(max_tokens=2000)
         self.assertEqual(code, 200, b)
@@ -3260,7 +3264,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["finish_reason"], "length")
 
     def test_a_turn_ended_while_thinking_is_closed_and_answered(self):
-        from serve.service import REASONING_CLOSE
+        from serve.models.qwen import Qwen
+        REASONING_CLOSE = Qwen.reasoning_close
         self.engine.end_in_thought = True
         code, b = self.openai()
         self.assertEqual(code, 200, b)
@@ -3281,7 +3286,8 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_wraps_up_long_thinking_without_a_budget(self):
         """From max_tokens 1024 on, thinking with no budget keeps the answer a quarter of the cap: 1024 - 512."""
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4               # 736 reasoning tokens, more than the 512
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
@@ -3291,7 +3297,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
 
     def test_answer_room_cuts_a_budget_at_or_near_max_tokens(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         code, b = self.openai(max_tokens=1024, reasoning_budget_tokens=1000)
         self.assertEqual(code, 200, b)
@@ -3307,7 +3314,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
 
     def test_answer_room_auto_halves_small_caps_without_a_budget(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for cap in (200, 400, 700):
             with self.subTest(cap=cap):
@@ -3336,7 +3344,8 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
 
     def test_answer_room_keeps_smaller_budgets_and_clamps_server_defaults(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for default, fields, expected in ((0, {"reasoning_budget_tokens": 100}, 100),
                                           (100, {}, 100), (1000, {}, 512),
@@ -3352,7 +3361,8 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_uses_the_engine_clipped_cap(self):
         from serve.prompt import PromptText
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         self.engine.takes_text = True
         self.svc.fit_max_tokens = True      # the engine cuts the cap of a prompt that asks it to (clip=1) and refuses others
@@ -3453,7 +3463,8 @@ class ThinkingBudget(unittest.TestCase):
                     self.assertGreater(b["usage"]["output_tokens"], 800)
 
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)
@@ -3495,7 +3506,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
 
     def test_anthropic_stream(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         code, raw = self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "stream": True,
                                                "reasoning_budget_tokens": 30,
                                                "messages": [{"role": "user", "content": "2+2?"}]})
@@ -3508,7 +3520,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(evs[-2]["delta"]["stop_reason"], "end_turn")
 
     def test_thinking_budget_tokens_is_the_same_budget(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         wrap = REASONING_WRAP_UP.split("</think>")[0]
         code, b = self.openai(thinking_budget_tokens=20)
         self.assertEqual(code, 200, b)
@@ -3542,7 +3555,8 @@ class ThinkingBudget(unittest.TestCase):
         return "".join(e["delta"].get("thinking", "") for e in evs if e["type"] == "content_block_delta")
 
     def test_anthropics_budget_tokens_is_the_same_budget(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.models.qwen import Qwen
+        REASONING_WRAP_UP = Qwen.reasoning_wrap_up
         wrap = REASONING_WRAP_UP.split("</think>")[0]
         body = {"model": "basalt", "max_tokens": 400, "stream": True,
                 "messages": [{"role": "user", "content": "2+2?"}]}

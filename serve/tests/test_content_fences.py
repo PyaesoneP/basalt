@@ -8,7 +8,8 @@ import urllib.request
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
-from serve.frontend import ChatTemplate, OutputParser
+from serve.frontend import ChatTemplate
+from serve.models.qwen import OutputParser
 from serve.handler import serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer

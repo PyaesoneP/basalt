@@ -15,8 +15,11 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.live import AnswerNowRefused, LiveRequests  # noqa: E402
-from serve.service import REASONING_CLOSE, Service  # noqa: E402
+from serve.models.qwen import Qwen  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
+
+REASONING_CLOSE = Qwen.reasoning_close
 
 ROOT = Path(__file__).resolve().parents[2]
 CLOSE = REASONING_CLOSE.split("</think>")[0]          # what the close adds to the reasoning text

@@ -2,8 +2,8 @@
 import json
 import unittest
 
-from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser,
-                            hold_back, parse_tool_call)
+from serve.models.qwen import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser,
+                               hold_back, parse_tool_call)
 
 SCHEMA = {"name": "write", "parameters": {"properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
 QUOTED = (f"{CALL_START}\n{FUNC_START}write>\n{PARAM_START}path>\nx.txt\n{PARAM_END}\n{FUNC_END}\n{CALL_END}")
@@ -219,7 +219,8 @@ class QuotedCallValues(unittest.TestCase):
 
     def test_stream_tools_event_by_event_parity_and_linear_scaling(self):
         import time
-        from serve.frontend import Event, ToolCall, _text_kinds, _tool_properties, call_end, param_end
+        from serve.frontend import Event, ToolCall, _text_kinds, _tool_properties
+        from serve.models.qwen import call_end, param_end
 
         class ReferenceOutputParser(OutputParser):
             """Pre-optimization reference using flat _buf and direct call_end/param_end on every feed()."""

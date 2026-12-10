@@ -1,7 +1,7 @@
 """An image's source (often megabytes of base64) is never scanned or copied for literal tags; the text around it is."""
 import unittest
 
-from serve.frontend import mark_think_literals
+from serve.models.qwen import mark_think_literals
 
 
 class Source(str):

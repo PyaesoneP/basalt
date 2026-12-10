@@ -49,6 +49,16 @@ class Dialect:
         prompt is rendered."""
         raise NotImplementedError
 
+    def mark_literals(self, messages: list[dict], tools: list[dict] | None, tags: dict[str, str]):
+        """(messages, tools, changed): the literal tags in the messages' and tools' text swapped for `tags`' marks,
+        the objects unchanged when there are none."""
+        raise NotImplementedError
+
+    def unmark_literals(self, prompt: str, tags: dict[str, str]) -> tuple[str, list[tuple[int, int]]]:
+        """The rendered prompt with the marks back as tag text, and those tags' (start, end) spans to encode as plain
+        text."""
+        raise NotImplementedError
+
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
         `rows` video pads."""

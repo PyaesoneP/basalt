@@ -16,7 +16,8 @@ from unittest import mock
 from serve.engine import image_source
 from serve.engine.mock import MockEngine
 from serve.engine.vision import Vision
-from serve.frontend import ChatTemplate, anthropic_to_messages, images_of, mark_think_literals, openai_to_messages
+from serve.frontend import ChatTemplate, anthropic_to_messages, images_of, openai_to_messages
+from serve.models.qwen import mark_think_literals
 from serve.handler import serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer

@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 import tokenizer as ST  # noqa: E402
-from serve.frontend import _has_tag, _mark, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from serve.models.qwen import (_has_tag_with, _mark, _matcher_for, literal_tags, mark_think_literals,  # noqa: E402
+                               unmark_think_literals)
 from serve.util.text import control_literals  # noqa: E402
 
 
@@ -133,7 +134,8 @@ class QuotedToolTags(unittest.TestCase):
         for tags in tag_sets:
             for s in samples:
                 with self.subTest(tags=tags, sample=s[:24]):
-                    self.assertEqual(_has_tag(s, tags), any(t in s for t in tags))
+                    pat, prefix, _ = _matcher_for(tags)
+                    self.assertEqual(pat is not None and _has_tag_with(s, pat, prefix), any(t in s for t in tags))
                     marked = _mark(s, tags)
                     self.assertEqual(marked, seq_mark(s, tags))
                     if tags and all(v and v not in s for v in tags.values()) and len(set(tags.values())) == len(tags):

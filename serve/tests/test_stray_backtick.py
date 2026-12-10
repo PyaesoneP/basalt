@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import unittest
 
-from serve.frontend import OutputParser
+from serve.models.qwen import OutputParser
 
 CALL = "<tool_call>\n<function=write>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>"
 SCHEMA = [{"name": "write", "parameters": {"properties": {"path": {"type": "string"}}}}]

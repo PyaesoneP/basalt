@@ -1,7 +1,7 @@
 """A `</think>` the reasoning quotes stays reasoning; the real end is followed by a line break."""
 import unittest
 
-from serve.frontend import OutputParser
+from serve.models.qwen import OutputParser
 
 WIDTHS = (1, 2, 3, 7, 100_000)
 THINK_END = "</think>"

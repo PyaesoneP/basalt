@@ -13,8 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate, forced_call, tool_choice_of  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import REASONING_WRAP_UP, Service  # noqa: E402
+from serve.models.qwen import Qwen  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
+
+REASONING_WRAP_UP = Qwen.reasoning_wrap_up
+OPEN = Qwen().forced_opening
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
@@ -80,15 +84,15 @@ class Parsing(unittest.TestCase):
 
     def test_forcing(self):
         tools = [{"name": "a"}, {"name": "b"}]
-        self.assertEqual(forced_call("auto", tools), (tools, None))
-        self.assertEqual(forced_call("none", tools), (None, None))
-        self.assertEqual(forced_call("required", tools), (tools, "<tool_call>\n<function="))
-        self.assertEqual(forced_call("required", tools[:1]), (tools[:1], "<tool_call>\n<function=a>\n"))
-        self.assertEqual(forced_call({"type": "tool", "name": "b"}, tools), (tools, "<tool_call>\n<function=b>\n"))
+        self.assertEqual(forced_call("auto", tools, OPEN), (tools, None))
+        self.assertEqual(forced_call("none", tools, OPEN), (None, None))
+        self.assertEqual(forced_call("required", tools, OPEN), (tools, "<tool_call>\n<function="))
+        self.assertEqual(forced_call("required", tools[:1], OPEN), (tools[:1], "<tool_call>\n<function=a>\n"))
+        self.assertEqual(forced_call({"type": "tool", "name": "b"}, tools, OPEN), (tools, "<tool_call>\n<function=b>\n"))
         for value, given in (("required", None), ({"type": "tool", "name": "c"}, tools)):
             with self.assertRaises(ValueError):
-                forced_call(value, given)
-        self.assertEqual(forced_call("none", None), (None, None))
+                forced_call(value, given, OPEN)
+        self.assertEqual(forced_call("none", None, OPEN), (None, None))
 
 
 class Base(unittest.TestCase):

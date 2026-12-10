@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from serve.frontend import OutputParser, parse_tool_call  # noqa: E402
+from serve.models.qwen import OutputParser, parse_tool_call  # noqa: E402
 
 NULLABLE = {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1000}, {"type": "null"}]}
 TOOL = {"name": "write_note", "parameters": {"type": "object", "properties": {

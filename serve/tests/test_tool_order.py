@@ -6,7 +6,8 @@ from pathlib import Path
 
 from serve import frontend
 from serve.api.responses import request_tools
-from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, openai_to_messages
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
+from serve.models.qwen import OutputParser
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")

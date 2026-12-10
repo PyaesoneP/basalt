@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.frontend import (ChatTemplate, OutputParser, _decode_param, _text_kinds,  # noqa: E402
-                            anthropic_to_messages, openai_to_messages, parse_tool_call)
+from serve.frontend import ChatTemplate, _decode_param, _text_kinds, anthropic_to_messages, openai_to_messages  # noqa: E402
 from serve.handler import serve  # noqa: E402
+from serve.models.qwen import OutputParser, parse_tool_call  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
