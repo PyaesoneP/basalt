@@ -949,6 +949,15 @@ void* FileExpertSource::lend(uint64_t bytes) {
     return lend_arena_;
 }
 
+bool FileExpertSource::in_ram(int64_t layer, int64_t expert) {
+    if (resident_blob(layer, expert) != nullptr) return true;
+    if (!direct_on()) return false;
+    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
+    const int64_t key = layer * n_expert_ + expert;
+    const auto held = direct_of_.find(key);
+    return held != direct_of_.end() && direct_slots_[held->second].key == key;
+}
+
 void FileExpertSource::return_lent() {
     std::lock_guard<std::recursive_mutex> dl(direct_mu_);
     if (!lent_) return;

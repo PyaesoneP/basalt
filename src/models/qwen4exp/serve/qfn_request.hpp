@@ -149,6 +149,7 @@ private:
         int64_t misses, entries, hits, pcie, peer;
         int64_t nwaits, nwaited;
         int64_t fills;              ///< blobs a file read had to produce, and their bytes
+        int64_t skipped;            ///< entries --route-skip-uncached dropped
         double fillmb;
     };
     DecSnap ds0{};

@@ -44,6 +44,17 @@ bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& 
                 r.prior = v;
             }
         }
+    } else if (a == "--route-skip-uncached") {   // a weight in (0, 1)
+        const char* v = args.peek();
+        char* e = nullptr;
+        const float w = v != nullptr ? std::strtof(v, &e) : 0.0f;
+        if (v == nullptr || e == v || *e != '\0' || !(w > 0.0f && w < 1.0f)) {
+            basalt::log::error("basalt", "--route-skip-uncached: W must be a router weight in (0, 1)");
+            code = 2;
+            return true;
+        }
+        args.take();
+        r.skip_uncached = w;
     } else {
         return false;
     }
@@ -72,6 +83,10 @@ std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, floa
     if (r.tail_skip > 0) {
         std::snprintf(effect, sizeof effect, "--route-tail-skip %d drops low-ranked missed experts", r.tail_skip);
         o.lossy.push_back({"--route-tail-skip", effect});
+    }
+    if (r.skip_uncached > 0.0f) {
+        std::snprintf(effect, sizeof effect, "--route-skip-uncached %g drops light experts not in RAM", (double) r.skip_uncached);
+        o.lossy.push_back({"--route-skip-uncached", effect});
     }
     return std::nullopt;
 }

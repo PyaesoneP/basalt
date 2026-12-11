@@ -21,7 +21,7 @@ Flow QfnRequest::complete_begin() {
                              "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                              "CPU %.2f (read-wait %.2f pool %.2f, %lld of %lld waits blocked)] + stage %.2f) + "
                              "commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
-                             "%.2f (%.2f entries), VRAM hits %.2f, reads %.2f/layer %.0f MB/window %.2f GB/s, PCIe %.2f%s",
+                             "%.2f (%.2f entries), VRAM hits %.2f, reads %.2f/layer %.0f MB/window %.2f GB/s, skipped %.2f, PCIe %.2f%s",
                      (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_run / w,
                      (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w, (d1.plan - ds0.plan) / w,
                      (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
@@ -31,7 +31,7 @@ Flow QfnRequest::complete_begin() {
                      (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L),
                      (double) (d1.fills - ds0.fills) / (w * L), (d1.fillmb - ds0.fillmb) / w,
                      (d1.fillmb - ds0.fillmb) / ((d1.readwait - ds0.readwait) > 0.001 ? (d1.readwait - ds0.readwait) : 0.001),
-                     (d1.pcie - ds0.pcie) / (w * L),
+                     (double) (d1.skipped - ds0.skipped) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                      runtime_.drive.d.peer == nullptr ? "" : (", peer GPU " + fmt2((d1.peer - ds0.peer) / (w * L)) +
                                                      " (the pool waits " + fmt2((d1.peer_wait - ds0.peer_wait) / w) +
                                                      " ms/window for it)").c_str());

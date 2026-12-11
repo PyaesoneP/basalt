@@ -14,7 +14,7 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Three opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds, or that must be read from the SSD. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), and `basalt-bench` marks the run LOSSY.
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
@@ -23,8 +23,14 @@ the start's one lossy warning, `--serve` reports it (`INFO lossy=`), and `basalt
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
   router ranks by, the log probability of its softmax. The weights stay the router's own scores of the picked experts, normalised
   over the picks as the model normalises them. LAMBDA is in (0, 16]; the flag alone is 0.5.
+- `--route-skip-uncached W`: in a decode window, an expert that is in neither VRAM nor RAM (the resident set and the application
+  cache) is not read from the SSD when every entry of the window that names it has router weight under W. Its entries contribute
+  nothing; the other weights stay as the router gave them. W is in (0, 1). `--decode-timing` shows the entries skipped per layer.
+  On Flash-Next EXL3 (40 wikitext chunks; exact KLD 0.0496): W 0.04 KLD 0.0500, 0.06 0.0543, 0.08 0.0680; on a replayed
+  35-40K-token agent conversation, SSD reads per token 144 MB exact, 145 / 121 / 66 MB, and 8.5-9.5 tok/s exact against
+  8.2 / 9.7 / 13.8.
 
-"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
+"Held" means a main-card slot or a second card's. The flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). Routing then follows placement, and placement follows history, so the same
 prompt can give different text on different runs. The measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags).
 

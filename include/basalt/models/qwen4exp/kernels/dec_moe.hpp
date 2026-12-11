@@ -29,6 +29,7 @@ struct DmRing {
     int32_t ids[kDmCap] = {};
     int32_t kind[kDmCap] = {};       ///< 0: CUDA0's VRAM tier, 2: the peer card, 3 + q: further peer q, -1: the CPU
                                      ///< pool; a further peer's own ring holds its entries as 2 and every other GPU's as 0
+    float w[kDmCap] = {};            ///< each entry's routing weight (DmRouteArgs::w; 0 when it is not given)
 };
 
 /// CUDA0's grouped plan (native_expert_grouped's lists) and every entry's tier, on the device.
@@ -52,6 +53,7 @@ constexpr int kDmStageMax = 16;
 
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
+    const float* w = nullptr;        ///< device: their routing weights, copied to the ring (null: none)
     const float* x = nullptr;        ///< device: n_tok * n_embd FFN input
     int n_tok = 0, k = 0, n_embd = 0, n_expert = 0, layer = 0;
     const int32_t* res0 = nullptr;   ///< this layer's CUDA0 residency row (slot or -1)

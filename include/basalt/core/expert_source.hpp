@@ -216,6 +216,9 @@ public:
     /// none that large or it is lent already.  Until `return_lent` the source neither reads nor writes those bytes; it
     /// gets them back as empty cache places.  No expert read may be in use while they are lent (a prompt, not decode).
     virtual void* lend(uint64_t bytes) { (void) bytes; return nullptr; }
+    /// True when (layer, expert)'s blob is in RAM or already being read into it, so asking for it reads nothing more
+    /// from the files (a source that holds every blob in RAM: always).
+    virtual bool in_ram(int64_t layer, int64_t expert) { (void) layer; (void) expert; return true; }
     virtual void return_lent() {}
 
     /// Whether `blob(layer, expert)` is served from the mapped model file (not from a RAM copy): its bytes are at
@@ -268,6 +271,8 @@ struct GpuPlanSink {
     /// the window planned this layer on the device; ext_kind[i] is entry i's tier (0 CUDA0, 2 the peer, -1 the CPU).
     /// The pool then computes only the CPU entries, publishes no plan and launches no peer.
     const int32_t* ext_kind = nullptr;
+    /// with ext_kind: entry i's routing weight (--route-skip-uncached reads it)
+    const float* ext_w = nullptr;
 };
 
 
@@ -432,6 +437,7 @@ public:
     void set_direct_cache(uint64_t bytes, uint64_t lend_bytes = 0) { direct_want_ = bytes; lend_want_ = lend_bytes; }
     void* lend(uint64_t bytes) override;
     uint64_t lend_bytes() const { return lend_bytes_; }   ///< the lendable segment's size (0: none)
+    bool in_ram(int64_t layer, int64_t expert) override;
     void return_lent() override;
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;

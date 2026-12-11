@@ -57,6 +57,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         if (tid < n) {
             a.ring_m->ids[tid] = s_ids[tid];
             a.ring_m->kind[tid] = s_kind[tid];
+            a.ring_m->w[tid] = a.w != nullptr ? a.w[tid] : 0.0f;
             if (a.kinds) a.plan->kind[tid] = s_kind[tid];
         }
         if (a.kinds && tid == 0) {
@@ -92,6 +93,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             if (pub) {
                 a.ring_m->ids[tid] = s_ids[tid];
                 a.ring_m->kind[tid] = kd;
+                a.ring_m->w[tid] = a.w != nullptr ? a.w[tid] : 0.0f;
             }
         }
         if (tid == 0) {

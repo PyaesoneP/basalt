@@ -53,6 +53,10 @@ struct ExpertDispatch {
     int64_t cache_hits = 0;      ///< lookups already resident
     int64_t cache_admitted = 0;  ///< lookups that took a slot
     int64_t cache_refused = 0;   ///< lookups with no slot free (the cache is full)
+    /// --route-skip-uncached W: a CPU expert of the window that is not in RAM and whose every entry weighs under W is
+    /// not read; its entries contribute nothing (0 = off).  `skipped` counts those entries.
+    float skip_uncached = 0.0f;
+    int64_t skipped = 0;
     void* cache_stream = nullptr;
     const char* cache_fail = nullptr;
 

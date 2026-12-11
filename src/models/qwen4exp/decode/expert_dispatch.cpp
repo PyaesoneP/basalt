@@ -376,6 +376,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.job_of[(size_t) e] = (int16_t) ncpu;
         cpu_e[ncpu++] = e;
     }
+    // --route-skip-uncached: an expert the files would have to produce, light in every entry of the window, is dropped
+    // before its read starts (its entries' rows are zeros below)
+    int32_t skip_e[kMaxWindowEntries];
+    int nskip = 0;
+    if (d.skip_uncached > 0.0f && ext && d.plan->ext_w != nullptr && ncpu > 0) {
+        int keep = 0;
+        for (int q = 0; q < ncpu; ++q) {
+            const int32_t e = cpu_e[q];
+            float wmax = 0.0f;
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] == e && kind[i] < 0) wmax = std::max(wmax, d.plan->ext_w[i]);
+            if (wmax < d.skip_uncached && !d.src->in_ram(d.layers, e)) {
+                skip_e[nskip++] = e;
+                d.job_of[(size_t) e] = -1;
+                continue;
+            }
+            d.job_of[(size_t) e] = (int16_t) keep;
+            cpu_e[keep++] = e;
+        }
+        ncpu = keep;
+    }
+    const auto skipped_expert = [&](int64_t e) {
+        for (int q = 0; q < nskip; ++q)
+            if (skip_e[q] == e) return true;
+        return false;
+    };
     if (ncpu > 0) {
         d.src->layer_blobs_start(d.layers, cpu_e, ncpu, cpu_b, cpu_pend);
         int nfill = 0;
@@ -414,6 +440,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (!(ext || (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
                     std::memset(row, 0, (size_t) H * sizeof(float));
+                continue;
+            }
+            if (nskip > 0 && skipped_expert(e)) {   // --route-skip-uncached: not read, no contribution
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                ++d.skipped;
                 continue;
             }
             ++d.cache_refused;
