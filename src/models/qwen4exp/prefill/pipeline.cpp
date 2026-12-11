@@ -92,7 +92,18 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     Impl& m = *impl_;
     const int64_t L = m.g->n_layers, T = m.T;
     const int64_t want = std::max(T, g_layer_major_tokens);
-    if (m.lm_rows_cap < want) {
+    // the rows live in the expert source's lendable cache segment when it has one (cache places between prompts),
+    // else in RAM of their own, kept for the next long prompt
+    float* rows = (float*) m.src->lend((uint64_t) want * D * 4);
+    struct GiveBack {
+        core::ExpertSource* src;
+        ~GiveBack() {
+            if (src == nullptr) return;
+            (void) cudaDeviceSynchronize();   // no copy of the rows is still in flight when they become cache places
+            src->return_lent();
+        }
+    } give_back{rows != nullptr ? m.src : nullptr};
+    if (rows == nullptr && m.lm_rows_cap < want) {
         if (m.lm_rows != nullptr) cudaFreeHost(m.lm_rows);
         m.lm_rows = nullptr;
         m.lm_rows_cap = 0;
@@ -105,6 +116,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         }
         m.lm_rows_cap = want;
     }
+    if (rows == nullptr) rows = m.lm_rows;
     // the hooks a pass must not run, and the stage it borrows; put back however the read ends
     struct Restore {
         Prefill& p;
@@ -144,8 +156,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (restore.layer) restore.layer(l, L, b - a, pos0 + a);
             stage_lb_ = l;
             stage_le_ = l + 1;
-            hand_in_ = l == 0 ? nullptr : m.lm_rows;
-            lm_out_ = m.lm_rows;
+            hand_in_ = l == 0 ? nullptr : rows;
+            lm_out_ = rows;
             single_chunk_ = b - a <= T;
             m.ss->ple_prev[0] = ple0[0];
             m.ss->ple_prev[1] = ple0[1];

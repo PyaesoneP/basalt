@@ -1,6 +1,7 @@
 // The application cache's read-ahead (FileExpertSource::read_ahead) on a synthetic EXL3 in-place pack: whatever the
 // order of predictions, batches, cancels, promotions and evictions, every blob a batch returns is the file's.
 // usage: read_ahead_test [small]  (small: a 30-slot cache for 48 experts, so claims evict; else nothing is evicted)
+// Every 150 rounds the cache's lendable segment is lent (as a long prompt borrows it for its rows) and given back.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -90,7 +91,8 @@ int main(int argc, char** argv) {
         require(expert_layout_load_index(idx.str(), err), "region table: " + err);
 
         FileExpertSource src;
-        src.set_direct_cache((uint64_t) ((small ? 0.000115 : 0.0005) * 1073741824.0));
+        constexpr uint64_t kLend = 4 * kLayers * 4096;   // four one-page slots per layer
+        src.set_direct_cache((uint64_t) ((small ? 0.000115 : 0.0005) * 1073741824.0), kLend);
         require(src.open(FileRange((dir / "experts.bin").string()), kLayers, kExperts, err), "open: " + err);
         batch(src, 0, {0});
         if (src.warm_blob(0, 0) == nullptr) {   // the file system refused unbuffered reads: no application cache
@@ -110,6 +112,7 @@ int main(int argc, char** argv) {
         batch(src, 2, {1, 3});
         // random interleavings: predictions for the next two layers, then the layer's batch, as the decode runs them
         std::mt19937 rng(12345);
+        int lends = 0;
         for (int round = 0; round < 1200; ++round) {
             const int64_t l = round % kLayers;   // layers in decode order, window after window
             for (int64_t t = l; t < l + 2 && t < kLayers; ++t) {
@@ -125,7 +128,24 @@ int main(int argc, char** argv) {
                 if (!dup) ids.push_back(e);
             }
             batch(src, l, ids);
+            // a long prompt borrows the segment while predictions are queued: no read lands in it while it is lent,
+            // and no batch afterwards returns a blob from it that is not the file's (the batches check every blob)
+            if (round % 150 == 149 && src.lend_bytes() > 0) {
+                const int32_t q[4] = {0, 1, 2, 3};
+                src.read_ahead((l + 1) % kLayers, q, 4);
+                uint8_t* rows = (uint8_t*) src.lend(kLend);
+                require(rows != nullptr, "the segment was not lent");
+                require(src.lend(kLend) == nullptr, "the segment was lent twice");
+                std::memset(rows, 0xAB, kLend);
+                for (int k = 0; k < 4; ++k) batch(src, (l + 1 + k) % kLayers, {(int32_t) (k % kExperts)});
+                for (uint64_t i = 0; i < kLend; ++i)
+                    require(rows[i] == 0xAB, "a read landed in the lent segment");
+                src.return_lent();
+                ++lends;
+            }
         }
+        if (src.lend_bytes() > 0) require(lends == 8, "the segment was lent " + std::to_string(lends) + " times");
+        else std::cout << "read_ahead_test: no lendable segment (no page-locked RAM here); lending not checked\n";
         src.close();
         std::cout << "read_ahead_test: PASS\n";
         return 0;

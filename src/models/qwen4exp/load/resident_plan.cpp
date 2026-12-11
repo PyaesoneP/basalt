@@ -136,9 +136,10 @@ int resident_plan(Context& context) {
         bool ok = true;
         if (o.serve && chunk_max > 0) {
             for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) chunk_max * (size_t) g.n_embd * sizeof(float));
-            if (ok && basalt::prefill::Prefill::layer_major() > 0)
-                ok = basalt::core::host_plan((size_t) std::max(chunk_max, basalt::prefill::Prefill::layer_major()) *
-                                             (size_t) (g.hc * g.n_embd) * sizeof(float));
+            const size_t lm_bytes = (size_t) std::max(chunk_max, basalt::prefill::Prefill::layer_major()) *
+                                    (size_t) (g.hc * g.n_embd) * sizeof(float);
+            const bool lm_lent = context.src != nullptr && context.src->lend_bytes() >= lm_bytes;   // the cache's segment
+            if (ok && basalt::prefill::Prefill::layer_major() > 0 && !lm_lent) ok = basalt::core::host_plan(lm_bytes);
             for (size_t i = 0; ok && i < stages.size(); ++i)   // the main card and every stage but the last hand rows on
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));

@@ -212,6 +212,11 @@ public:
     /// checked with `pinned`).  The arena answers per layer through its expert 0; the resident RAM mode's compact
     /// copy has no expert 0 when the GPU cache holds it, so it answers for the whole copy.
     virtual bool pcie_layer(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
+    /// Lends `bytes` of the source's own page-locked cache RAM (a layer-major prompt's rows), or nullptr when it has
+    /// none that large or it is lent already.  Until `return_lent` the source neither reads nor writes those bytes; it
+    /// gets them back as empty cache places.  No expert read may be in use while they are lent (a prompt, not decode).
+    virtual void* lend(uint64_t bytes) { (void) bytes; return nullptr; }
+    virtual void return_lent() {}
 
     /// Whether `blob(layer, expert)` is served from the mapped model file (not from a RAM copy): its bytes are at
     /// `offset` of the open file `fd`, so they can be read with pread.  False by default.
@@ -422,7 +427,12 @@ public:
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
     /// The application expert cache's RAM (--direct-cache-gib), before open(); 0: none.
-    void set_direct_cache(uint64_t bytes) { direct_want_ = bytes; }
+    /// `lend_bytes` more of it are a page-locked segment that `lend` hands out whole (the layer-major prompt rows):
+    /// cache places between prompts.
+    void set_direct_cache(uint64_t bytes, uint64_t lend_bytes = 0) { direct_want_ = bytes; lend_want_ = lend_bytes; }
+    void* lend(uint64_t bytes) override;
+    uint64_t lend_bytes() const { return lend_bytes_; }   ///< the lendable segment's size (0: none)
+    void return_lent() override;
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
@@ -505,6 +515,7 @@ private:
     uint64_t direct_hits_ = 0, direct_misses_ = 0, direct_blob_hits_ = 0, direct_blob_reads_ = 0;
     void lru_unlink(int i);
     void lru_push_front(int i);
+    void lru_push_back(int i);
     bool direct_on() const { return direct_arena_ != nullptr; }
     void direct_init();
     static constexpr uint64_t kStageAge = 3;
@@ -517,6 +528,12 @@ private:
     uint64_t stage_gen_ = 0;                         ///< advances at each layer change of `blob()`
     uint64_t stage_bytes_ = 0;                       ///< the largest blob
     uint64_t direct_want_ = 0;                       ///< set_direct_cache
+    uint64_t lend_want_ = 0;                         ///< set_direct_cache: the lendable segment
+    uint8_t* lend_arena_ = nullptr;                  ///< that segment (page-locked), its slots from `lend_first_` on
+    uint64_t lend_bytes_ = 0;
+    size_t lend_first_ = 0;
+    bool lent_ = false;
+    bool lend_pinned_ = false;                       ///< page-locked at the first lend
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     /// The slot for (layer, expert)'s blob, its bookkeeping done; `fill` is set when its bytes must still be read.
     StageSlot* stage_claim(int64_t layer, int64_t expert, bool& fill);

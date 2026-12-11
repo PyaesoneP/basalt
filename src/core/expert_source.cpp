@@ -639,6 +639,15 @@ void FileExpertSource::close() {
     stage_.clear();
     if (direct_arena_ != nullptr) basalt::platform::free_aligned(direct_arena_);
     direct_arena_ = nullptr;
+    if (lend_arena_ != nullptr) {
+        if (lend_pinned_) (void) cudaHostUnregister(lend_arena_);
+        basalt::platform::free_aligned(lend_arena_);
+    }
+    lend_arena_ = nullptr;
+    lend_bytes_ = 0;
+    lend_first_ = 0;
+    lent_ = false;
+    lend_pinned_ = false;
     direct_slots_.clear();
     direct_of_.clear();
     lru_head_.clear();
@@ -840,10 +849,35 @@ void FileExpertSource::direct_init() {
         return;
     }
     std::memset(arena, 0, (size_t) total);   // commits the pages now; the padding after the roles reads as zeros
+    // The lendable segment: the same classes in the same proportion; its slots follow the arena's.  It is page-locked
+    // at its first lend (so a prompt's copies stream to and from it), as the rows' own RAM was at the first long prompt:
+    // the VRAM the driver keeps for that is not there when the GPU's expert cache is sized, the same as before.
+    std::vector<uint64_t> seg_slots(cls_bytes.size(), 0);
+    if (lend_want_ > 0) {
+        std::vector<int> seg_class;
+        std::vector<uint64_t> seg_bytes, seg_n;
+        uint64_t seg_k = 0;
+        uint8_t* seg = nullptr;
+        if (detail::make_direct_cache_plan(layer_blob_bytes_, lend_want_, seg_class, seg_bytes, seg_n, seg_k) &&
+            seg_bytes == cls_bytes)
+            seg = (uint8_t*) basalt::platform::alloc_aligned((size_t) lend_want_, 2u << 20);
+        if (seg != nullptr) std::memset(seg, 0, (size_t) lend_want_);
+        if (seg == nullptr) {
+            basalt::log::warn("basalt", "application expert cache: the %.2f GiB lendable segment is not available; the "
+                              "prompt rows get their own RAM", (double) lend_want_ / 1073741824.0);
+        } else {
+            lend_arena_ = seg;
+            lend_bytes_ = lend_want_;
+            seg_slots = seg_n;
+        }
+    }
+    uint64_t seg_total = 0;
+    for (const uint64_t x : seg_slots) seg_total += x;
     direct_arena_ = arena;
-    direct_slots_.assign((size_t) n, StageSlot{});
-    ahead_left_.reset(new std::atomic<int>[(size_t) n]);
-    for (uint64_t j = 0; j < n; ++j) ahead_left_[j].store(0, std::memory_order_relaxed);
+    lend_first_ = (size_t) n;
+    direct_slots_.assign((size_t) (n + seg_total), StageSlot{});
+    ahead_left_.reset(new std::atomic<int>[(size_t) (n + seg_total)]);
+    for (uint64_t j = 0; j < n + seg_total; ++j) ahead_left_[j].store(0, std::memory_order_relaxed);
     lru_head_.assign(cls_bytes.size(), -1);
     lru_tail_.assign(cls_bytes.size(), -1);
     std::string sizes;
@@ -857,14 +891,79 @@ void FileExpertSource::direct_init() {
             lru_push_front((int) i);
         }
         char b[64];
-        std::snprintf(b, sizeof b, "%s%llu of %.2f MiB", c == 0 ? "" : ", ", (unsigned long long) cls_slots[c],
+        std::snprintf(b, sizeof b, "%s%llu of %.2f MiB", c == 0 ? "" : ", ", (unsigned long long) (cls_slots[c] + seg_slots[c]),
                       (double) cls_bytes[c] / 1048576.0);
         sizes += b;
     }
-    direct_of_.reserve((size_t) n * 2);
+    at = lend_arena_;
+    for (size_t c = 0; c < cls_bytes.size(); ++c)
+        for (uint64_t j = 0; j < seg_slots[c]; ++j, ++i) {
+            direct_slots_[i].data = at;
+            direct_slots_[i].cls = (int) c;
+            at += cls_bytes[c];
+            lru_push_front((int) i);
+        }
+    direct_of_.reserve((size_t) (n + seg_total) * 2);
     for (const ExtMap& m : ext_maps_) basalt::platform::advise_dontneed(m.fd, 0, 0);
-    basalt::log::info("basalt generate", "application expert cache: %llu slots (%s; %llu per layer), %.2f GiB, unbuffered reads",
-                      (unsigned long long) n, sizes.c_str(), (unsigned long long) k, (double) total / 1073741824.0);
+    uint64_t seg_used = 0;
+    for (size_t c = 0; c < cls_bytes.size(); ++c) seg_used += seg_slots[c] * cls_bytes[c];
+    basalt::log::info("basalt generate", "application expert cache: %llu slots (%s; %llu per layer), %.2f GiB, unbuffered reads%s",
+                      (unsigned long long) (n + seg_total), sizes.c_str(), (unsigned long long) (k + (seg_total ? seg_total * k / n : 0)),
+                      (double) (total + seg_used) / 1073741824.0,
+                      lend_arena_ != nullptr ? (", " + std::to_string((unsigned long long) seg_total) +
+                                                " of them in RAM a long prompt borrows for its rows").c_str() : "");
+}
+
+// A layer-major prompt's rows: the segment's slots leave the LRU (no claim finds them) once no read lands in them, and
+// come back empty at the oldest end.
+void* FileExpertSource::lend(uint64_t bytes) {
+    if (lend_arena_ == nullptr || lent_ || bytes > lend_bytes_) return nullptr;
+    if (!lend_pinned_) {
+        if (cudaHostRegister(lend_arena_, (size_t) lend_bytes_, cudaHostRegisterPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt", "application expert cache: its %.2f GiB segment could not be page-locked; the "
+                              "prompt rows get their own RAM", (double) lend_bytes_ / 1073741824.0);
+            return nullptr;
+        }
+        lend_pinned_ = true;
+    }
+    if (role_readers_) role_readers_->finish();
+    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
+    const size_t end = direct_slots_.size();
+    if (ahead_readers_) {
+        std::vector<int> freed;
+        ahead_readers_->cancel([&](int sl) { return (size_t) sl >= lend_first_; }, freed);
+        for (size_t i = lend_first_; i < end; ++i) ahead_readers_->wait((int) i);   // a chunk already started
+    }
+    for (size_t i = lend_first_; i < end; ++i) {
+        StageSlot& v = direct_slots_[i];
+        if (v.key >= 0) {
+            const auto old = direct_of_.find(v.key);
+            if (old != direct_of_.end() && old->second == i) direct_of_.erase(old);
+        }
+        v.key = -1;
+        v.ahead = false;
+        lru_unlink((int) i);
+    }
+    lent_ = true;
+    return lend_arena_;
+}
+
+void FileExpertSource::return_lent() {
+    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
+    if (!lent_) return;
+    for (size_t i = lend_first_; i < direct_slots_.size(); ++i) lru_push_back((int) i);
+    lent_ = false;
+}
+
+void FileExpertSource::lru_push_back(int i) {
+    StageSlot& s = direct_slots_[(size_t) i];
+    int& tail = lru_tail_[(size_t) s.cls];
+    s.next = -1;
+    s.prev = tail;
+    if (tail >= 0) direct_slots_[(size_t) tail].next = i;
+    tail = i;
+    if (lru_head_[(size_t) s.cls] < 0) lru_head_[(size_t) s.cls] = i;
 }
 
 void FileExpertSource::lru_unlink(int i) {
