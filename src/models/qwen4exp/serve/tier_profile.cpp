@@ -14,8 +14,11 @@ void QfnRuntime::save_profile(const char* why) {
     for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
     for (const auto& p : pending) resident[(size_t) p.first] = 1;
     std::string e;
-    const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
-                                                           profile_loaded);
+    // without the adaptive tier, the routing the RAM re-rank has counted since its last pass is not in `heat` yet
+    std::vector<double> h = heat;
+    if (drive.d.usage.empty() && drive.d.ram_heat.size() == h.size())
+        for (size_t i = 0; i < h.size(); ++i) h[i] += (double) drive.d.ram_heat[i];
+    const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, h, profile_loaded);
     if (basalt::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
         basalt::log::info("basalt serve", "expert profile saved to %s (%s)", o.expert_profile_save.c_str(),
                      why);

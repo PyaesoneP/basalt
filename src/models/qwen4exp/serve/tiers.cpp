@@ -16,10 +16,9 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 }  // namespace
 
 // The resident RAM copy keeps the experts the profile ranks hottest, but which experts a conversation routes differs
-// from one to the next and stays steady within one: on a 12-turn hermes replay the profile's tiers served 42% of the
-// routed entries and a ranking from the conversation's own first half 62% of its second half's. So before each request
-// the experts the last ones routed most, whole in the application cache, replace the coldest of the copy: a copy in
-// RAM, no read.  1 GiB per request at most (about 100 ms of copies).
+// from one conversation to the next and stays steady within one.  So before each request the experts the last ones
+// routed most, whole in the application cache, replace the coldest of the copy: a copy in RAM, no read, at most
+// kRerankBytes per request.
 void QfnRuntime::rerank_ram() {
     constexpr uint64_t kRerankBytes = 1ull << 30;
     if (!src.complement_ready() || !src.app_cache_on()) return;
@@ -41,6 +40,10 @@ void QfnRuntime::rerank_ram() {
         moved += b;
         n += b > 0;
     }
+    // --expert-profile-save without the adaptive tier learns from these counts: each adds up to twice itself over its
+    // halvings, so the sum is proportional to the routing (as with the adaptive rounds' decayed counts)
+    if (!heat.empty() && drive.d.usage.empty())
+        for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) counts[i];
     for (float& c : counts) c *= 0.5f;
     if (n > 0)
         basalt::log::info("basalt serve", "RAM tier: %lld experts moved in from the application cache (%.2f GiB, %.0f ms)",
@@ -665,11 +668,13 @@ int QfnRuntime::init_tiers() {
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {
-        if (drive.d.usage.empty() || host_res.empty())
-            basalt::log::warn("basalt serve", "--expert-profile-save needs the adaptive tier (--adapt-every and "
-                                 "--adapt-swaps above 0) and an expert profile: nothing will be saved");
+        // the routing comes from the adaptive tier's rounds, or else from the RAM tier's re-rank (rerank_ram)
+        if (host_res.empty() || (drive.d.usage.empty() && !(src.complement_ready() && src.app_cache_on())))
+            basalt::log::warn("basalt serve", "--expert-profile-save needs an expert profile and the adaptive tier "
+                                 "(--adapt-every and --adapt-swaps above 0) or the resident RAM copy with the "
+                                 "application cache: nothing will be saved");
         else
-            heat.assign(drive.d.usage.size(), 0.0);
+            heat.assign((size_t) (g.n_layers * g.n_expert), 0.0);
     }
     profile_saved_at = Clock::now();
     adapt_stream = nullptr;

@@ -314,8 +314,8 @@ private:
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
     bool all_experts_resident{};
-    // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty
-    // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
+    // --expert-profile-save: what the adaptive tier, or else the RAM tier's re-rank, learned, kept across restarts
+    // (opt-in; off: `heat` stays empty and nothing below runs).  It needs their routing counts and the residency table.
     std::vector<double> heat{};
     Clock::time_point profile_saved_at{};
     cudaStream_t adapt_stream{};
