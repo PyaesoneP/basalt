@@ -87,6 +87,18 @@ int64_t choose_resident_room(const std::vector<uint64_t>& slot_bytes, uint64_t b
 /// and the budget keeps the hottest experts it holds with no lend region.
 uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 
+/// One move of the resident RAM copy's re-rank: `in` (outside the copy) takes `out`'s place in `layer`.
+struct RerankMove { int32_t layer, in, out; };
+/// The resident RAM copy's re-rank between requests, from the routing counts since the last one (`heat`, n_layers x
+/// n_expert).  Per layer, the outside experts `movable` names (whole in the application cache) are paired hottest
+/// first with the resident experts `resident` names, coldest first, while the outside one is routed at least
+/// kRerankMinUses times and more than kRerankMargin times as often; the moves of all layers in the order of their
+/// gain.  The caller applies them in that order until its budget is spent.
+constexpr float kRerankMinUses = 2.0f, kRerankMargin = 3.0f;
+std::vector<RerankMove> choose_rerank_moves(const std::vector<float>& heat, int64_t n_layers, int64_t n_expert,
+                                            const std::function<bool(int64_t, int64_t)>& resident,
+                                            const std::function<bool(int64_t, int64_t)>& movable);
+
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out);
@@ -402,6 +414,14 @@ public:
     bool spare_land(int64_t layer, int64_t out, uint64_t off);
     /// `in`'s place is free (it is resident on the GPU now).
     bool spare_release(int64_t layer, int64_t in);
+    /// The re-rank's move (choose_rerank_moves), between requests with no reader running: `in`, whole in an
+    /// application-cache slot and not in the RAM copy, takes `out`'s place there.  The slot's bytes are copied into the
+    /// place, `out` leaves RAM (its next use reads the files) and the slot goes back to the cache empty, the next of
+    /// its size to be claimed.  Returns the bytes copied; 0, changing nothing, when `out` is not in the copy or `in`
+    /// is not whole in the cache.
+    uint64_t rerank_swap(int64_t layer, int64_t in, int64_t out);
+    /// Whether the application cache is on (--direct-cache-gib): the re-rank's moves come out of it.
+    bool app_cache_on() const { return direct_on(); }
     /// A place `spare_take` gave, unused.
     void spare_return(int64_t layer, uint64_t off);
     /// After loading, before any reader runs: keeps more experts in RAM, in a second region placed after the first

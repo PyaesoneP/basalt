@@ -220,6 +220,9 @@ public:
     void probe_command(const std::string& line, std::string& e) override;
     void sleep_command(bool down, std::string& e) override;
     void between_requests(const std::string& line) override;
+    /// Before a request: the resident RAM copy's re-rank (choose_rerank_moves) from the routing the decode counted
+    /// since the last one, up to kRerankBytes of moves out of the application cache; the counts then halve.
+    void rerank_ram();
     Flow run_request() override;
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }

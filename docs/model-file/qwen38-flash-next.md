@@ -79,6 +79,10 @@ The pack names the checkpoint's files by absolute path, so the checkpoint stays 
 copies them into the resident expert arena, as other packs do. Otherwise, and with `--mmap-experts`, each expert is read from
 those files as it is used: a blob is assembled from its three ranges. With an expert profile, the RAM takes the hottest experts
 that fit beside the GPU cache.
+With the application cache (`--direct-cache-gib`), that RAM copy then follows the conversation: before each request, the experts
+the last requests routed most and the cache holds whole replace the copy's coldest ones, at most 1 GiB of copies per request and
+no SSD read. Which experts a conversation routes differs from the profile and stays steady within it, so this cut the SSD reads
+of a 12-turn agent conversation by 12% and sped its decode up 10%. Experts move only between RAM places, so output is unchanged.
 
 `--spec` defaults to 1: one row per decode step, the plain decode. Wider windows can change tokens: an 8-row window differed from
 the plain decode in tests. The engine loads no drafter from this pack, because its draft head is cut from the output head's rows,

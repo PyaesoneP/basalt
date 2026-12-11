@@ -147,6 +147,32 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
     return budget_bytes > 0 && budget_bytes >= complement_bytes ? budget_bytes : 0;
 }
 
+std::vector<RerankMove> choose_rerank_moves(const std::vector<float>& heat, int64_t n_layers, int64_t n_expert,
+                                            const std::function<bool(int64_t, int64_t)>& resident,
+                                            const std::function<bool(int64_t, int64_t)>& movable) {
+    std::vector<std::pair<float, RerankMove>> gains;
+    if (heat.size() != (size_t) (n_layers * n_expert)) return {};
+    std::vector<std::pair<float, int32_t>> outside, inside;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        outside.clear();
+        inside.clear();
+        for (int64_t e = 0; e < n_expert; ++e) {
+            const float c = heat[(size_t) (l * n_expert + e)];
+            if (resident(l, e)) inside.emplace_back(c, (int32_t) e);
+            else if (c >= kRerankMinUses && movable(l, e)) outside.emplace_back(c, (int32_t) e);
+        }
+        std::sort(outside.begin(), outside.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        std::sort(inside.begin(), inside.end(), [](const auto& a, const auto& b) { return a.first < b.first || (a.first == b.first && a.second < b.second); });
+        for (size_t j = 0; j < outside.size() && j < inside.size() && outside[j].first > kRerankMargin * inside[j].first; ++j)
+            gains.push_back({outside[j].first - inside[j].first, {(int32_t) l, outside[j].second, inside[j].second}});
+    }
+    std::stable_sort(gains.begin(), gains.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<RerankMove> moves;
+    moves.reserve(gains.size());
+    for (const auto& g : gains) moves.push_back(g.second);
+    return moves;
+}
+
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
     if (in == out || in >= offsets.size() || out >= offsets.size() || offsets[in] == kNoCacheComplement ||
         offsets[out] != kNoCacheComplement) return false;
@@ -2327,6 +2353,35 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     complement_offsets_[i] = kNoComplement;
     ++places_gen_;
     return true;
+}
+
+uint64_t FileExpertSource::rerank_swap(int64_t layer, int64_t in, int64_t out) {
+    if (!complement_ready_ || !direct_on() || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
+        in >= n_expert_ || out >= n_expert_ || in == out)
+        return 0;
+    const size_t io = (size_t) (layer * n_expert_ + out), ii = (size_t) (layer * n_expert_ + in);
+    if (io >= complement_offsets_.size() || complement_offsets_[io] == kNoComplement || complement_offsets_[ii] != kNoComplement)
+        return 0;
+    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
+    const int64_t key = layer * n_expert_ + in;
+    const auto h = direct_of_.find(key);
+    if (h == direct_of_.end()) return 0;
+    const int sl = (int) h->second;
+    StageSlot& v = direct_slots_[(size_t) sl];
+    if (v.key != key || v.ahead || (ahead_left_ && ahead_left_[(size_t) sl].load(std::memory_order_acquire) != 0))
+        return 0;
+    const uint64_t off = complement_offsets_[io], bytes = layer_blob_bytes_[(size_t) layer];
+    uint8_t* dst = (uint8_t*) host_at(off, bytes);
+    if (dst == nullptr) return 0;
+    std::memcpy(dst, v.data, (size_t) bytes);
+    complement_offsets_[ii] = off;
+    complement_offsets_[io] = kNoComplement;
+    direct_of_.erase(h);
+    v.key = -1;
+    lru_unlink(sl);
+    lru_push_back(sl);
+    ++places_gen_;
+    return bytes;
 }
 
 bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const {

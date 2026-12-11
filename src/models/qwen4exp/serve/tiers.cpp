@@ -15,6 +15,39 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 }
 }  // namespace
 
+// The resident RAM copy keeps the experts the profile ranks hottest, but which experts a conversation routes differs
+// from one to the next and stays steady within one: on a 12-turn hermes replay the profile's tiers served 42% of the
+// routed entries and a ranking from the conversation's own first half 62% of its second half's. So before each request
+// the experts the last ones routed most, whole in the application cache, replace the coldest of the copy: a copy in
+// RAM, no read.  1 GiB per request at most (about 100 ms of copies).
+void QfnRuntime::rerank_ram() {
+    constexpr uint64_t kRerankBytes = 1ull << 30;
+    if (!src.complement_ready() || !src.app_cache_on()) return;
+    std::vector<float>& counts = drive.d.ram_heat;
+    const int64_t L = g.n_layers, E = g.n_expert;
+    if (counts.size() != (size_t) (L * E)) {   // the first request: counting starts with its decode
+        counts.assign((size_t) (L * E), 0.0f);
+        return;
+    }
+    const auto t0 = Clock::now();
+    const std::vector<basalt::core::detail::RerankMove> moves = basalt::core::detail::choose_rerank_moves(
+        counts, L, E, [&](int64_t l, int64_t e) { return src.has_resident(l, e); },
+        [&](int64_t l, int64_t e) { return src.in_ram(l, e); });
+    uint64_t moved = 0;
+    int64_t n = 0;
+    for (const basalt::core::detail::RerankMove& m : moves) {
+        if (moved >= kRerankBytes) break;
+        const uint64_t b = src.rerank_swap(m.layer, m.in, m.out);
+        moved += b;
+        n += b > 0;
+    }
+    for (float& c : counts) c *= 0.5f;
+    if (n > 0)
+        basalt::log::info("basalt serve", "RAM tier: %lld experts moved in from the application cache (%.2f GiB, %.0f ms)",
+                          (long long) n, (double) moved / 1073741824.0,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+}
+
 // Seeds the adaptive tier's usage counts from the routing of the prompt just read, so the first adaptation rounds
 // of a request already move the experts the new topic uses toward the GPUs.  The earlier usage decays to kSeedKeep and
 // the prompt adds its routed-entry counts scaled to kSeedTokens tokens of usage.  Resident experts are always seeded;

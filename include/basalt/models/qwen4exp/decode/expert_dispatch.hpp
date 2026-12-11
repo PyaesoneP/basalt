@@ -144,6 +144,7 @@ struct ExpertDispatch {
     int64_t n_waits = 0, n_waited = 0;   ///< blob_wait calls, and of those the ones that actually blocked
     int64_t n_fills = 0;                 ///< blobs of these layers a file read had to produce (pending)
     double fill_mb = 0;                  ///< their bytes, the blob size of the layer read
+    std::vector<float> ram_heat;   ///< the RAM copy's re-rank: routed entries per (layer, expert), halved per request
     /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off), which the driver
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
