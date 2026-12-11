@@ -1,7 +1,8 @@
 // The application cache's read-ahead (FileExpertSource::read_ahead) on a synthetic EXL3 in-place pack: whatever the
 // order of predictions, batches, cancels, promotions and evictions, every blob a batch returns is the file's.
 // usage: read_ahead_test [small]  (small: a 30-slot cache for 48 experts, so claims evict; else nothing is evicted)
-// Every 150 rounds the cache's lendable segment is lent (as a long prompt borrows it for its rows) and given back.
+// Every 150 rounds the cache's lendable segment is lent (as a long prompt borrows it for its rows) and given back:
+// all of it, or its first half while the batches keep using the other half's cache places.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -133,12 +134,14 @@ int main(int argc, char** argv) {
             if (round % 150 == 149 && src.lend_bytes() > 0) {
                 const int32_t q[4] = {0, 1, 2, 3};
                 src.read_ahead((l + 1) % kLayers, q, 4);
-                uint8_t* rows = (uint8_t*) src.lend(kLend);
+                const uint64_t part = lends % 2 == 0 ? kLend : kLend / 2;   // a prompt narrower than the segment
+                uint8_t* rows = (uint8_t*) src.lend(part);
                 require(rows != nullptr, "the segment was not lent");
-                require(src.lend(kLend) == nullptr, "the segment was lent twice");
-                std::memset(rows, 0xAB, kLend);
+                require(src.lend(part) == nullptr, "the segment was lent twice");
+                std::memset(rows, 0xAB, part);
                 for (int k = 0; k < 4; ++k) batch(src, (l + 1 + k) % kLayers, {(int32_t) (k % kExperts)});
-                for (uint64_t i = 0; i < kLend; ++i)
+                for (int k = 0; k < 2 * kLayers; ++k) batch(src, k % kLayers, {(int32_t) ((k * 5 + 1) % kExperts)});
+                for (uint64_t i = 0; i < part; ++i)
                     require(rows[i] == 0xAB, "a read landed in the lent segment");
                 src.return_lent();
                 ++lends;

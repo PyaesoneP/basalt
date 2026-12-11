@@ -92,9 +92,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     Impl& m = *impl_;
     const int64_t L = m.g->n_layers, T = m.T;
     const int64_t want = std::max(T, g_layer_major_tokens);
-    // the rows live in the expert source's lendable cache segment when it has one (cache places between prompts),
-    // else in RAM of their own, kept for the next long prompt
-    float* rows = (float*) m.src->lend((uint64_t) want * D * 4);
+    const std::vector<Group> groups = layer_major_groups(n, T, head_chunk_, want);
+    int64_t widest = 0;
+    for (const Group& gr : groups) widest = std::max(widest, gr.b - gr.a);
+    // the rows live in the expert source's lendable cache segment when it has one (cache places between prompts; a
+    // prompt borrows only the rows of its widest group, the rest keeps its experts), else in RAM of their own, kept
+    // for the next long prompt
+    float* rows = (float*) m.src->lend((uint64_t) widest * D * 4);
     struct GiveBack {
         core::ExpertSource* src;
         ~GiveBack() {
@@ -143,7 +147,6 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     should_stop = nullptr;
     m.forget_slots();
     const int64_t tokens0 = stats_.tokens, chunks0 = stats_.chunks;
-    const std::vector<Group> groups = layer_major_groups(n, T, head_chunk_, want);
     int64_t chunks = 0;
     for (const Group& gr : groups) chunks += (gr.b - gr.a - gr.last + T - 1) / T + 1;
     basalt::log::info("basalt prefill", "a %lld-token prompt read layer by layer in %zu groups of up to %lld tokens",

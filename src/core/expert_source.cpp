@@ -929,21 +929,28 @@ void* FileExpertSource::lend(uint64_t bytes) {
     }
     if (role_readers_) role_readers_->finish();
     std::lock_guard<std::recursive_mutex> dl(direct_mu_);
-    const size_t end = direct_slots_.size();
+    // only the segment's slots that overlap the bytes lent are emptied; the others keep their blobs and stay in use
+    const uint8_t* lent_end = lend_arena_ + bytes;
+    lent_slots_.clear();
+    for (size_t i = lend_first_; i < direct_slots_.size(); ++i)
+        if (direct_slots_[i].data < lent_end) lent_slots_.push_back((int) i);
+    const auto lent_slot = [&](int sl) {
+        return (size_t) sl >= lend_first_ && direct_slots_[(size_t) sl].data < lent_end;
+    };
     if (ahead_readers_) {
         std::vector<int> freed;
-        ahead_readers_->cancel([&](int sl) { return (size_t) sl >= lend_first_; }, freed);
-        for (size_t i = lend_first_; i < end; ++i) ahead_readers_->wait((int) i);   // a chunk already started
+        ahead_readers_->cancel(lent_slot, freed);
+        for (const int i : lent_slots_) ahead_readers_->wait(i);   // a chunk already started
     }
-    for (size_t i = lend_first_; i < end; ++i) {
-        StageSlot& v = direct_slots_[i];
+    for (const int i : lent_slots_) {
+        StageSlot& v = direct_slots_[(size_t) i];
         if (v.key >= 0) {
             const auto old = direct_of_.find(v.key);
             if (old != direct_of_.end() && old->second == i) direct_of_.erase(old);
         }
         v.key = -1;
         v.ahead = false;
-        lru_unlink((int) i);
+        lru_unlink(i);
     }
     lent_ = true;
     return lend_arena_;
@@ -961,7 +968,8 @@ bool FileExpertSource::in_ram(int64_t layer, int64_t expert) {
 void FileExpertSource::return_lent() {
     std::lock_guard<std::recursive_mutex> dl(direct_mu_);
     if (!lent_) return;
-    for (size_t i = lend_first_; i < direct_slots_.size(); ++i) lru_push_back((int) i);
+    for (const int i : lent_slots_) lru_push_back(i);
+    lent_slots_.clear();
     lent_ = false;
 }
 

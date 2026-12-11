@@ -214,7 +214,7 @@ public:
     virtual bool pcie_layer(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
     /// Lends `bytes` of the source's own page-locked cache RAM (a layer-major prompt's rows), or nullptr when it has
     /// none that large or it is lent already.  Until `return_lent` the source neither reads nor writes those bytes; it
-    /// gets them back as empty cache places.  No expert read may be in use while they are lent (a prompt, not decode).
+    /// gets them back as empty cache places, and the cache places past them keep their blobs.  No expert read may be in use while they are lent (a prompt, not decode).
     virtual void* lend(uint64_t bytes) { (void) bytes; return nullptr; }
     /// True when (layer, expert)'s blob is in RAM or already being read into it, so asking for it reads nothing more
     /// from the files (a source that holds every blob in RAM: always).
@@ -539,6 +539,7 @@ private:
     uint64_t lend_bytes_ = 0;
     size_t lend_first_ = 0;
     bool lent_ = false;
+    std::vector<int> lent_slots_;                    ///< the segment's slots the lent bytes cover
     bool lend_pinned_ = false;                       ///< page-locked at the first lend
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     /// The slot for (layer, expert)'s blob, its bookkeeping done; `fill` is set when its bytes must still be read.
