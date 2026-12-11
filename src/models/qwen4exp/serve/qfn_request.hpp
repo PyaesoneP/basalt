@@ -145,7 +145,11 @@ private:
     bool dec_timing{};
     struct DecSnap {
         double wait, pool, host, plan, actq, jobs, run, peer_wait;
+        double readwait, poolrun;   ///< the run section split: blob_wait stalls against the pool's execution
         int64_t misses, entries, hits, pcie, peer;
+        int64_t nwaits, nwaited;
+        int64_t fills;              ///< blobs a file read had to produce, and their bytes
+        double fillmb;
     };
     DecSnap ds0{};
     double dt_run{};

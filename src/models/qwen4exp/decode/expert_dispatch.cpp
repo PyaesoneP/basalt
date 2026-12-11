@@ -376,7 +376,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.job_of[(size_t) e] = (int16_t) ncpu;
         cpu_e[ncpu++] = e;
     }
-    if (ncpu > 0) d.src->layer_blobs_start(d.layers, cpu_e, ncpu, cpu_b, cpu_pend);
+    if (ncpu > 0) {
+        d.src->layer_blobs_start(d.layers, cpu_e, ncpu, cpu_b, cpu_pend);
+        int nfill = 0;
+        for (int q = 0; q < ncpu; ++q) nfill += cpu_pend[q] ? 1 : 0;
+        if (nfill > 0) {
+            d.n_fills += nfill;
+            d.fill_mb += (double) nfill * (double) basalt::kernels::cpu::expert_layout().blob_bytes(d.layers) / 1e6;
+        }
+    }
     for (int q = 0; q < ncpu; ++q) d.job_of[(size_t) cpu_e[q]] = -1;
     int njobs = 0;
     for (int64_t t = 0; t < n_tok; ++t)
@@ -444,16 +452,27 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int ready = nr;
         for (int q = 0; q < njobs; ++q)
             if (cpu_pend[q]) d.jobs_run[(size_t) nr] = d.jobs_multi[(size_t) q], q_of[nr++] = q;
+        const auto nw = [] { return std::chrono::steady_clock::now(); };
+        const auto el = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         if (ready == njobs) {
+            const auto p0 = nw();
             d.pool->run_split_multi_native(f, d.jobs_run.data(), njobs);
+            d.ms_poolrun += el(p0, nw());
         } else {
             if (ready > 0) d.pool->start_split_multi_native(f, d.jobs_run.data(), ready);
             for (int at = ready; at < njobs;) {
+                if (!d.src->blob_ready(q_of[at])) ++d.n_waited;
+                const auto w0 = nw();
                 d.src->blob_wait(q_of[at]);
+                const auto w1 = nw();
+                d.ms_readwait += el(w0, w1);
+                ++d.n_waits;
                 int end = at + 1;
                 while (end < njobs && d.src->blob_ready(q_of[end])) ++end;
+                const auto p0 = nw();
                 if (at == ready && ready > 0) d.pool->finish_split_multi_native();
                 d.pool->run_split_multi_native(f, d.jobs_run.data() + at, end - at);
+                d.ms_poolrun += el(p0, nw());
                 at = end;
             }
         }

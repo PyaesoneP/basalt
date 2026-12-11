@@ -135,6 +135,11 @@ struct ExpertDispatch {
     /// (the PCIe share, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
+    /// the run section split: blob_wait stalls (a staged blob's read not done yet) against the pool's own execution
+    double ms_readwait = 0, ms_poolrun = 0;
+    int64_t n_waits = 0, n_waited = 0;   ///< blob_wait calls, and of those the ones that actually blocked
+    int64_t n_fills = 0;                 ///< blobs of these layers a file read had to produce (pending)
+    double fill_mb = 0;                  ///< their bytes, the blob size of the layer read
     /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off), which the driver
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;

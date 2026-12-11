@@ -24,8 +24,10 @@ FILE* tk_log_file() {
 QfnRequest::DecSnap QfnRequest::dec_snap() {
     return DecSnap{runtime_.ver.ms_wait, runtime_.ver.ms_pool, runtime_.ver.ms_host, runtime_.drive.d.ms_plan, runtime_.drive.d.ms_actq, runtime_.drive.d.ms_jobs,
                    runtime_.drive.d.ms_run, runtime_.drive.d.peer != nullptr ? runtime_.drive.d.peer->ms_wait : 0.0,
+                   runtime_.drive.d.ms_readwait, runtime_.drive.d.ms_poolrun,
                    runtime_.drive.d.multi_misses, runtime_.drive.d.multi_entries, runtime_.drive.d.cache_hits, runtime_.drive.d.pcie_experts,
-                   runtime_.drive.d.peer_entries};
+                   runtime_.drive.d.peer_entries, runtime_.drive.d.n_waits, runtime_.drive.d.n_waited,
+                   runtime_.drive.d.n_fills, runtime_.drive.d.fill_mb};
 }
 
 Flow QfnRequest::decode_begin() {

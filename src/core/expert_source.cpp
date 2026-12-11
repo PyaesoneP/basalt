@@ -250,6 +250,34 @@ struct FileExpertSource::RoleReaders {
         ~ChunkBuf() { basalt::platform::free_aligned(data); }
     };
     static inline std::atomic<uint64_t> chunks_ok{0}, chunks_fallback{0};
+    // Where a fill's latency goes (the application-cache log line): all fields under `mu`.
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point t0;                 ///< the batch was started
+    uint64_t st_fill_us = 0, st_fills = 0, st_fill_max_us = 0;   ///< issue -> every task of the blob read
+    uint64_t st_claim_us = 0, st_read_us = 0, st_tasks = 0;      ///< per task: queued, then read
+    uint64_t seen_fill_us = 0, seen_fills = 0, seen_claim_us = 0, seen_read_us = 0, seen_tasks = 0;
+    static uint64_t us_of(Clock::duration d) {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+    }
+    /// The averages since the last call (ms): a fill from the batch's start to its last task, the queueing and
+    /// reading of one task, and how many fills that was.
+    void take_fill_stats(double& fill_ms, double& fill_max_ms, double& claim_ms, double& read_ms, uint64_t& fills,
+                         uint64_t& tasks) {
+        std::lock_guard<std::mutex> g(mu);
+        const uint64_t f = st_fills - seen_fills, fu = st_fill_us - seen_fill_us, t = st_tasks - seen_tasks;
+        const uint64_t cu = st_claim_us - seen_claim_us, ru = st_read_us - seen_read_us;
+        fill_ms = f ? (double) fu / (double) f / 1000.0 : 0.0;
+        fill_max_ms = (double) st_fill_max_us / 1000.0;   // the batch's worst fill since the engine started
+        claim_ms = t ? (double) cu / (double) t / 1000.0 : 0.0;
+        read_ms = t ? (double) ru / (double) t / 1000.0 : 0.0;
+        fills = f;
+        tasks = t;
+        seen_fill_us = st_fill_us;
+        seen_fills = st_fills;
+        seen_claim_us = st_claim_us;
+        seen_read_us = st_read_us;
+        seen_tasks = st_tasks;
+    }
     /// The pieces' bytes read through the buffered descriptors, each from the mapping when its read fails.
     static void read_roles(const FilePiece* pc, int n, uint8_t* dst) {
         for (int i = 0; i < n; ++i) {
@@ -325,12 +353,23 @@ struct FileExpertSource::RoleReaders {
             cv.wait(lk, [&] { return quit || (live && next < batch.size()); });
             if (quit) return;
             const Task& t = batch[next++];
+            const auto tc = Clock::now();
             lk.unlock();
             read(t);
+            const auto te = Clock::now();
             lk.lock();
+            st_claim_us += us_of(tc - t0);
+            st_read_us += us_of(te - tc);
+            ++st_tasks;
             --left;
             if (busy != nullptr) busy->fetch_sub(1, std::memory_order_acq_rel);
-            if (--left_of[(size_t) t.blob] == 0) done_cv.notify_all();
+            if (--left_of[(size_t) t.blob] == 0) {
+                const uint64_t d = us_of(te - t0);
+                st_fill_us += d;
+                ++st_fills;
+                if (d > st_fill_max_us) st_fill_max_us = d;
+                done_cv.notify_all();
+            }
         }
     }
     // the caller fills `batch` and `left_of` (its tasks per blob), then starts it
@@ -340,6 +379,7 @@ struct FileExpertSource::RoleReaders {
         left = batch.size();
         if (busy != nullptr) busy->fetch_add((int) left, std::memory_order_acq_rel);
         live = true;
+        t0 = Clock::now();
         cv.notify_all();
     }
     void wait(int i) {
@@ -1106,10 +1146,14 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
     }
     role_readers_->start();
     if (direct_on() && direct_hits_ + direct_misses_ > 0 && (direct_hits_ + direct_misses_) / 9600 != (direct_hits_ + direct_misses_ - (uint64_t) n) / 9600) {
-        basalt::log::info("basalt", "application cache: %llu hits, %llu misses (%.1f%% hit); GPU-cache fills: %llu from it, %llu read; chunks %llu ok, %llu short", (unsigned long long) direct_hits_,
+        double f_ms = 0, f_max = 0, q_ms = 0, r_ms = 0;
+        uint64_t f_n = 0, t_n = 0;
+        role_readers_->take_fill_stats(f_ms, f_max, q_ms, r_ms, f_n, t_n);
+        basalt::log::info("basalt", "application cache: %llu hits, %llu misses (%.1f%% hit); GPU-cache fills: %llu from it, %llu read; chunks %llu ok, %llu short; fills %.2f ms issue->ready (max %.2f, %llu), queue %.2f + read %.2f ms/task (%llu)", (unsigned long long) direct_hits_,
                           (unsigned long long) direct_misses_, 100.0 * (double) direct_hits_ / (double) (direct_hits_ + direct_misses_),
                           (unsigned long long) direct_blob_hits_, (unsigned long long) direct_blob_reads_,
-                          (unsigned long long) RoleReaders::chunks_ok.load(), (unsigned long long) RoleReaders::chunks_fallback.load());
+                          (unsigned long long) RoleReaders::chunks_ok.load(), (unsigned long long) RoleReaders::chunks_fallback.load(),
+                          f_ms, f_max, (unsigned long long) f_n, q_ms, r_ms, (unsigned long long) t_n);
         if (ahead_issued_ > 0)
             basalt::log::info("basalt", "read-ahead: %llu blobs read ahead, %llu asked for (%llu of them still being read), "
                               "%llu dropped unread, %llu evicted unused, %llu promoted", (unsigned long long) ahead_issued_,
