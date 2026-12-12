@@ -69,9 +69,10 @@ int resident_plan(Context& context) {
     // complement to size it from, so it stays at 8192.
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
     // a layer-major read sizes the streamed ring, so it is decided before any prompt buffer is: one card and no
-    // parallel slots (a draft layer takes each chunk's rows in the last layer's pass)
+    // parallel slots (a draft layer takes each chunk's rows in the last layer's pass).  --read-ahead-train reads a chunk
+    // through every layer before the next: its sums pair a layer with the router two layers on.
     {
-        const bool lm_ok = o.prefill_layer_major > 0 && o.batch <= 0 && o.gpus.cards.size() <= 1;
+        const bool lm_ok = o.prefill_layer_major > 0 && o.batch <= 0 && o.gpus.cards.size() <= 1 && o.read_ahead_train.empty();
         basalt::prefill::Prefill::set_layer_major(lm_ok ? o.prefill_layer_major : 0);
         // its passes stream every expert of a layer once per group, so a chunk from 2,048 tokens streams them all (by
         // then its routing covers nearly every expert anyway): the chunk a draft layer's or the KV's VRAM leaves still

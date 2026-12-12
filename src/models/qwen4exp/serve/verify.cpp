@@ -3,6 +3,7 @@
 #include "qfn_state.hpp"
 #include "../decode/verify/cpu_warm.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/read_ahead_predictor.hpp"
 #include <memory>
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -164,20 +165,27 @@ int QfnRuntime::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    // the read-ahead (--read-ahead): only a source with an application cache reads ahead
-    if (const int most = o.read_ahead; most > 0 && o.direct_cache_bytes > 0) {
-        auto ahead = std::make_shared<basalt::core::AheadRouter>();
-        ahead->n_layers = (int) g.n_layers;
-        ahead->n_embd = (int) g.n_embd;
-        ahead->n_expert = (int) g.n_expert;
-        ahead->top = (int) ss.k;
-        ahead->most = most;
-        ahead->lead = 2;
-        if (basalt::core::verify_detail::router_codes(wt, g, &ahead->q, &ahead->s, nullptr, nullptr)) {
+    // the read-ahead (--read-ahead): a learned predictor, scored for a source with an application cache
+    if (!o.read_ahead.empty()) {
+        auto ahead = std::make_shared<basalt::core::ReadAheadPredictor>();
+        std::string e;
+        if (!basalt::core::load_read_ahead_predictor(o.read_ahead, *ahead, e)) {
+            basalt::log::error("basalt serve", "--read-ahead: %s", e.c_str());
+            return 1;
+        }
+        if (ahead->n_layers != (int) g.n_layers || ahead->n_embd != (int) g.n_embd ||
+            ahead->n_expert != (int) g.n_expert || ahead->k != (int) ss.k || ahead->fingerprint != routers_fingerprint()) {
+            basalt::log::error("basalt serve", "--read-ahead: %s was learned with other routers; learn it again with "
+                               "--read-ahead-train", o.read_ahead.c_str());
+            return 1;
+        }
+        if (o.direct_cache_bytes == 0) {
+            basalt::log::warn("basalt serve", "read-ahead is off: it reads into the application cache (--direct-cache-gib)");
+        } else {
+            basalt::log::info("basalt serve", "read-ahead: each layer's likeliest experts, predicted %d layers before "
+                              "(learned from %llu prompt tokens)", ahead->lead, (unsigned long long) ahead->tokens);
             drive.d.ahead = std::move(ahead);
-            basalt::log::info("basalt serve", "read-ahead: the next 2 layers' likeliest %d experts each", most);
-        } else
-            basalt::log::warn("basalt serve", "read-ahead is off: a router is not a BF16 table");
+        }
     }
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
@@ -292,6 +300,15 @@ int QfnRuntime::capture_windows() {
     kv_short = false;   // the last kv_fit refused: the cells would take the cache below its floor
     kv_keep_routed = false;
     return 0;
+}
+
+// The routers' fingerprint (core/read_ahead_predictor.hpp): a predictor is used only beside the routers it was
+// learned beside.  0 when a router is not a BF16 table.
+uint64_t QfnRuntime::routers_fingerprint() const {
+    std::vector<int8_t> q;
+    std::vector<float> sc;
+    if (!basalt::core::verify_detail::router_codes(wt, g, &q, &sc, nullptr, nullptr)) return 0;
+    return basalt::core::router_fingerprint(q.data(), q.size());
 }
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/read_ahead_predictor.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -14,23 +15,12 @@ namespace basalt::core {
 class PeerExperts;
 struct AheadWorker;
 
-/// The read-ahead's predictor: every layer's router in int8 with one scale per 32 values.  At layer l a helper thread
-/// scores the routers of layers l + 1 .. l + lead on layer l's FFN input and asks the source to read the likeliest
-/// experts no GPU holds before those layers route (ExpertSource::read_ahead), so the drive has several reads in
-/// flight where a layer alone asks for about one.  A prediction only: what is computed is unchanged.
-struct AheadRouter {
-    std::vector<int8_t> q;   ///< [n_layers][n_expert][n_embd]
-    std::vector<float> s;    ///< [n_layers][n_expert][n_embd / 32]
-    int n_layers = 0, n_embd = 0, n_expert = 0;
-    int top = 0;    ///< each token's top experts the prediction takes
-    int most = 0;   ///< at most this many experts read ahead per layer
-    int lead = 1;   ///< layers ahead: at layer l the routers of l + 1 .. l + lead are scored
-};
-
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing.
 struct ExpertDispatch {
-    /// The read-ahead (null: off).
-    std::shared_ptr<const AheadRouter> ahead;
+    /// The read-ahead (null: off): at layer l a helper thread scores the predictor of layer l + lead on layer l's FFN
+    /// input and asks the source to read those experts no GPU holds before that layer routes (ExpertSource::read_ahead),
+    /// so the drive has reads in flight ahead of the layers.  A prediction only: what is computed is unchanged.
+    std::shared_ptr<const ReadAheadPredictor> ahead;
     std::shared_ptr<AheadWorker> ahead_worker;   ///< the predictor's thread, started at the first layer
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;

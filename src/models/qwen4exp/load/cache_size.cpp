@@ -1,5 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/core/read_ahead_predictor.hpp"
+#include "basalt/models/qwen4exp/prefill/read_ahead_train.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -60,6 +62,22 @@ int cache_size(Context& context) {
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
         const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
         basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, std::min(split, outside));
+    }
+    // --read-ahead-train: the predictor's sums take their VRAM before the cache sizes itself
+    if (o.serve && !o.read_ahead_train.empty()) {
+        if (multi_gpu || o.batch > 0 || o.prefill_chunk <= 0) {
+            basalt::log::error("basalt generate", "--read-ahead-train needs one card, no --batch and the batched prompt path");
+            return 1;
+        }
+        if (!basalt::prefill::ReadAheadTrainer::start((int) g.n_layers, (int) g.n_embd, (int) g.n_expert,
+                                                      basalt::core::kReadAheadLead, o.prefill_chunk, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        basalt::log::info("basalt generate", "read-ahead-train: learning from the prompts read, saved to %s on exit (%zu MiB of VRAM)",
+                          o.read_ahead_train.c_str(),
+                          basalt::prefill::ReadAheadTrainer::device_bytes((int) g.n_layers, (int) g.n_embd, (int) g.n_expert,
+                                                                          basalt::core::kReadAheadLead, o.prefill_chunk) >> 20);
     }
     basalt::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena

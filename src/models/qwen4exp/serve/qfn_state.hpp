@@ -225,6 +225,8 @@ public:
     void rerank_ram();
     Flow run_request() override;
     int batch_check();
+    /// The routers' fingerprint a read-ahead predictor is learned beside (core/read_ahead_predictor.hpp).
+    uint64_t routers_fingerprint() const;
     bool slot0_solo() const override { return slot0_is_solo; }
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot]; }
 

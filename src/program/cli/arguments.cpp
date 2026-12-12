@@ -165,16 +165,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             o.direct_cache_bytes = (uint64_t) (gib * 1073741824.0);
         }
-        else if (a == "--read-ahead") {   // the application cache's read-ahead (include/basalt/core/ram_load.hpp)
-            const char* raw = next("--read-ahead");
-            char* end = nullptr;
-            const long n = std::strtol(raw, &end, 10);
-            if (end == raw || *end != '\0' || n < 0 || n > 32) {
-                basalt::log::error("basalt generate", "--read-ahead needs a number of experts from 0 to 32");
-                return 2;
-            }
-            o.read_ahead = (int) n;
-        }
+        else if (a == "--read-ahead") o.read_ahead = next("--read-ahead");   // core/read_ahead_predictor.hpp
+        else if (a == "--read-ahead-train") o.read_ahead_train = next("--read-ahead-train");
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");
             char* end = nullptr;
