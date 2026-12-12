@@ -78,9 +78,9 @@ int cache_size(Context& context) {
         }
         basalt::log::info("basalt generate", "read-ahead-train: learning from the prompts read, saved to %s on exit "
                           "(%zu MiB of VRAM, %zu MiB of RAM)", o.read_ahead_train.c_str(),
-                          basalt::prefill::ReadAheadTrainer::device_bytes((int) g.n_layers, (int) g.n_embd, (int) g.n_expert,
-                                                                          basalt::core::kReadAheadLead) >> 20,
-                          basalt::prefill::ReadAheadTrainer::host_bytes((int) g.n_embd, basalt::core::kReadAheadLead, rows) >> 20);
+                          basalt::prefill::ReadAheadTrainer::device_bytes((int) g.n_embd, (int) g.n_expert) >> 20,
+                          basalt::prefill::ReadAheadTrainer::host_bytes((int) g.n_layers, (int) g.n_embd, (int) g.n_expert,
+                                                                        basalt::core::kReadAheadLead, rows) >> 20);
     }
     basalt::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena
