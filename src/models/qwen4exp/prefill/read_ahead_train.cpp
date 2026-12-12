@@ -24,24 +24,26 @@ constexpr int kSolveThreads = 4;
 ReadAheadTrainer* ReadAheadTrainer::active() { return g_active.get(); }
 
 ReadAheadTrainer* ReadAheadTrainer::start(int n_layers, int n_embd, int n_expert, int lead, int64_t rows,
-                                          std::string& err) {
+                                          std::string& err, int64_t piece) {
     auto t = std::make_unique<ReadAheadTrainer>();
-    if (!t->init(n_layers, n_embd, n_expert, lead, rows, err)) return nullptr;
+    if (!t->init(n_layers, n_embd, n_expert, lead, rows, piece, err)) return nullptr;
     g_active = std::move(t);
     return g_active.get();
 }
 
-size_t ReadAheadTrainer::device_bytes(int n_layers, int n_embd, int n_expert, int lead, int64_t rows) {
+size_t ReadAheadTrainer::device_bytes(int n_layers, int n_embd, int n_expert, int lead, int64_t piece) {
     const size_t src = (size_t) std::max(0, n_layers - lead), N = (size_t) n_embd, NE = (size_t) n_expert;
-    return src * (N * N + N + N * NE + NE) * 4 + (size_t) rows * (lead * N + NE + 1) * 2;
+    return src * (N * N + N + N * NE + NE) * 4 + (size_t) piece * (N + NE + 1) * 2;
 }
 
-bool ReadAheadTrainer::init(int n_layers, int n_embd, int n_expert, int lead, int64_t rows, std::string& err) {
+bool ReadAheadTrainer::init(int n_layers, int n_embd, int n_expert, int lead, int64_t rows, int64_t piece,
+                            std::string& err) {
     n_layers_ = n_layers;
     n_embd_ = n_embd;
     n_expert_ = n_expert;
     lead_ = lead;
     rows_ = rows;
+    piece_ = piece;
     cudaGetDevice(&device_);
     const size_t src = (size_t) (n_layers - lead), N = (size_t) n_embd, NE = (size_t) n_expert;
     cublasHandle_t h = nullptr;
@@ -52,11 +54,19 @@ bool ReadAheadTrainer::init(int n_layers, int n_embd, int n_expert, int lead, in
     handle_ = h;
     const bool ok = cudaMalloc(&A_, src * N * N * 4) == cudaSuccess && cudaMalloc(&ax_, src * N * 4) == cudaSuccess &&
                     cudaMalloc(&C_, src * N * NE * 4) == cudaSuccess && cudaMalloc(&cz_, src * NE * 4) == cudaSuccess &&
-                    cudaMalloc(&ring_, (size_t) lead * rows * N * 2) == cudaSuccess &&
-                    cudaMalloc(&zb_, (size_t) rows * NE * 2) == cudaSuccess &&
-                    cudaMalloc(&ones_, (size_t) rows * 2) == cudaSuccess;
+                    cudaMalloc(&xd_, (size_t) piece * N * 2) == cudaSuccess &&
+                    cudaMalloc(&zb_, (size_t) piece * NE * 2) == cudaSuccess &&
+                    cudaMalloc(&ones_, (size_t) piece * 2) == cudaSuccess;
     if (!ok) {
-        err = "read-ahead-train: no VRAM for the sums (" + std::to_string(device_bytes(n_layers, n_embd, n_expert, lead, rows) >> 20) +
+        (void) cudaGetLastError();
+        err = "read-ahead-train: no VRAM for the sums (" +
+              std::to_string(device_bytes(n_layers, n_embd, n_expert, lead, piece) >> 20) + " MiB)";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &ring_, host_bytes(n_embd, lead, rows), cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ring_ = nullptr;
+        err = "read-ahead-train: no page-locked RAM for the rows (" + std::to_string(host_bytes(n_embd, lead, rows) >> 20) +
               " MiB)";
         return false;
     }
@@ -64,62 +74,86 @@ bool ReadAheadTrainer::init(int n_layers, int n_embd, int n_expert, int lead, in
     cudaMemset(ax_, 0, src * N * 4);
     cudaMemset(C_, 0, src * N * NE * 4);
     cudaMemset(cz_, 0, src * NE * 4);
-    const std::vector<uint16_t> one((size_t) rows, 0x3F80);   // bf16 1.0
-    cudaMemcpy(ones_, one.data(), (size_t) rows * 2, cudaMemcpyHostToDevice);
+    const std::vector<uint16_t> one((size_t) piece, 0x3F80);   // bf16 1.0
+    cudaMemcpy(ones_, one.data(), (size_t) piece * 2, cudaMemcpyHostToDevice);
     n_.assign(src, 0);
-    tags_.assign((size_t) lead, Tag{});
+    entries_.assign((size_t) lead, {});
     return true;
 }
 
 ReadAheadTrainer::~ReadAheadTrainer() {
-    for (void* p : {(void*) A_, (void*) ax_, (void*) C_, (void*) cz_, (void*) ring_, (void*) zb_, (void*) ones_})
+    for (void* p : {(void*) A_, (void*) ax_, (void*) C_, (void*) cz_, (void*) xd_, (void*) zb_, (void*) ones_})
         if (p != nullptr) cudaFree(p);
+    if (ring_ != nullptr) cudaFreeHost(ring_);
     if (handle_ != nullptr) cublasDestroy((cublasHandle_t) handle_);
 }
 
 void ReadAheadTrainer::add(int l, int64_t p0, int64_t T, const uint16_t* x, const float* logits, void* stream) {
     if (handle_ == nullptr || l < 0 || l >= n_layers_ || T < 1) return;
     if (T > rows_) {
-        if (!too_long_) basalt::log::warn("read-ahead-train", "a prompt chunk of %lld tokens is longer than the sums take (%lld); left out",
+        if (!too_long_) basalt::log::warn("read-ahead-train", "a prompt chunk of %lld tokens is longer than the rows kept (%lld); left out",
                                           (long long) T, (long long) rows_);
         too_long_ = true;
         return;
     }
+    cudaStream_t cs = (cudaStream_t) stream;
     cublasHandle_t h = (cublasHandle_t) handle_;
-    cublasSetStream(h, (cudaStream_t) stream);
-    const int N = n_embd_, NE = n_expert_, t = (int) T;
-    const int slot = l % lead_;
-    uint16_t* xs = ring_ + (size_t) slot * rows_ * N;
-    const float one = 1.0f;
-    const Tag& tag = tags_[(size_t) slot];
-    if (l >= lead_ && tag.layer == l - lead_ && tag.p0 == p0 && tag.T == T) {
-        // cuBLAS is column-major: a row-major [T][N] block is an N x T matrix with leading dimension N
+    cublasSetStream(h, cs);
+    const int N = n_embd_, NE = n_expert_;
+    const size_t b = (size_t) (l % lead_);   // the buffer of layer l, and of the layer `lead` before it
+    std::vector<Entry>& es = entries_[b];
+    uint16_t* const buf = ring_ + b * (size_t) rows_ * (size_t) N;
+    auto find = [&]() -> Entry* {
+        for (Entry& e : es)
+            if (e.p0 == p0 && e.T == T) return &e;
+        return nullptr;
+    };
+    Entry* e = find();
+    if (l >= lead_ && e != nullptr && e->layer == l - lead_) {
+        // cuBLAS is column-major: a row-major [r][N] block is an N x r matrix with leading dimension N
         const int s = l - lead_;
         float* A = A_ + (size_t) s * N * N;
         float* C = C_ + (size_t) s * N * NE;   // row-major [N][NE] = column-major NE x N
-        to_bf16(logits, zb_, T * NE, stream);
-        const cublasStatus_t st[4] = {
-            cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, N, N, t, &one, xs, CUDA_R_16BF, N, xs, CUDA_R_16BF, N, &one, A,
-                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-            cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, N, 1, t, &one, xs, CUDA_R_16BF, N, ones_, CUDA_R_16BF, t, &one,
-                         ax_ + (size_t) s * N, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-            cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, NE, N, t, &one, zb_, CUDA_R_16BF, NE, xs, CUDA_R_16BF, N, &one, C,
-                         CUDA_R_32F, NE, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-            cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, NE, 1, t, &one, zb_, CUDA_R_16BF, NE, ones_, CUDA_R_16BF, t, &one,
-                         cz_ + (size_t) s * NE, CUDA_R_32F, NE, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)};
-        for (const cublasStatus_t e : st)
-            if (e != CUBLAS_STATUS_SUCCESS) {
-                basalt::log::error("read-ahead-train", "a sum's product failed (cuBLAS status %d); learning stops", (int) e);
-                cublasDestroy(h);
-                handle_ = nullptr;
-                return;
-            }
+        const float one = 1.0f;
+        for (int64_t o = 0; o < T; o += piece_) {
+            const int r = (int) std::min(piece_, T - o);
+            cudaMemcpyAsync(xd_, buf + (size_t) (e->off + o) * N, (size_t) r * N * 2, cudaMemcpyHostToDevice, cs);
+            to_bf16(logits + (size_t) o * NE, zb_, (int64_t) r * NE, stream);
+            const cublasStatus_t st[4] = {
+                cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, N, N, r, &one, xd_, CUDA_R_16BF, N, xd_, CUDA_R_16BF, N, &one, A,
+                             CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, N, 1, r, &one, xd_, CUDA_R_16BF, N, ones_, CUDA_R_16BF, r, &one,
+                             ax_ + (size_t) s * N, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, NE, N, r, &one, zb_, CUDA_R_16BF, NE, xd_, CUDA_R_16BF, N, &one, C,
+                             CUDA_R_32F, NE, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, NE, 1, r, &one, zb_, CUDA_R_16BF, NE, ones_, CUDA_R_16BF, r, &one,
+                             cz_ + (size_t) s * NE, CUDA_R_32F, NE, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)};
+            for (const cublasStatus_t q : st)
+                if (q != CUBLAS_STATUS_SUCCESS) {
+                    basalt::log::error("read-ahead-train", "a sum's product failed (cuBLAS status %d); learning stops", (int) q);
+                    cublasDestroy(h);
+                    handle_ = nullptr;
+                    return;
+                }
+        }
         n_[(size_t) s] += (uint64_t) T;
     }
-    if (l < n_layers_ - lead_) {   // a source layer: its rows wait for the router `lead` layers on
-        cudaMemcpyAsync(xs, x, (size_t) T * N * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
-        tags_[(size_t) slot] = Tag{l, p0, T};
+    if (l >= n_layers_ - lead_) return;   // no router `lead` layers on
+    // a source layer: its rows go in this chunk's place, else after the rows of layer l already kept (the rows of
+    // other layers are spent)
+    if (e == nullptr) {
+        es.erase(std::remove_if(es.begin(), es.end(), [&](const Entry& q) { return q.layer != l; }), es.end());
+        int64_t end = 0;
+        for (const Entry& q : es) end = std::max(end, q.off + q.T);
+        if (end + T > rows_) {
+            es.clear();
+            end = 0;
+        }
+        es.push_back(Entry{l, p0, T, end});
+        e = &es.back();
     }
+    e->layer = l;
+    cudaMemcpyAsync(buf + (size_t) e->off * N, x, (size_t) T * N * 2, cudaMemcpyDeviceToHost, cs);
 }
 
 bool ReadAheadTrainer::save(const std::string& path, int k, uint64_t fingerprint, std::string& err) {

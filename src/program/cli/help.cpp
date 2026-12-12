@@ -234,7 +234,7 @@ void usage() {
                  "                       layer's experts two layers before it routes, and those are read into that cache\n"
                  "                       meanwhile; the drive then has reads in flight ahead of the layers (off when not set)\n"
                  "  --read-ahead-train FILE  --serve, one card: learn a read-ahead predictor from the prompts this server\n"
-                 "                       reads and write it to FILE on exit; prompts are read chunk by chunk meanwhile\n"
+                 "                       reads and write it to FILE on exit\n"
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
                  "                       auto when not set: what fits);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"

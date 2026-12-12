@@ -69,15 +69,18 @@ int cache_size(Context& context) {
             basalt::log::error("basalt generate", "--read-ahead-train needs one card, no --batch and the batched prompt path");
             return 1;
         }
+        // a source layer's rows wait for a whole layer-major group, else for one chunk
+        const int64_t rows = std::max<int64_t>(o.prefill_chunk, o.prefill_layer_major);
         if (!basalt::prefill::ReadAheadTrainer::start((int) g.n_layers, (int) g.n_embd, (int) g.n_expert,
-                                                      basalt::core::kReadAheadLead, o.prefill_chunk, err)) {
+                                                      basalt::core::kReadAheadLead, rows, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        basalt::log::info("basalt generate", "read-ahead-train: learning from the prompts read, saved to %s on exit (%zu MiB of VRAM)",
-                          o.read_ahead_train.c_str(),
+        basalt::log::info("basalt generate", "read-ahead-train: learning from the prompts read, saved to %s on exit "
+                          "(%zu MiB of VRAM, %zu MiB of RAM)", o.read_ahead_train.c_str(),
                           basalt::prefill::ReadAheadTrainer::device_bytes((int) g.n_layers, (int) g.n_embd, (int) g.n_expert,
-                                                                          basalt::core::kReadAheadLead, o.prefill_chunk) >> 20);
+                                                                          basalt::core::kReadAheadLead) >> 20,
+                          basalt::prefill::ReadAheadTrainer::host_bytes((int) g.n_embd, basalt::core::kReadAheadLead, rows) >> 20);
     }
     basalt::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena

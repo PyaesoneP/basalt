@@ -1,7 +1,8 @@
 // --read-ahead-train's device sums and solve (prefill/read_ahead_train.hpp) against the same ridge regression summed
 // on the host in double: random BF16 inputs and FP32 logits that are a linear map of the inputs two layers before
 // plus noise, for a few layers: chunks in the prompt path's order (each chunk through every layer), one chunk of more
-// rows than the sums take, and two chunks in layer-major order whose mismatched pairs must be left out.
+// rows than the trainer keeps (left out), and two groups of chunks in layer-major order (each layer through every chunk
+// of the group), all taken by the device in pieces smaller than a chunk.
 // The written predictor's int8 rows are compared with the reference's solved rows.  Exit 77 without a GPU.
 #include "basalt/core/read_ahead_predictor.hpp"
 #include "basalt/models/qwen4exp/prefill/read_ahead_train.hpp"
@@ -45,7 +46,7 @@ int main() {
         return 77;
     }
     std::string err;
-    basalt::prefill::ReadAheadTrainer* tr = basalt::prefill::ReadAheadTrainer::start(L, N, NE, LEAD, ROWS, err);
+    basalt::prefill::ReadAheadTrainer* tr = basalt::prefill::ReadAheadTrainer::start(L, N, NE, LEAD, ROWS, err, 13);
     if (tr == nullptr) {
         std::printf("read_ahead_train_test: %s\n", err.c_str());
         return 1;
@@ -113,20 +114,23 @@ int main() {
     }
     // a chunk longer than the sums take: left out
     for (int l = 0; l < L; ++l) tr->add(l, p0, ROWS + 1, nullptr, nullptr, st);   // refused before reading anything
-    // two chunks layer-major (every chunk's layer l, then l + 1): a pair counts only when the ring still holds the same
-    // chunk's source rows, which happens for the second chunk's layers 1 -> 3 and 2 -> 4
-    {
-        std::vector<std::vector<uint16_t>> xa, xb;
-        std::vector<std::vector<float>> za, zb;
-        chunk_data(20, xa, za);
-        chunk_data(20, xb, zb);
+    // layer-major groups: every chunk of a group at layer l, then at l + 1; the second group's chunks fill the rows kept
+    for (const std::vector<int64_t>& group : {std::vector<int64_t>{20, 20}, std::vector<int64_t>{16, 16, 16}}) {
+        std::vector<std::vector<std::vector<uint16_t>>> xs(group.size());
+        std::vector<std::vector<std::vector<float>>> zs(group.size());
+        for (size_t c = 0; c < group.size(); ++c) chunk_data(group[c], xs[c], zs[c]);
         for (int l = 0; l < L; ++l) {
-            feed(l, p0, 20, xa[(size_t) l], za[(size_t) l], 0);
-            feed(l, p0 + 20, 20, xb[(size_t) l], zb[(size_t) l], 1);
+            int64_t q = p0;
+            for (size_t c = 0; c < group.size(); ++c) {
+                feed(l, q, group[c], xs[c][(size_t) l], zs[c][(size_t) l], (int) (c % 2));
+                if (l >= LEAD) add_ref(l - LEAD, group[c], xs[c][(size_t) (l - LEAD)], zs[c][(size_t) l]);
+                q += group[c];
+            }
         }
-        add_ref(1, 20, xb[1], zb[3]);
-        add_ref(2, 20, xb[2], zb[4]);
-        p0 += 40;
+        for (const int64_t T : group) {
+            paired += (uint64_t) T;
+            p0 += T;
+        }
     }
     std::printf("tokens paired: %llu (expected %llu)\n", (unsigned long long) tr->tokens(), (unsigned long long) paired);
     const std::string path = (std::filesystem::temp_directory_path() / "basalt_read_ahead_train_test.pred").string();
