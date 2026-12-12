@@ -68,18 +68,41 @@ void ReadAheadPredictor::resize(int layers, int embd, int experts, int top_k, in
     b.assign((size_t) layers * experts, 0.0f);
 }
 
+int read_ahead_pick(const float* z, int64_t n_tok, int n_expert, int k, float margin,
+                    const std::function<bool(int)>& skip, int32_t* out, int most) {
+    if (n_expert > 512 || k < 1 || k > n_expert || most < 1) return 0;
+    const int NE = n_expert;
+    float best[512], sorted[512];
+    std::fill(best, best + NE, -INFINITY);
+    for (int64_t i = 0; i < n_tok; ++i) {
+        const float* zi = z + (size_t) i * NE;
+        std::copy(zi, zi + NE, sorted);
+        std::nth_element(sorted, sorted + (k - 1), sorted + NE, std::greater<float>());
+        const float kth = sorted[k - 1];
+        for (int e = 0; e < NE; ++e) best[e] = std::max(best[e], zi[e] - kth);
+    }
+    int np = 0;
+    for (int e = 0; e < NE; ++e) {
+        if (!(best[e] >= margin) || skip(e)) continue;
+        if (np == most && best[e] <= best[out[most - 1]]) continue;
+        int j = np < most ? np++ : most - 1;
+        while (j > 0 && best[out[j - 1]] < best[e]) { out[j] = out[j - 1]; --j; }
+        out[j] = e;
+    }
+    return np;
+}
+
 int ReadAheadPredictor::pick(int t, const float* x_f, int64_t n_tok, const std::function<bool(int)>& skip,
                              int32_t* out, int most) const {
     if (t < lead || t >= n_layers || n_expert > 512 || k < 1 || k > n_expert || most < 1) return 0;
     const int N = n_embd, NE = n_expert, NB = N / 32;
     thread_local std::vector<int16_t> xq;
     thread_local std::vector<int8_t> x8;
-    thread_local std::vector<float> xs;
+    thread_local std::vector<float> xs, z;
     xq.resize((size_t) N);
     x8.resize((size_t) N);
     xs.resize((size_t) NB);
-    float best[512], z[512], sorted[512];
-    std::fill(best, best + NE, -INFINITY);
+    z.resize((size_t) n_tok * NE);
     const int8_t* Q = q.data() + (size_t) t * NE * N;
     const float* S = s.data() + (size_t) t * NE * NB;
     const float* B = b.data() + (size_t) t * NE;
@@ -87,20 +110,10 @@ int ReadAheadPredictor::pick(int t, const float* x_f, int64_t n_tok, const std::
         const float* x = x_f + (size_t) i * N;
         for (int bl = 0; bl < NB; ++bl) quantize_block(x + bl * 32, x8.data() + bl * 32, xs[(size_t) bl]);
         for (int j = 0; j < N; ++j) xq[(size_t) j] = x8[(size_t) j];
-        for (int e = 0; e < NE; ++e) sorted[e] = z[e] = row_dot(Q + (size_t) e * N, S + (size_t) e * NB, xq.data(), xs.data(), NB) + B[e];
-        std::nth_element(sorted, sorted + (k - 1), sorted + NE, std::greater<float>());
-        const float kth = sorted[k - 1];
-        for (int e = 0; e < NE; ++e) best[e] = std::max(best[e], z[e] - kth);
+        for (int e = 0; e < NE; ++e)
+            z[(size_t) i * NE + e] = row_dot(Q + (size_t) e * N, S + (size_t) e * NB, xq.data(), xs.data(), NB) + B[e];
     }
-    int np = 0;
-    for (int e = 0; e < NE; ++e) {
-        if (!(best[e] >= kReadAheadMargin) || skip(e)) continue;
-        if (np == most && best[e] <= best[out[most - 1]]) continue;
-        int j = np < most ? np++ : most - 1;
-        while (j > 0 && best[out[j - 1]] < best[e]) { out[j] = out[j - 1]; --j; }
-        out[j] = e;
-    }
-    return np;
+    return read_ahead_pick(z.data(), n_tok, NE, k, kReadAheadMargin, skip, out, most);
 }
 
 void ReadAheadPredictor::set_layer(int t, const double* W) {

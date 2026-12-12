@@ -15,6 +15,12 @@ constexpr int kReadAheadMost = 32;
 /// A layer is predicted from the FFN input this many layers before it: one layer ahead leaves the drive no time.
 constexpr int kReadAheadLead = 2;
 
+/// The read-ahead's pick from predicted router logits z [n_tok][n_expert]: the experts some token's logit puts at least
+/// `margin` above that token's k-th, at most `most`, the largest lead first, none `skip(e)` turns down.  Returns the
+/// count written to `out`.
+int read_ahead_pick(const float* z, int64_t n_tok, int n_expert, int k, float margin,
+                    const std::function<bool(int)>& skip, int32_t* out, int most);
+
 /// For each layer t from `lead` on, a linear map from layer t - lead's FFN input to layer t's router logits: int8 rows
 /// with a scale per 32 values, and a bias.  Learned by ridge regression from the prompts a server read
 /// (--read-ahead-train).  A prediction only: what is computed is unchanged.
