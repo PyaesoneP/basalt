@@ -134,6 +134,17 @@ public:
     /// What the routing changes did since the start, one line each; empty when none applied.
     std::vector<std::string> route_report() const;
 
+    /// The read-ahead's approximate pass (approx_pass.cpp): layers l + 1 and l + 2 run again from the state layer l's
+    /// FFN read left, on scratch rows and a stream of their own, with each FFN its shared expert alone and each QSA
+    /// layer's attention left out, to give layer l + 2's router logits before that layer is reached.  It reads the
+    /// window's buffers and states and writes none of them, so what is computed is unchanged.  After init; one card,
+    /// no batch windows.  false (and `err`): the pack's layers are not the kind it runs.
+    bool approx_open(std::string& err);
+    /// Layer l + 2's approximate router logits [n_tok][n_expert] into `out` (host memory), from the window in flight
+    /// once layer l has routed; on the calling thread, one call at a time.  false: no window is open, or l + 2 is past
+    /// the last layer.
+    bool approx_logits(int64_t l, int n_tok, float* out);
+
     /// The watchdog's view of the window in flight: the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
     /// the device plan's words while a window is stalled - the ring CUDA0 last published and its tiers, and on the peer
@@ -379,6 +390,11 @@ public:
 
 private:
     struct WindowRecorder;
+    struct Approx;
+    Approx* ap_ = nullptr;
+    void approx_close();
+    /// Opens (run_begin) and closes (run_end, after the pass in flight ends) the window the pass may run in.
+    void approx_window(bool open);
     bool main_high_ = false;
     PeerExperts* peer_ = nullptr;
     std::vector<PeerExperts*> xpeers_;

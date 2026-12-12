@@ -115,6 +115,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     decode_events().record(DecodeEvents::kRunEntry, cs_, 1);
     if (!staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
+    approx_window(true);
     const bool do_ple = ss.ple.ready() && ple_stage();
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
@@ -389,6 +390,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int T = fl_.T;
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
+    approx_window(false);   // the read-ahead's pass in flight ends first
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel

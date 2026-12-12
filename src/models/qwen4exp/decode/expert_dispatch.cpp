@@ -38,19 +38,22 @@
 
 namespace basalt::core {
 
-// The predictor's thread: a layer's dispatch posts its FFN input at once and goes on; the likeliest experts of the
-// layer `lead` on are read ahead while this layer computes.  A post while the last job still runs is dropped.
+// The read-ahead's thread: a layer's dispatch posts its FFN input at once and goes on; the likeliest experts of the
+// layer `lead` on are read ahead while this layer computes, as the learned predictor (`P`) or the GPU's approximate
+// pass (`pass`) has them.  A post while the last job still runs is dropped.
 struct AheadWorker {
     std::thread th;
     std::mutex mu;
     std::condition_variable cv;
     bool pending = false, quit = false;
     std::shared_ptr<const ReadAheadPredictor> P;
+    std::function<bool(int64_t, int64_t, float*)> pass;
     ExpertSource* src = nullptr;
     const int32_t* host_res = nullptr;
     PeerExperts* peer = nullptr;
-    int64_t layer = 0, n_tok = 0;
-    std::vector<float> x;
+    int64_t layer = 0, n_tok = 0, n_expert = 0;   // layer: the one predicted
+    int k = 0;
+    std::vector<float> x, z;
     AheadWorker() { th = std::thread([this] { run(); }); }
     ~AheadWorker() {
         {
@@ -60,17 +63,20 @@ struct AheadWorker {
         cv.notify_all();
         th.join();
     }
-    void post(const ExpertDispatch& d, int64_t l, const float* x_f, int64_t nt) {
+    void post(const ExpertDispatch& d, int64_t l, const float* x_f, int64_t nt, int top_k) {
         {
             std::lock_guard<std::mutex> g(mu);
             if (pending) return;
-            P = d.ahead;
+            P = d.ahead_pass ? nullptr : d.ahead;
+            pass = d.ahead_pass;
             src = d.src;
             host_res = d.host_res;
             peer = d.peer;
             layer = l;
             n_tok = nt;
-            x.assign(x_f, x_f + (size_t) nt * (size_t) P->n_embd);
+            n_expert = d.n_expert;
+            k = top_k;
+            if (P) x.assign(x_f, x_f + (size_t) nt * (size_t) P->n_embd);
             pending = true;
         }
         cv.notify_one();
@@ -81,12 +87,20 @@ struct AheadWorker {
             cv.wait(lk, [&] { return quit || pending; });
             if (quit) return;
             lk.unlock();
-            const int t = (int) layer, NE = P->n_expert;
-            int32_t pick[kReadAheadMost];
-            const int np = P->pick(t, x.data(), n_tok, [&](int e) {
+            const int t = (int) layer, NE = (int) n_expert;
+            auto skip = [&](int e) {
                 return (host_res != nullptr && host_res[(size_t) t * (size_t) NE + (size_t) e] >= 0) ||   // VRAM
                        (peer != nullptr && peer->has(t, e));
-            }, pick, kReadAheadMost);
+            };
+            int32_t pick[kReadAheadMost];
+            int np = 0;
+            if (pass) {
+                z.resize((size_t) n_tok * (size_t) NE);
+                if (pass(t - kReadAheadLead, n_tok, z.data()))
+                    np = read_ahead_pick(z.data(), n_tok, NE, k, kReadAheadMargin, skip, pick, kReadAheadMost);
+            } else {
+                np = P->pick(t, x.data(), n_tok, skip, pick, kReadAheadMost);
+            }
             if (np > 0) src->read_ahead(t, pick, np);
             lk.lock();
             pending = false;
@@ -172,9 +186,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    if (d.ahead != nullptr && d.layers + d.ahead->lead < d.ahead->n_layers) {
+    const int64_t lead = d.ahead_pass ? kReadAheadLead : d.ahead != nullptr ? d.ahead->lead : 0;
+    if (lead > 0 && d.layers + lead < basalt::models::qwen4exp::active_shape().layers) {
         if (!d.ahead_worker) d.ahead_worker = std::make_shared<AheadWorker>();
-        d.ahead_worker->post(d, d.layers + d.ahead->lead, x_f, n_tok);
+        d.ahead_worker->post(d, d.layers + lead, x_f, n_tok, (int) k);
     }
     if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe

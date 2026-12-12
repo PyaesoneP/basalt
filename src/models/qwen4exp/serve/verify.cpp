@@ -166,7 +166,7 @@ int QfnRuntime::init_verify() {
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     // the read-ahead (--read-ahead): a learned predictor, scored for a source with an application cache
-    if (!o.read_ahead.empty()) {
+    if (!o.read_ahead.empty() && o.read_ahead != "gpu") {
         auto ahead = std::make_shared<basalt::core::ReadAheadPredictor>();
         std::string e;
         if (!basalt::core::load_read_ahead_predictor(o.read_ahead, *ahead, e)) {
@@ -191,6 +191,22 @@ int QfnRuntime::init_verify() {
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
+    }
+    // --read-ahead gpu: the approximate pass on the window's card
+    if (o.read_ahead == "gpu") {
+        std::string e;
+        if (o.direct_cache_bytes == 0) {
+            basalt::log::warn("basalt serve", "read-ahead is off: it reads into the application cache (--direct-cache-gib)");
+        } else if (o.batch > 0 || pipe_on) {
+            basalt::log::warn("basalt serve", "read-ahead is off: the approximate pass runs one conversation's windows only");
+        } else if (!ver.approx_open(e)) {
+            basalt::log::warn("basalt serve", "read-ahead is off: %s", e.c_str());
+        } else {
+            basalt::log::info("basalt serve", "read-ahead: each layer's likeliest experts, from an approximate pass %d "
+                              "layers before", basalt::core::kReadAheadLead);
+            basalt::core::Verifier* vp = &ver;
+            drive.d.ahead_pass = [vp](int64_t l, int64_t n, float* z) { return vp->approx_logits(l, (int) n, z); };
+        }
     }
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());

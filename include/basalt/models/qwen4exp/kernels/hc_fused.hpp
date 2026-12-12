@@ -59,6 +59,9 @@ struct HcFusedArgs {
     size_t pf_bytes[4] = {0, 0, 0, 0};
     /// let the next kernel in at the start (its blocks take the SMs this read's blocks leave)
     bool next_early = false;
+    /// A read on a side stream, beside the window's reads (the read-ahead's approximate pass): its own counter set and
+    /// scratch, so it may run at any time.  Side reads must follow each other on one stream.
+    bool side = false;
     /// A read with a router and xq may also count its progress for a kernel that starts before it ends (device, three
     /// words): each router item adds one to pub_ctr[0] once its share of xq is written (hc_fused_pub_arrivals() in
     /// all), the top-10 adds one to pub_ctr[1] once the ids and weights are, and the last up slice adds one to

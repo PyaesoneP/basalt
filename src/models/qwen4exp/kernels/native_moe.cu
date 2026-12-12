@@ -144,11 +144,12 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
                                    float* __restrict__ output, int64_t n_embd, int k,
                                    const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
                                    const volatile uint32_t* cpu_done = nullptr, unsigned* cpu_seen = nullptr,
-                                   const float* __restrict__ sh_gate = nullptr) {
+                                   const float* __restrict__ sh_gate = nullptr, bool late = false) {
     static_assert(!WAITC || (TAG && !DEP), "the CPU pool's word is waited for inside a plain launch");
     __shared__ int s_kind[16];
-    // the next kernel (the hc read) may start its blocks and stage weights while this one waits
-    if (DEP || WAITC) pdl_launch_dependents();
+    // the next kernel (the hc read) may start its blocks and stage weights while this one waits; `late`: only once the
+    // rows waited for are in, so the SMs stay free for other work (the read-ahead's pass) while the CPU computes
+    if ((DEP || WAITC) && !late) pdl_launch_dependents();
     const int64_t tk = blockIdx.y;
     if (threadIdx.x < k) s_kind[threadIdx.x] = plan->kind[tk * k + threadIdx.x];
     const int64_t col = 4 * (int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
@@ -204,6 +205,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         if (cpu)
             while (ld_acquire_gpu(cpu_seen) != ring) __nanosleep(32);
     }
+    if ((DEP || WAITC) && late) pdl_launch_dependents();
     // every other mapped row's load is issued before the first one is used
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
@@ -262,7 +264,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep, const volatile uint32_t* tag_done, const volatile uint32_t* cpu_done,
-                     unsigned* cpu_seen, const float* shared_gate) {
+                     unsigned* cpu_seen, const float* shared_gate, bool late) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
@@ -281,16 +283,16 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         unsigned* nseen = nullptr;
         if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
-                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate, late);
         else if (dep && tag_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate, late);
         else if (dep)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, late);
         else
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, late);
         const auto error = cudaGetLastError();
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;

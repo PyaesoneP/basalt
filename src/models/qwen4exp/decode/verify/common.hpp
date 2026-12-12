@@ -68,5 +68,10 @@ bool bf16_rows(const WeightRef* w, const float* x, int64_t ldx, float* y, int64_
 bool bf16_rows_raw(const uint16_t* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
                    int n, void* s, std::string& err);
 double card_bandwidth(int dev);
+// The window's shared expert on the pack's BF16 projections, fp32 rows (record_layer.cpp): out = sigmoid(x . w_gate)
+// * down(silu(x Wg) * (x Wu)); `gate` and `up` are scratch [n][FF], `gate_dot` [n].
+bool shared_window(int n, const float* xm, const WeightRef* wsg, const WeightRef* wsu, const WeightRef* wsd,
+                   const WeightRef* wgi, float* gate, float* up, float* gate_dot, float* out, int64_t N, int64_t FF,
+                   void* s, std::string& err);
 
 }  // namespace basalt::core::verify_detail

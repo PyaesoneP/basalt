@@ -112,7 +112,7 @@ __device__ __forceinline__ bool up_q8_inline(const HcFusedArgs& a, int c0, int n
 
 // A read without a router that writes xq: per q8_1 block of a token row, the columns of the up slices done so far
 // (the slice that completes a block quantizes it for every token and zeroes its count)
-__device__ unsigned g_hc_q8cnt[4][N / 32];
+__device__ unsigned g_hc_q8cnt[5][N / 32];
 
 // The up slice's mixed columns are written: count them per q8_1 block, and the slice that completes a block writes its
 // q8_1 rows (on the stored values: the same bits as native_quantize_q8_1).
@@ -150,8 +150,9 @@ struct HcSync {
 };
 // consecutive reads take different counter sets: a read's CTAs claim work before the previous kernel is done
 constexpr int NSLOT = 4;
-__device__ HcSync g_hc_sync[NSLOT];
-static_assert(sizeof(g_hc_q8cnt) / sizeof(g_hc_q8cnt[0]) == NSLOT, "a q8_1 count set per counter set");
+// and one more for the reads of a side stream (HcFusedArgs::side), which run beside the window's
+__device__ HcSync g_hc_sync[NSLOT + 1];
+static_assert(sizeof(g_hc_q8cnt) / sizeof(g_hc_q8cnt[0]) == NSLOT + 1, "a q8_1 count set per counter set");
 
 // A tensor map as a kernel argument. The descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits, and a by-value argument with that alignment is not representable on every host compiler, so the argument
@@ -1165,8 +1166,8 @@ struct DevInfo {
     bool ok = false;
     int sms = 0;
     float* t10 = nullptr;                 // [NE] fixed logits for the top-10's dry run, then [sms][2 * KT] float scratch
-    unsigned long long* lg = nullptr;     // [NSLOT][MAXT][NE] tagged router logits (zero: no tag)
-    float* cn = nullptr;                  // [NSLOT][MAXT * CN_HS * CN_ROWS + MAXT * CN_HS]
+    unsigned long long* lg = nullptr;     // [NSLOT + 1][MAXT][NE] tagged router logits (zero: no tag)
+    float* cn = nullptr;                  // [NSLOT + 1][MAXT * CN_HS * CN_ROWS + MAXT * CN_HS]
 };
 constexpr size_t CN_SLOT = (size_t) CN_PART + CN_SSN;
 DevInfo g_dev[16];
@@ -1190,9 +1191,9 @@ const DevInfo& dev_info() {
             d.sms = sms;
             d.ok = major == 12 && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess &&
-                   cudaMemset(d.lg, 0, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess;
+                   cudaMalloc((void**) &d.cn, (size_t) (NSLOT + 1) * CN_SLOT * 4) == cudaSuccess &&
+                   cudaMalloc((void**) &d.lg, (size_t) (NSLOT + 1) * MAXT * NE * 8) == cudaSuccess &&
+                   cudaMemset(d.lg, 0, (size_t) (NSLOT + 1) * MAXT * NE * 8) == cudaSuccess;
             if (d.ok) {   // distinct logits with a few ties, so the dry run takes the usual path
                 std::vector<float> f(NE);
                 for (int e = 0; e < NE; ++e) f[e] = (float) (((e * 389) % NE) / 64.0 - 4.0 + (e % 97 == 0 ? 0.0 : 0.001));
@@ -1487,8 +1488,12 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     HcLaunch L{};
     L.a = a;
     L.nb = d.sms;
-    L.slot = g_slot;
-    g_slot = (g_slot + 1) % NSLOT;
+    if (a.side) {
+        L.slot = NSLOT;
+    } else {
+        L.slot = g_slot;
+        g_slot = (g_slot + 1) % NSLOT;
+    }
     L.dbg = g_dbg;
     L.t10_dummy = d.t10;
     L.t10_scratch = d.t10 + NE;

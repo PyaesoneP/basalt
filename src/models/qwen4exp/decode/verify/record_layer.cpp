@@ -35,7 +35,7 @@ using namespace verify_detail;
 
 // The window's shared expert on the pack's BF16 projections, fp32 rows: h = silu(x Wg) * (x Wu) (into the gate
 // buffer), out = h Wd, and g = x . w_gate, one scalar per row (the combine applies its sigmoid).
-static bool shared_window(int n, const float* xm, const WeightRef* wsg, const WeightRef* wsu, const WeightRef* wsd,
+bool verify_detail::shared_window(int n, const float* xm, const WeightRef* wsg, const WeightRef* wsu, const WeightRef* wsd,
                           const WeightRef* wgi, float* gate, float* up, float* gate_dot, float* out, int64_t N,
                           int64_t FF, void* s, std::string& err) {
     if (!bf16_rows(wsg, xm, N, gate, FF, N, FF, n, s, err)) return false;
