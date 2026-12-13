@@ -11,6 +11,8 @@ using namespace mtp_detail;
 namespace {
 // a Q8_0 row of n values: per 32, an fp16 scale and 32 int8 codes
 uint64_t q80_row_bytes(int64_t n) { return (uint64_t) (n / 32) * 34; }
+// a head whose draft rows are requantized to Q8_0 at bind (bind_requant): an EXL3 trellis, or BF16 rows
+bool draft_requant(int head_type) { return basalt::kernels::exl3n::is_type(head_type) || head_type == GGML_BF16; }
 // a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy
 bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
@@ -20,11 +22,11 @@ bool draft_proxy(int head_type) { return head_type == 13 || head_type == 14 || h
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    const bool exl3 = basalt::kernels::exl3n::is_type(head_type);
+    const bool requant = draft_requant(head_type);
     if (dhead_ == nullptr && !rows_mapped_) {
         if (!draft_vocab_.empty() && draft_vocab_.exists()) {
             const long size = (long) draft_vocab_.size();
-            if (exl3 && size >= 4 && size % 4 == 0 && g_ != nullptr)   // the subset's rows requantized to Q8_0, no more
+            if (requant && size >= 4 && size % 4 == 0 && g_ != nullptr)   // the subset's rows requantized to Q8_0, no more
                 return bytes + (uint64_t) (size / 4) * q80_row_bytes(g_->n_embd) + (uint64_t) size;
             if (size >= 4 && size % 4 == 0) {
                 const uint64_t xr = (uint64_t) kDraftCtxRows;
@@ -92,8 +94,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
     dtype_ = head->type();
-    if (basalt::kernels::exl3n::is_type(head->type()))   // its rows are a trellis: the subset is decoded into Q8_0 rows
-        return bind_exl3(head, err);
+    if (draft_requant(head->type()))   // a trellis or BF16 rows: the subset is requantized into Q8_0 rows
+        return bind_requant(head, err);
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
@@ -209,12 +211,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     return true;
 }
 
-// An EXL3 output head: the draft vocabulary's rows decoded from the trellis (exl3n::dequant_rows_any, 128-row blocks,
-// BF16) and requantized to Q8_0 on the host as ggml's reference does (a scale of amax / 127 per 32 values, codes
+// An EXL3 or BF16 output head: the draft vocabulary's rows as BF16 (an EXL3 head's decoded from the trellis,
+// exl3n::dequant_rows_any in 128-row blocks; a BF16 head's copied) and requantized to Q8_0 on the host as ggml's reference does (a scale of amax / 127 per 32 values, codes
 // rounded to nearest).  A draft only proposes tokens and the main head scores every one, so the head's own rounding
 // moves the acceptance rate, never the text.  No context rows (they would gather the main head's rows) and no 2-bit
 // copy of the leading rows: the copy is read by native_mmvq.
-bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
+bool MtpDrafter::bind_requant(const NativeHead* head, std::string& err) {
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
@@ -223,7 +225,7 @@ bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
     if (dhead_ == nullptr) {
         std::vector<uint8_t> raw;
         if (!read_file(draft_vocab_, raw) || raw.size() < 4 || raw.size() % 4 != 0) {
-            err = "mtp: an EXL3 output head needs the draft vocabulary (mtp/draft_vocab) to build the draft head";
+            err = "mtp: an EXL3 or BF16 output head needs the draft vocabulary (mtp/draft_vocab) to build the draft head";
             return false;
         }
         const int64_t n_raw = (int64_t) (raw.size() / 4), N = g_->n_embd;
@@ -252,8 +254,14 @@ bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
                 bool any = false;
                 for (int64_t r = r0; r < r0 + nr && !any; ++r) any = at_row[(size_t) r] >= 0;
                 if (!any) continue;
-                basalt::kernels::exl3n::dequant_rows_any(head->weights(), dtmp, true, r0, nr, N, nullptr);
-                if (cudaMemcpy(htmp.data(), dtmp, (size_t) (nr * N) * 2, cudaMemcpyDeviceToHost) != cudaSuccess)
+                const void* rows = head->weights();
+                if (head->type() == GGML_BF16)
+                    rows = (const uint8_t*) rows + (size_t) (r0 * N) * 2;
+                else {
+                    basalt::kernels::exl3n::dequant_rows_any(head->weights(), dtmp, true, r0, nr, N, nullptr);
+                    rows = dtmp;
+                }
+                if (cudaMemcpy(htmp.data(), rows, (size_t) (nr * N) * 2, cudaMemcpyDeviceToHost) != cudaSuccess)
                     throw std::runtime_error("the decoded rows did not come back");
                 for (int64_t r = r0; r < r0 + nr; ++r) {
                     const int64_t at = at_row[(size_t) r];
@@ -276,7 +284,7 @@ bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
             }
         } catch (const std::exception& e) {
             cudaFree(dtmp);
-            err = std::string("mtp: decoding the EXL3 head's draft rows: ") + e.what();
+            err = std::string("mtp: reading the head's draft rows: ") + e.what();
             return false;
         }
         cudaFree(dtmp);
@@ -300,8 +308,8 @@ bool MtpDrafter::bind_exl3(const NativeHead* head, std::string& err) {
             for (int64_t i = 0; i < n_base; ++i) tier2_[(size_t) ids[i]] = 0;
         }
         if (!basalt::core::diagnostics().draft_log.empty()) diag_map_.assign(ids, ids + n_raw);
-        basalt::log::info("basalt mtp", "draft head over %lld tokens from the EXL3 head, requantized to Q8_0 (%.1f MiB; "
-                          "%lld base rows, %lld added)", (long long) n_raw, (double) q.size() / 1048576.0,
+        basalt::log::info("basalt mtp", "draft head over %lld tokens from the %s head, requantized to Q8_0 (%.1f MiB; "
+                          "%lld base rows, %lld added)", (long long) n_raw, head->type() == GGML_BF16 ? "BF16" : "EXL3", (double) q.size() / 1048576.0,
                           (long long) n_base, (long long) (n_raw - n_base));
     }
     if (diag_ == nullptr && !basalt::core::diagnostics().draft_log.empty()) {

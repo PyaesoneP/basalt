@@ -35,7 +35,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu, bool in_pla
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
     // An EXL3 pack runs its experts in verify windows only.  Its drafter's head is rebuilt from the EXL3 output head's
-    // rows at bind (MtpDrafter::bind_exl3); wider windows change an EXL3 pack's rounding, so without --spec it decodes
+    // rows at bind (MtpDrafter::bind_requant); wider windows change an EXL3 pack's rounding, so without --spec it decodes
     // in one-row windows, its plain decode, and drafts only when asked.
     if (!o.spec_given && in_place_experts) o.spec = 1;
     if (!o.spec_given && !o.mtp.empty()) o.spec = 8;

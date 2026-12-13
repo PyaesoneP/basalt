@@ -69,6 +69,9 @@ public:
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
+    /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
+    /// target keeps the canonical drafter).
+    static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
@@ -331,8 +334,8 @@ private:
     // reads its rows from the main head through dvocab_ (rows_mapped_); other formats keep a copy in dhead_.
     uint8_t* dhead_ = nullptr;
     bool rows_mapped_ = false;
-    // the draft head's row format: the main head's, or Q8_0 when the main head is EXL3 (its rows are a trellis, not
-    // rows: the subset's rows are decoded and requantized into dhead_ at bind, with no context rows)
+    // the draft head's row format: the main head's, or Q8_0 when the main head is EXL3 or BF16 (a trellis, or rows no
+    // draft kernel reads: the subset's rows are requantized into dhead_ at bind, with no context rows)
     int dtype_ = 0;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
@@ -351,7 +354,7 @@ private:
     int32_t* dxids_ = nullptr;      ///< staging for a fill (n_xcap_ ids)
     void ctx_note(int64_t t);
     void ctx_flush(cudaStream_t cs);
-    bool bind_exl3(const NativeHead* head, std::string& err);
+    bool bind_requant(const NativeHead* head, std::string& err);
     void* top_scratch_ = nullptr;   ///< the head's fused argmax partials
     uint8_t* proxy_ = nullptr;      ///< a 2-bit copy of the draft head's leading rows (n_tier1_), for the two-stage argmax
     void* proxy_scratch_ = nullptr;

@@ -66,6 +66,7 @@ namespace basalt::core::mtp_detail {
 
 constexpr float EPS = 1e-6f;
 constexpr int GGML_Q8_0 = 8;
+constexpr int GGML_BF16 = basalt::core::kHeadBf16;   // the pack's BF16 head (native_head.hpp)
 using Clock = std::chrono::steady_clock;
 
 // spare rows the draft head carries after the base rows, for the head rows of tokens the subset lacks
