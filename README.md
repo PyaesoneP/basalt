@@ -1,5 +1,9 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> **Fork:** this is [PyaesoneP/basalt](https://github.com/PyaesoneP/basalt), a maintained fork of
+> [jesdga95/basalt](https://github.com/jesdga95/basalt) with a second engine lineage for SSD-bound laptops.
+> Upstream stays reachable as the `upstream` remote and is merged in regularly.
+
 Basalt is a local inference engine for the Qwen4 mixture-of-experts family: **Qwen3.8-Flash-Next** and
 **Qwen4-35B-A3B**. It runs on an NVIDIA Blackwell GPU (sm_120) on Linux x86-64, with the experts that do not fit in VRAM in
 system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.
@@ -45,7 +49,7 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 | Architecture id | `qwen4exp` | `qwen4moe` |
 | Packs | EXL3 experts, or NVIDIA's NVFP4 and Unsloth's GGUF types | FP8 block-128 experts and BF16 dense weights, as the checkpoint stores them; only the hyper-connections are 8-bit |
 | Experts | 512 per layer, top-10 | 256 per layer, top-8 |
-| Drafting | MTP, on by default | none (the pack has no drafter) |
+| Drafting | MTP, on by default | none upstream; this fork's pack carries an attached MTP drafter |
 | Guide | [guide](docs/models/qwen38-flash-next.md) | [models](docs/models/index.md) |
 
 All models compared: [models](docs/models/index.md).
@@ -70,6 +74,31 @@ All models compared: [models](docs/models/index.md).
 - **Models:** [Qwen](https://huggingface.co/Qwen), under the licences on their cards;
   [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints; [ExLlamaV3](https://github.com/turboderp-org/exllamav3)'s EXL3 format.
 
+
+## This fork
+
+Targets one box: RTX 5070 Ti Laptop (12 GB), Core Ultra 9 275HX, 30 GB RAM, a DRAM-less NVMe. Decode there is
+SSD-bound, so the local lineage is about reading fewer bytes and reading them earlier. Measured end to end on
+replays of real agent turns; the full record is `optimization-log.md` in the working tree (untracked).
+
+| Branch | vs `upstream/main` | What |
+|---|---|---|
+| `approx-pass` | 106 commits | served engine: GPU approximate-pass read-ahead (+10% decode), MTP drafting for EXL3, the app cache and re-rank for mapped (FP8/NVFP4) packs, the A3B drafter attached in place |
+| `exl3` | 96, merged into `approx-pass` | EXL3 SSD stack: layer-major prompt reads (740 tok/s prefill), per-size cache slots, RAM re-rank, MTP for EXL3 |
+| `main-old` | 5 | the old pre-rewrite `main` lineage (pf-reread ancestors) |
+
+Result on the 12-turn agent replay (12-11 baseline → 12-13, measured): Flash-Next EXL3 8.0 → ~12.5 tok/s,
+Qwen4-35B-A3B-FP8 19.9–24.4 → 29–32.6 tok/s, with greedy-identical replies for the lossless changes and a KLD
+gate on the served settings.
+
+Fork-specific behaviour:
+- `--read-ahead gpu`: while the CPU pool computes a layer, the idle GPU reruns the next two layers approximately
+  (shared expert only) and its router logits pick the experts to read ahead.
+- `--direct-cache-gib` gives mapped packs (FP8/NVFP4) the unbuffered application cache, lendable prompt rows, and
+  the per-request RAM re-rank, previously EXL3-only.
+- The local `Qwen4-35B-A3B-FP8.basalt` pack carries an appended drafter and a rebuilt `hc8` (appendix sections;
+  undo files live outside the repo). Engine commits `22a4522cd` and `8117f4fa8` are required to read it.
+- The upstream EXL3 code is a different lineage; nothing cross-cherry-picks between the two.
 
 ## License
 
