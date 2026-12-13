@@ -502,9 +502,14 @@ private:
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
-    /// The EXL3 blob's three roles as file ranges, in blob order (3 of them), or 0 for a contiguous blob or an index out
-    /// of range.  The roles lie one after another in the blob; the bytes after them are its padding (under 256 B).
+    /// The EXL3 blob's three roles as file ranges, in blob order (3 of them), or 0 for an index out of range.  The roles
+    /// lie one after another in the blob; the bytes after them are its padding (under 256 B).  A contiguous blob of a
+    /// mapped pack gives three too once the application cache is on (its thirds, one after another in the file), so
+    /// the cache reads it as it reads an EXL3 one; else 0.
     int pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const;
+    /// The blobs not held in RAM are read as file pieces into the application cache or the staging slots (EXL3, or a
+    /// mapped pack with the cache on), not touched in the mapping.
+    bool reads_pieces() const { return !ext_maps_.empty() || (base_ != nullptr && plain_direct_ >= 0 && direct_on()); }
     /// The EXL3 blobs are assembled into a pool of blob-sized slots: `blob()` returns the slot that holds the (layer,
     /// expert) blob.  A slot is reused only once `kStageAge` generations have passed since its blob was last asked for
     /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
@@ -669,6 +674,10 @@ private:
     int64_t reads_ = 0;
     int fd_ = -1;
     std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    /// A mapped pack with the application cache: an unbuffered descriptor of `path_` (-1 otherwise), and its state as
+    /// the readers see it (ExtMap::direct_live).
+    int plain_direct_ = -1;
+    std::shared_ptr<std::atomic<int>> plain_direct_live_;
 };
 
 // ================================ THE RESIDENT ARENA ================================

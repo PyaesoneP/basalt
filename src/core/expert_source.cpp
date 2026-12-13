@@ -651,6 +651,18 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
+    if (direct_want_ > 0 && fd_ >= 0) {   // the application cache: the blobs it reads come unbuffered from the pack
+        plain_direct_ = platform::open_unbuffered(path);
+        uint64_t dev = 0, ino = 0, ddev = 0, dino = 0;
+        if (plain_direct_ >= 0 && (!platform::file_identity(fd_, dev, ino) ||
+                                   !platform::file_identity(plain_direct_, ddev, dino) || dev != ddev || ino != dino)) {
+            platform::close_fd(plain_direct_);   // not the open file (replaced between the opens): no cache
+            plain_direct_ = -1;
+        }
+        plain_direct_live_ = std::make_shared<std::atomic<int>>(plain_direct_);
+        for (const uint64_t b : layer_blob_bytes_) stage_bytes_ = std::max(stage_bytes_, b);
+        direct_init();
+    }
     return true;
 }
 
@@ -752,6 +764,9 @@ void FileExpertSource::close() {
     view_.reset();
     platform::close_fd(fd_);
     fd_ = -1;
+    if (plain_direct_ >= 0) platform::close_fd(plain_direct_);
+    plain_direct_ = -1;
+    plain_direct_live_.reset();
     path_.clear();
     base_ = nullptr;
     blobs_ = 0;
@@ -854,11 +869,12 @@ bool FileExpertSource::open_extents(std::string& err) {
 void FileExpertSource::direct_init() {
     const uint64_t want = direct_want_;
     if (want == 0 || stage_bytes_ == 0) return;
-    for (const ExtMap& m : ext_maps_)
-        if (m.direct < 0) {
-            basalt::log::warn("basalt", "--direct-cache-gib: the file system refuses unbuffered reads; cache off");
-            return;
-        }
+    bool refused = ext_maps_.empty() && plain_direct_ < 0;
+    for (const ExtMap& m : ext_maps_) refused = refused || m.direct < 0;
+    if (refused) {
+        basalt::log::warn("basalt", "--direct-cache-gib: the file system refuses unbuffered reads; cache off");
+        return;
+    }
     std::vector<uint64_t> cls_bytes, cls_slots;
     uint64_t k = 0;
     if (!detail::make_direct_cache_plan(layer_blob_bytes_, want, direct_class_, cls_bytes, cls_slots, k)) return;
@@ -931,6 +947,7 @@ void FileExpertSource::direct_init() {
         }
     direct_of_.reserve((size_t) (n + seg_total) * 2);
     for (const ExtMap& m : ext_maps_) basalt::platform::advise_dontneed(m.fd, 0, 0);
+    if (ext_maps_.empty()) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     uint64_t seg_used = 0;
     for (size_t c = 0; c < cls_bytes.size(); ++c) seg_used += seg_slots[c] * cls_bytes[c];
     basalt::log::info("basalt generate", "application expert cache: %llu slots (%s; %llu per layer), %.2f GiB, unbuffered reads%s",
@@ -1041,7 +1058,19 @@ const uint8_t* FileExpertSource::ext_role(int64_t layer, int64_t expert, int r, 
 }
 
 int FileExpertSource::pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const {
-    if (ext_maps_.empty() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    if (ext_maps_.empty()) {   // a mapped pack's blob, one range of the file: three pieces one after another
+        const uint8_t* b = plain_direct_ >= 0 ? mapped_blob(layer, expert) : nullptr;
+        if (b == nullptr) return 0;
+        const uint64_t bytes = layer_blob_bytes_[(size_t) layer], off = file_off_ + (uint64_t) (b - base_);
+        const uint64_t cut[4] = {0, bytes / 3, 2 * (bytes / 3), bytes};
+        if (cut[1] == 0) return 0;
+        const int direct = plain_direct_live_ != nullptr ? plain_direct_live_->load(std::memory_order_relaxed) : plain_direct_;
+        for (int r = 0; r < 3; ++r)
+            out[r] = FilePiece{fd_, off + cut[r], cut[r + 1] - cut[r], cut[r], b + (size_t) cut[r], direct,
+                               plain_direct_live_.get()};
+        return 3;
+    }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const size_t k = (size_t) (layer * n_expert_ + expert);
     if (k >= lay.ext_off.size() || (size_t) lay.ext_file[k] >= ext_maps_.size()) return 0;
@@ -1200,7 +1229,7 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
                                          bool* pending) {
     std::lock_guard<std::recursive_mutex> dl(direct_mu_);
     if (role_readers_) role_readers_->finish();   // the last batch's slots may be reused below
-    if (ext_maps_.empty() || layer < 0 || layer >= n_layers_)
+    if (!reads_pieces() || layer < 0 || layer >= n_layers_)
         return ExpertSource::layer_blobs_start(layer, experts, n, out, pending);
     if (!role_readers_) {
         role_readers_.reset(new RoleReaders(kRoleReaders));
@@ -1338,7 +1367,7 @@ void FileExpertSource::ahead_cancel(int64_t layer, const int32_t* experts, int n
 }
 
 void FileExpertSource::read_ahead(int64_t layer, const int32_t* experts, int n) {
-    if (!direct_on() || ext_maps_.empty() || layer < 0 || layer >= n_layers_ || n <= 0) return;
+    if (!direct_on() || !reads_pieces() || layer < 0 || layer >= n_layers_ || n <= 0) return;
     std::lock_guard<std::recursive_mutex> dl(direct_mu_);
     if (!ahead_readers_)
         ahead_readers_.reset(new AheadReaders(kAheadReaders, ahead_left_.get(), direct_slots_.size(), &demand_busy_,
@@ -2470,8 +2499,8 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
-        if (!ext_maps_.empty()) {
-            result = staged_blob(layer, expert);   // EXL3: the three roles assembled into a staging slot
+        if (reads_pieces()) {
+            result = staged_blob(layer, expert);   // the cache's slot, or the pieces read into a staging slot
             if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
         } else {
             result = mapped_blob(layer, expert);

@@ -29,7 +29,10 @@ basalt_test(file_expert_source_test cpu
             TIMEOUT 60)
 basalt_test(read_ahead_test cpu SOURCES tests/core/read_ahead_test.cpp LIBS model_qwen4exp_engine)
 basalt_cpu_test(NAME read_ahead_test_small COMMAND read_ahead_test small)
-set_tests_properties(read_ahead_test read_ahead_test_small PROPERTIES TIMEOUT 60)
+basalt_cpu_test(NAME read_ahead_test_plain COMMAND read_ahead_test plain)
+basalt_cpu_test(NAME read_ahead_test_plain_small COMMAND read_ahead_test small plain)
+set_tests_properties(read_ahead_test read_ahead_test_small read_ahead_test_plain read_ahead_test_plain_small
+                     PROPERTIES TIMEOUT 60)
 # --read-ahead-train's device sums and solve against the same regression in double (GPU, synthetic)
 basalt_test(read_ahead_train_test gpu SOURCES tests/models/qwen4exp/prefill/read_ahead_train_test.cpp
             LIBS model_qwen4exp_prefill SKIP77 TIMEOUT 120)

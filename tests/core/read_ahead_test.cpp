@@ -1,10 +1,14 @@
-// The application cache's read-ahead (FileExpertSource::read_ahead) on a synthetic EXL3 in-place pack: whatever the
-// order of predictions, batches, cancels, promotions and evictions, every blob a batch returns is the file's.
-// usage: read_ahead_test [small]  (small: a 30-slot cache for 48 experts, so claims evict; else nothing is evicted)
+// The application cache's read-ahead (FileExpertSource::read_ahead) on a synthetic EXL3 in-place pack, or on a mapped
+// pack of contiguous blobs (plain): whatever the order of predictions, batches, cancels, promotions and evictions,
+// every blob a batch returns is the bytes written to the file.
+// usage: read_ahead_test [small] [plain]  (small: a cache of 10 slots a layer for 16 experts, so claims evict; else
+// nothing is evicted.  plain: a mapped pack whose layers have two blob sizes, so the cache keeps two size classes)
 // Every 150 rounds the cache's lendable segment is lent (as a long prompt borrows it for its rows) and given back:
 // all of it, or its first half while the batches keep using the other half's cache places.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/ggml/ggml.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -34,17 +38,30 @@ constexpr uint64_t kRole = 256, kBlob = 3 * kRole, kRegion = 8192;
 // each role's bytes a pattern of its own.
 uint64_t region_of(int64_t l, int64_t e) { return 4096 + (uint64_t) (l * kExperts + e) * kRegion; }
 
+// byte i of (l, e)'s region in the shard, or of its blob in the mapped pack
+uint8_t pattern(int64_t l, int64_t e, uint64_t i) { return (uint8_t) (l * 97 + e * 31 + i * 13 + i / kRole); }
+
 void write_shard(const fs::path& path) {
     std::vector<uint8_t> bytes(region_of(kLayers - 1, kExperts - 1) + kRegion, 0);
     const uint64_t hl = 8;
     std::memcpy(bytes.data(), &hl, 8);
     for (int64_t l = 0; l < kLayers; ++l)
         for (int64_t e = 0; e < kExperts; ++e)
-            for (uint64_t i = 0; i < kBlob; ++i)
-                bytes[region_of(l, e) + i] = (uint8_t) (l * 97 + e * 31 + i * 13 + i / kRole);
+            for (uint64_t i = 0; i < kBlob; ++i) bytes[region_of(l, e) + i] = pattern(l, e, i);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
     require((bool) out, "could not write the synthetic shard");
+}
+
+// The mapped pack: layer l's blobs one after another from `off[l]`, each `size[l]` bytes
+void write_plain(const fs::path& path, const std::vector<uint64_t>& off, const std::vector<uint64_t>& size) {
+    std::vector<uint8_t> bytes(off.back() + size.back() * (uint64_t) kExperts, 0);
+    for (int64_t l = 0; l < kLayers; ++l)
+        for (int64_t e = 0; e < kExperts; ++e)
+            for (uint64_t i = 0; i < size[(size_t) l]; ++i) bytes[off[(size_t) l] + (uint64_t) e * size[(size_t) l] + i] = pattern(l, e, i);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+    require((bool) out, "could not write the synthetic pack");
 }
 
 // A batch of layer l's experts: every blob it returns, once ready, is the mapped file's.
@@ -55,10 +72,17 @@ void batch(basalt::core::FileExpertSource& src, int64_t l, const std::vector<int
             "a batch failed");
     for (size_t i = 0; i < ids.size(); ++i)
         if (pending[i]) src.blob_wait((int) i);
+    // EXL3: the blob is its roles reordered, checked against the source's copy; the mapped pack's blob is the bytes
+    // written, checked against them (the source's own copy now comes through the cache too)
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     for (size_t i = 0; i < ids.size(); ++i) {
-        std::vector<uint8_t> want(kBlob, 0);
-        require(got[i] != nullptr && src.copy_blob(l, ids[i], want.data()) && std::memcmp(got[i], want.data(), kBlob) == 0,
-                "layer " + std::to_string(l) + " expert " + std::to_string(ids[i]) + ": the batch's blob is not the file's");
+        bool same = got[i] != nullptr;
+        if (same && lay.extents()) {
+            std::vector<uint8_t> want(kBlob, 0);
+            same = src.copy_blob(l, ids[i], want.data()) && std::memcmp(got[i], want.data(), kBlob) == 0;
+        }
+        for (uint64_t b = 0; same && !lay.extents() && b < lay.blob_bytes(l); ++b) same = got[i][b] == pattern(l, ids[i], b);
+        require(same, "layer " + std::to_string(l) + " expert " + std::to_string(ids[i]) + ": the batch's blob is not the file's");
     }
 }
 
@@ -69,31 +93,58 @@ int main(int argc, char** argv) {
     using namespace basalt::kernels::cpu;
     try {
         // the application cache, in one-page slots (about 130, or 30 for 48 experts); set before the source reads it
-        const bool small = argc > 1 && std::string(argv[1]) == "small";
+        bool small = false, plain = false;
+        for (int a = 1; a < argc; ++a) {
+            small = small || std::string(argv[a]) == "small";
+            plain = plain || std::string(argv[a]) == "plain";
+        }
         if (small) kExperts = 16;
         // unbuffered reads need a disk-backed file system: the build directory, not a tmpfs /tmp
-        const fs::path dir = fs::current_path() / ("read_ahead_test_" + std::to_string(std::random_device{}()) + (small ? "_small" : ""));
+        const fs::path dir = fs::current_path() / ("read_ahead_test_" + std::to_string(std::random_device{}()) +
+                                                   (small ? "_small" : "") + (plain ? "_plain" : ""));
         fs::create_directories(dir);
         struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{dir};
-        const fs::path shard = dir / "model-00001.safetensors";
-        write_shard(shard);
-
-        std::ostringstream layout;
-        layout << "# experts v8: EXL3 in place (n_expert " << kExperts << ")\n";
-        for (int64_t l = 0; l < kLayers; ++l)
-            layout << l << " 162 162 " << (uint64_t) l * kBlob * kExperts << " " << kBlob
-                   << " 162 4 16 128 260 272 384 516 528 640 256 256 512 256 0 256\n";
         std::string err;
-        require(expert_layout_load_text(layout.str(), kLayers, kExperts, err, 2560, 640), "layout: " + err);
-        std::ostringstream idx;
-        idx << "s 0 " << fs::file_size(shard) << " 8 01234567 " << shard.string() << "\n";
-        for (int64_t l = 0; l < kLayers; ++l)
-            for (int64_t e = 0; e < kExperts; ++e) idx << l << " " << e << " 0 " << region_of(l, e) << "\n";
-        require(expert_layout_load_index(idx.str(), err), "region table: " + err);
+        uint64_t row = 0;   // the bytes of one slot per layer, each rounded to a page
+        if (plain) {   // two native formats: layers 0 and 2 take the larger blob, layer 1 the smaller
+            NativeFmt big, little;
+            require(native_fmt(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 2560, 640, big, err) &&
+                    native_fmt(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, 2560, 640, little, err), "native formats: " + err);
+            std::vector<uint64_t> off((size_t) kLayers), size((size_t) kLayers);
+            std::ostringstream layout;
+            uint64_t at = 0;
+            for (int64_t l = 0; l < kLayers; ++l) {
+                const NativeFmt& f = l == 1 ? little : big;
+                off[(size_t) l] = at;
+                size[(size_t) l] = (uint64_t) f.bytes;
+                layout << l << " " << (l == 1 ? GGML_TYPE_IQ2_XS : GGML_TYPE_IQ3_XXS) << " " << GGML_TYPE_IQ4_NL << " "
+                       << at << " " << f.bytes << "\n";
+                at += (uint64_t) f.bytes * (uint64_t) kExperts;
+                row += ((uint64_t) f.bytes + 4095) & ~4095ull;
+            }
+            require(expert_layout_load_text(layout.str(), kLayers, kExperts, err, 2560, 640), "layout: " + err);
+            write_plain(dir / "experts.bin", off, size);
+        } else {
+            const fs::path shard = dir / "model-00001.safetensors";
+            write_shard(shard);
+            std::ostringstream layout;
+            layout << "# experts v8: EXL3 in place (n_expert " << kExperts << ")\n";
+            for (int64_t l = 0; l < kLayers; ++l)
+                layout << l << " 162 162 " << (uint64_t) l * kBlob * kExperts << " " << kBlob
+                       << " 162 4 16 128 260 272 384 516 528 640 256 256 512 256 0 256\n";
+            require(expert_layout_load_text(layout.str(), kLayers, kExperts, err, 2560, 640), "layout: " + err);
+            std::ostringstream idx;
+            idx << "s 0 " << fs::file_size(shard) << " 8 01234567 " << shard.string() << "\n";
+            for (int64_t l = 0; l < kLayers; ++l)
+                for (int64_t e = 0; e < kExperts; ++e) idx << l << " " << e << " 0 " << region_of(l, e) << "\n";
+            require(expert_layout_load_index(idx.str(), err), "region table: " + err);
+            row = kLayers * 4096;
+        }
 
         FileExpertSource src;
-        constexpr uint64_t kLend = 4 * kLayers * 4096;   // four one-page slots per layer
-        src.set_direct_cache((uint64_t) ((small ? 0.000115 : 0.0005) * 1073741824.0), kLend);
+        const uint64_t kLend = 4 * row;   // four slots per layer
+        // about 130 slots (every blob fits), or 10 a layer for 16 experts (claims evict)
+        src.set_direct_cache(plain ? (small ? 10 : 43) * row : (uint64_t) ((small ? 0.000115 : 0.0005) * 1073741824.0), kLend);
         require(src.open(FileRange((dir / "experts.bin").string()), kLayers, kExperts, err), "open: " + err);
         batch(src, 0, {0});
         if (src.warm_blob(0, 0) == nullptr) {   // the file system refused unbuffered reads: no application cache
