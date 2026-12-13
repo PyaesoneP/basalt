@@ -1090,13 +1090,20 @@ int FileExpertSource::pieces(int64_t layer, int64_t expert, FilePiece (&out)[3])
 }
 
 int FileExpertSource::file_pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const {
-    if (ext_maps_.empty()) return 0;
+    // a mapped pack too once its blobs are read as pieces (the cache): a blob() of one would read it on the caller's
+    // thread into the cache, where the mapping's pointer cost nothing
+    if (!reads_pieces()) return 0;
     // a blob held in RAM is not read from the files
     if (complement_ready_ && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
         const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         if (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)) return 0;
     }
-    return pieces(layer, expert, out);
+    const int np = pieces(layer, expert, out);
+    if (np == 3 && ext_maps_.empty()) {   // a mapped pack's thirds lie one after another: one range
+        out[0].bytes += out[1].bytes + out[2].bytes;
+        return 1;
+    }
+    return np;
 }
 
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {

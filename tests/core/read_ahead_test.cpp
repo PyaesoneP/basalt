@@ -151,6 +151,18 @@ int main(int argc, char** argv) {
             std::cout << "read_ahead_test: SKIP (no unbuffered reads in " << dir << ")\n";
             return 0;
         }
+        if (plain) {   // the prompt path's view: each blob one range of the file, read by the caller, not blob()
+            for (int64_t l = 0; l < kLayers; ++l)
+                for (int64_t e = 0; e < kExperts; ++e) {
+                    FilePiece pc[3];
+                    const uint64_t bytes = expert_layout().blob_bytes(l);
+                    require(src.file_pieces(l, e, pc) == 1 && pc[0].bytes == bytes, "a mapped blob is not one file range");
+                    std::vector<uint8_t> got(bytes, 0);
+                    require(read_file_pieces(pc, 1, got.data()), "a mapped blob's range was not read whole");
+                    for (uint64_t b = 0; b < bytes; ++b)
+                        require(got[b] == pattern(l, e, b), "a mapped blob's range is not the file's");
+                }
+        }
 
         // predictions of a later layer survive an earlier layer's batch; a layer's batch takes its predicted blobs
         const int32_t p1[4] = {0, 1, 2, 3};

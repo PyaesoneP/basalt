@@ -239,8 +239,9 @@ public:
         (void) layer; (void) expert; (void) fd; (void) offset; return false;
     }
 
-    /// Whether the file holds `blob(layer, expert)` in pieces rather than one range (EXL3): fills `out` with its three
-    /// roles and returns 3; 0 otherwise.  Unlike blob(), the ranges name the file and not a staging slot, so a batch
+    /// Whether the file holds `blob(layer, expert)` in pieces rather than one range (EXL3), or a mapped pack's blobs
+    /// are read as pieces (with the application cache): fills `out` with its pieces and returns their count (3 roles, or
+    /// the mapped pack's blob as 1); 0 otherwise.  Unlike blob(), the ranges name the file and not a staging slot, so a batch
     /// of them can be read after later blob() calls.
     virtual int file_pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const {
         (void) layer; (void) expert; (void) out; return 0;
