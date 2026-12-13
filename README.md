@@ -1,8 +1,9 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 > **Fork:** this is [PyaesoneP/basalt](https://github.com/PyaesoneP/basalt), a maintained fork of
-> [jesdga95/basalt](https://github.com/jesdga95/basalt) with a second engine lineage for SSD-bound laptops.
-> Upstream stays reachable as the `upstream` remote and is merged in regularly.
+> [jesdga95/basalt](https://github.com/jesdga95/basalt) reduced to one machine's engine: the model set is cut to
+> **Qwen3.8-Flash-Next (EXL3)** and **Qwen4-35B-A3B (FP8)** - both unique to this fork - and ~209k lines of the
+> other ten models' code are gone. Upstream stays reachable as the `upstream` remote and is merged in regularly.
 
 Basalt is a local inference engine for the Qwen4 mixture-of-experts family: **Qwen3.8-Flash-Next** and
 **Qwen4-35B-A3B**. It runs on an NVIDIA Blackwell GPU (sm_120) on Linux x86-64, with the experts that do not fit in VRAM in
@@ -80,6 +81,16 @@ All models compared: [models](docs/models/index.md).
 Targets one box: RTX 5070 Ti Laptop (12 GB), Core Ultra 9 275HX, 30 GB RAM, a DRAM-less NVMe. Decode there is
 SSD-bound, so the local lineage is about reading fewer bytes and reading them earlier. Measured end to end on
 replays of real agent turns; the full record is `optimization-log.md` in the working tree (untracked).
+
+Scope, versus upstream:
+- **Only two models remain, both fork-only.** Upstream's engine serves 12; the other ten (DeepSeek-V4.1, Qwen3.8-27B,
+  Qwen3.6-35B-A3B, Hy4, Inkling-2, ERNIE-5.5, Gemma-4 x3, GLM-5.3) have no code, bench data or docs here: 831 files,
+  ~209k lines removed (`upstream/main..approx-pass`).
+- **Qwen3.8-Flash-Next runs on this fork's own `qwen4exp` implementation** (219 src files) with EXL3 experts -
+  upstream's Flash-Next is a different codebase and nothing cross-cherry-picks between the two.
+- **Qwen4-35B-A3B runs as FP8 block-128 through this fork's mapped-pack path** (`qwen4moe` lives inside
+  `src/models/qwen4exp/`), with the app cache, re-rank and attached drafter described below. Upstream has neither
+  this pack path nor a drafter for A3B.
 
 | Branch | vs `upstream/main` | What |
 |---|---|---|
