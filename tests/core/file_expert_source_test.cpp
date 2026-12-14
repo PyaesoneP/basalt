@@ -1,4 +1,5 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/expert_tier_plans.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
