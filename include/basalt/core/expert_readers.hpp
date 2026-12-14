@@ -9,7 +9,7 @@
 //   - read_file_pieces: called from any thread; each thread keeps its own span buffer.
 #pragma once
 
-#include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_piece.hpp"
 
 #include <atomic>
 #include <chrono>

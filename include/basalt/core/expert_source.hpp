@@ -16,6 +16,8 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_file_map.hpp"
+#include "basalt/core/file_piece.hpp"
 #include "basalt/core/expert_tier_plans.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
@@ -59,23 +61,6 @@ struct ExpertFiles {
         f.layout = s.experts_layout;
         return f;
     }
-};
-
-/// One range of a blob that the model file holds in pieces (EXL3: each role is a range of a checkpoint file): `bytes` at
-/// `offset` of the open file `fd`, placed at byte `dst` of the blob.  `mapped` is the same range in the mapping, and
-/// `direct` is an unbuffered descriptor of that file (-1 when the file system refuses one).
-struct FilePiece {
-    int fd = -1;
-    uint64_t offset = 0;
-    uint64_t bytes = 0;
-    uint64_t dst = 0;
-    const uint8_t* mapped = nullptr;
-    int direct = -1;
-    /// The file's unbuffered descriptor as it stands now: -1 once a read through it failed, so later pieces of the
-    /// file read buffered instead of retrying a read the file system refuses. The pieces of one file share it; a
-    /// reader takes `direct` from here, right before the read, rather than from a value a task captured earlier.
-    /// Not const: a reader that fails a read through the descriptor demotes it here, once, for every piece.
-    std::atomic<int>* direct_live = nullptr;
 };
 
 /// Where one routed expert's bytes come from.
@@ -274,8 +259,8 @@ public:
     uint64_t pin_pending() const;
     void close();
 
-    bool mapped() const { return base_ != nullptr; }
-    int64_t blobs() const { return blobs_; }
+    bool mapped() const { return map_.base() != nullptr; }
+    int64_t blobs() const { return map_.blobs(); }
     uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
@@ -412,20 +397,13 @@ public:
     int64_t reads() const override { return reads_; }
 
 private:
+    ExpertFileMap map_;   ///< the expert files and the geometry
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     mutable std::once_flag advise_once_;
-    const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
-    /// The blob's bytes from the mapped file into `dst`.
-    bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
-    /// The EXL3 blob's three roles as file ranges, in blob order (3 of them), or 0 for an index out of range.  The roles
-    /// lie one after another in the blob; the bytes after them are its padding (under 256 B).  A contiguous blob of a
-    /// mapped pack gives three too once the application cache is on (its thirds, one after another in the file), so
-    /// the cache reads it as it reads an EXL3 one; else 0.
-    int pieces(int64_t layer, int64_t expert, FilePiece (&out)[3]) const;
     /// The blobs not held in RAM are read as file pieces into the application cache or the staging slots (EXL3, or a
     /// mapped pack with the cache on), not touched in the mapping.
-    bool reads_pieces() const { return !ext_maps_.empty() || (base_ != nullptr && plain_direct_ >= 0 && direct_on()); }
+    bool reads_pieces() const { return map_.in_place() || (map_.base() != nullptr && map_.plain_direct() >= 0 && direct_on()); }
     /// The EXL3 blobs are assembled into a pool of blob-sized slots: `blob()` returns the slot that holds the (layer,
     /// expert) blob.  A slot is reused only once `kStageAge` generations have passed since its blob was last asked for
     /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
@@ -486,35 +464,10 @@ private:
     StageSlot* stage_claim(int64_t layer, int64_t expert, bool& fill);
     /// The threads that read a layer's staged roles side by side (layer_blobs_start()); started at the first batch.
     std::unique_ptr<RoleReaders> role_readers_;
-    // ---- EXL3 packs (expert layout v8): the experts stay in the checkpoint's safetensors files, read in place.
-    // Maps every file the layout's index names; a blob is then its three roles' ranges, one after another, and
-    // there is no contiguous blob in any file (mapped_blob stays null).  Linux only, like the packs.
-    bool open_extents(std::string& err);
-    /// The host address of role `r` (0 gate, 1 up, 2 down) of `(layer, expert)` and its bytes, or nullptr.
-    const uint8_t* ext_role(int64_t layer, int64_t expert, int r, uint64_t& bytes) const;
-    struct ExtMap {
-        platform::MappedFile view;
-        int fd = -1;
-        int direct = -1;   ///< an unbuffered descriptor of the same file, or -1
-        /// `direct` as the readers see it: -1 once a read through the descriptor failed. Shared with the pieces cut
-        /// from this file, so a demotion stops every later task, not only the one that failed.
-        std::shared_ptr<std::atomic<int>> direct_live;
-        const uint8_t* base = nullptr;
-        uint64_t bytes = 0;
-    };
-    std::vector<ExtMap> ext_maps_;   ///< non-empty = the in-place mode (base_ stays null then)
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
     std::atomic<uint64_t> file_us_{0};
     std::atomic<int64_t> ram_reads_{0};
     std::atomic<uint64_t> file_read_bytes_{0};
-    platform::MappedFile view_;               ///< the mapped experts; base_ is its first byte
-    const uint8_t* base_ = nullptr;
-    uint64_t file_off_ = 0;                   ///< where the experts start in the mapped file
-    int64_t blobs_ = 0;
-    int64_t n_layers_ = 0;
-    int64_t n_expert_ = 0;
-    uint64_t mapped_bytes_ = 0;
-    std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;
@@ -586,12 +539,6 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, bytes) of free places
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
-    int fd_ = -1;
-    std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
-    /// A mapped pack with the application cache: an unbuffered descriptor of `path_` (-1 otherwise), and its state as
-    /// the readers see it (ExtMap::direct_live).
-    int plain_direct_ = -1;
-    std::shared_ptr<std::atomic<int>> plain_direct_live_;
 };
 
 }  // namespace basalt::core
