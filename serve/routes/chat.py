@@ -1,0 +1,607 @@
+"""The model routes: chat completions, responses, messages, raw completions and the token counts."""
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from contextlib import closing
+
+from serve.api import responses as responses_api
+from serve.api.responses import error_body as responses_error_body
+from serve.api.anthropic import anthropic_collect, anthropic_events
+from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
+from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.api.openai import checked_return_progress, openai_chunks, openai_collect
+from serve.api.responses import ResponsesError
+from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.service import _debug_req
+from serve.api.structured import anthropic_format, check_format
+from serve.util.text import stop_strings
+
+
+HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+
+
+def _checked_max_tokens(req: dict, *keys: str) -> int:
+    """Validate max_completion_tokens / max_tokens (int, not bool; None/0/-1 = rest of context)."""
+    picked = 0
+    for key in keys:
+        v = req.get(key)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"{key}: expected an integer, not {v!r}")
+        if v < -1:
+            raise ValueError(f"{key}: expected an integer >= -1, not {v!r}")
+        if not picked and v:
+            picked = v
+    return picked
+
+
+def _clean_log_token(text: str, limit: int = 64) -> str:
+    """Strip ASCII control characters and bound length before printing an untrusted identifier."""
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return clean[:limit] + ("..." if len(clean) > limit else "")
+
+
+class ChatRoutes:
+    """The model routes: chat in the OpenAI, Responses and Anthropic shapes, raw completions, the Kobold API and the
+    token counts.  A mixin of Handler: each method answers one request on it."""
+
+    def _unknown_model(self, path, name):
+        """404 for a name that serves nothing, or no name where several models are configured, in the shape of the
+        API called. A request naming no model reaches here only through `Router.service_for`."""
+        anthropic = path.startswith("/v1/messages")
+        if name is None:
+            text = "model: required" if anthropic else "model is required"
+        else:
+            text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
+        if anthropic:
+            self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
+        else:
+            self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
+
+    def _openai(self, req):
+        messages, tools, kw = openai_to_messages(req)
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
+        check_format(req.get("response_format"))
+        self.svc.require_grammar(req.get("response_format"))
+        checked_sampling(req)                             # a sampling value out of range is a 400 likewise
+        self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
+        checked_return_progress(req)                      # and a return_progress that is not a boolean
+        max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
+        self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
+        req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
+        self._take_turn(bool(req.get("stream")))
+        self.svc.load()
+        req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+        req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
+        self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
+        stop_strings(req)                                 # likewise a bad stop
+        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                             image_access=self._image_access())
+        _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+        cancel = self._client_cancel()
+        chunks = primed(self.svc.monitor.capture(
+            openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                          session=self._session_id(req), live=self.live), "openai"), ids)
+        if not req.get("stream"):
+            return self._json(200, openai_collect(chunks))
+        self._sse()
+        try:
+            for c in chunks:
+                if c is None:
+                    self.wfile.write(b": keep-alive\n\n")      # SSE comment
+                else:
+                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+        except OSError:
+            cancel.set()                                 # client left: stop the engine
+            chunks.close()
+        except EngineDied as e:                          # mid-stream
+            err = {"error": {"type": "server_error", "message": self._died(e)}}
+            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+        except ValueError as e:                          # engine ERR after the stream started: no 400 now
+            err = {"error": {"type": "server_error", "message": str(e)}}
+            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+
+    def _responses(self, req):
+        """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
+        try:
+            ids, thinking, tools, max_new, asm, req, force = self._responses_prepare(req)
+        except ResponsesError as e:
+            return self._json(e.status, e.body())
+        except ModelBusy as e:
+            return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
+        except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
+            return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+        cancel = self._client_cancel()
+
+        def events():
+            yield from asm.start()
+            done = None
+            with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                      session=self._session_id(req), live=self.live)) as inference:
+                for kind, x in inference:
+                    if kind == "ping":
+                        yield None
+                    elif kind == "event":
+                        yield from asm.feed(x)
+                    elif kind == "logprobs":
+                        asm.logprob(*x)
+                    elif kind == "done":
+                        done = x
+            if done is not None and done["finish"] != "cancel" and not cancel.is_set():
+                yield from asm.finish(done)
+
+        generation = events()
+        try:
+            items = primed(self.svc.monitor.capture(generation, "responses"), ids)
+        except EngineError:
+            raise
+        except ValueError as e:                          # too long for the context: found when the engine counted
+            err = ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None)
+            return self._json(err.status, err.body())
+        if not req.get("stream"):
+            try:
+                result = responses_api.collect(items)
+            except EngineDied as e:
+                return self._json(503, responses_error_body(self._died(e), "server_error",
+                                                            code="server_error"))
+            except EngineError as e:                     # the engine failed
+                return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+            except ValueError as e:                      # the engine refused the request
+                err = ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None)
+                return self._json(err.status, err.body())
+            finally:
+                try:
+                    items.close()
+                finally:
+                    generation.close()
+            if result is None:
+                return
+            try:
+                return self._json(200, result)
+            except ConnectionError:
+                if not cancel.is_set():
+                    raise
+                return
+        last = time.monotonic()
+
+        def send(e):
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
+                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+
+        try:
+            self._sse()
+            for e in items:
+                if e is None:
+                    # clients' idle timers count events, not SSE comments: send in_progress every 15 s
+                    if time.monotonic() - last >= 15:
+                        send(asm.in_progress())
+                        last = time.monotonic()
+                    else:
+                        self.wfile.write(b": keep-alive\n\n")
+                else:
+                    send(e)
+                    last = time.monotonic()
+                self.wfile.flush()
+        except OSError:
+            cancel.set()                                 # client left: stop the engine
+        except EngineDied as e:                          # mid-stream: response.failed
+            self._responses_failed(asm, self._died(e), "server_error", send)
+        except ValueError as e:                          # engine ERR after the stream started
+            self._responses_failed(asm, str(e), "server_error", send)
+        finally:
+            try:
+                items.close()
+            finally:
+                # A primed replay may never have started if writing the headers failed.
+                generation.close()
+
+    def _responses_failed(self, asm, message, code, send):
+        e = asm.failed(message, code)
+        try:
+            send(e)
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def _responses_prepare(self, req):
+        responses_api.check_request(req)
+        messages = responses_api.input_messages(req)
+        tools, names, skipped = responses_api.request_tools(req)
+        try:
+            tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        except ValueError as e:
+            raise ResponsesError(str(e), "tool_choice") from None
+        kw = responses_api.template_kwargs(req)
+        try:
+            check_format(responses_api.text_format(req))
+        except ValueError as e:
+            raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        try:
+            self.svc.require_grammar(responses_api.text_format(req))
+        except ValueError as e:
+            raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        try:
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, req.get("tool_choice"), req.get("tools"), responses_api.text_format(req)))
+        except ValueError as e:
+            raise ResponsesError(str(e), "grammar") from None
+        noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
+        fresh = sorted(set(skipped) - noted)
+        if fresh:
+            to_log = []
+            for name in fresh:
+                if name in responses_api.HOSTED_TOOLS:
+                    noted.add(name)
+                    to_log.append(name)
+                elif len(noted) < HOSTED_TOOLS_NOTED_MAX:
+                    noted.add(name)
+                    to_log.append(_clean_log_token(name))
+            if to_log:
+                print(f"[server] warning: /v1/responses ignores hosted tools {', '.join(to_log)}", flush=True)
+        try:
+            self.svc.reasoning_budget(req)                    # a bad value is a 400 before streaming
+        except ValueError as e:
+            raise ResponsesError(str(e), "reasoning_budget_tokens") from None
+        try:
+            checked_sampling(req)
+            self.svc.require_more_samplers(req)
+        except ValueError as e:
+            raise ResponsesError(str(e), str(e).split(":")[0]) from None
+        req[LOGPROBS_KEY] = responses_api.requested_logprobs(req)
+        try:
+            stop_strings(req)
+        except ValueError as e:
+            raise ResponsesError(str(e), "stop") from None
+        self._open_live(responses_api.new_id("resp"), req)
+        self._take_turn(bool(req.get("stream")))
+        self.svc.load()
+        try:
+            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
+                                                 image_access=self._image_access())
+        except ResponsesError:
+            raise
+        except ValueError as e:                          # too long for the context, or an image without vision
+            raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                from None
+        _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
+        include = req.get("include") if isinstance(req.get("include"), list) else []
+        asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
+                                      "reasoning.encrypted_content" in include, rid=self.live.id)
+        return ids, thinking, tools, max_new, asm, req, force
+
+    def _request_grammar(self, req) -> dict | None:
+        """The request's own `grammar` (GBNF text) or `grammar_schema` (a JSON schema) as the engine's grammar
+        request, its `think` left to the caller; None when the request has neither. Every generation API takes
+        the two fields, with --gbnf-grammar on."""
+        text, schema = req.get("grammar"), req.get("grammar_schema")
+        if text is None and schema is None:
+            return None
+        if not self.svc.gbnf_grammar:
+            raise ValueError("grammar, grammar_schema: start the server with --gbnf-grammar on")
+        if text is not None:
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("grammar: a GBNF string")
+            return {"kind": "gbnf", "bnf": text}
+        if isinstance(schema, str):
+            try:
+                schema = json.loads(schema)
+            except ValueError:
+                raise ValueError("grammar_schema: a JSON object, or a string holding one") from None
+        if not isinstance(schema, dict):
+            raise ValueError("grammar_schema: a JSON object, or a string holding one")
+        return {"kind": "json_schema", "schema": schema}
+
+    def _explicit_grammar(self, req, own: dict | None) -> dict | None:
+        """A chat request's grammar for the engine: its own `grammar` / `grammar_schema` when it has one, in
+        place of what its response format asks for; else `own`, the grammar its tools and response format
+        ask for (Service.grammar_for). A request cannot hold tools and a grammar of its own."""
+        explicit = self._request_grammar(req)
+        if explicit is None:
+            return own
+        if isinstance(own, dict) and own.get("kind") == "tools":
+            raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
+        return explicit
+
+    def _sampling_from_raw(self, req, kobold: bool) -> dict:
+        """The raw APIs' sampling fields into the engine's sampling dict; checked_sampling validates it.
+        `kobold` adds the KoboldCpp/Horde field names (rep_pen, max_length as max_tokens elsewhere...)."""
+        s = {}
+        g = req.get
+        for k in ("temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty",
+                  "repetition_penalty", "penalty_last_n", "seed", "tfs", "typical", "top_a",
+                  "xtc_threshold", "xtc_probability", "dynatemp_min", "dynatemp_max", "dynatemp_exponent",
+                  "smoothing_factor", "smoothing_curve"):
+            v = g(k)
+            if v is not None:
+                s[k] = v
+        if kobold:
+            for k_src, k_dst in (("rep_pen", "repetition_penalty"), ("rep_pen_range", "penalty_last_n"),
+                                 ("sampler_seed", "seed")):
+                v = g(k_src)
+                if v is not None:
+                    s[k_dst] = v
+            if g("rep_pen_range") == 0 and _num(g("rep_pen")) and float(g("rep_pen")) != 1.0:
+                # koboldcpp reads a range of 0 as the whole context; the engine's cap is the window max
+                s["penalty_last_n"] = PENALTY_WINDOW_MAX
+            dr = g("dynatemp_range")
+            if dr is not None and _num(dr) and float(dr) > 0 and "dynatemp_min" not in s:
+                temp = float(g("temperature") or 1.0)
+                s["dynatemp_min"] = max(0.0, temp - float(dr))
+                s["dynatemp_max"] = max(0.0, temp + float(dr))
+        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
+        if _num(lo) and _num(hi) and float(lo) > float(hi):
+            raise ValueError("dynatemp_min must not exceed dynatemp_max")
+        checked_sampling(s)
+        self.svc.require_more_samplers(s)
+        # koboldcpp's field is singular, the horde's plural; both name the same thing
+        order = g("samplers_order")
+        if order is None:
+            order = g("sampler_order")
+        checked_sampling({"mirostat": g("mirostat"), "samplers_order": order,
+                          "rep_pen_slope": g("rep_pen_slope")})
+        return s
+
+    def _completions(self, req):
+        """OpenAI's POST /v1/completions: the raw prompt continues as the model writes it - no chat
+        template, no thinking, no tools.  The samplers are the chat path's plus the horde set (--more-samplers
+        on); `grammar` or `grammar_schema` holds the text to a GBNF grammar (--gbnf-grammar on).
+        `suffix` is the text that follows the completion: the model reads it after the prompt (an infill) and
+        the reply holds the completion alone, or the prompt, the completion and the suffix with `echo`.
+        `stop` strings end the completion and are left out of it."""
+        prompt = req.get("prompt")
+        if isinstance(prompt, list):
+            if not all(isinstance(x, str) for x in prompt):
+                raise ValueError("prompt: a string or a list of strings (one completion; a list of one is taken)")
+            if len(prompt) != 1:
+                raise ValueError("prompt: a list names exactly one prompt (n is not supported)")
+            prompt = prompt[0]
+        if not isinstance(prompt, str):
+            raise ValueError("prompt: a string or a list of strings")
+        if req.get("n") not in (None, 1):
+            raise ValueError("n: only 1 completion per request")
+        suffix = req.get("suffix")
+        if suffix is not None and not isinstance(suffix, str):
+            raise ValueError("suffix: a string")
+        echo = bool(req.get("echo"))
+        max_new = int(req.get("max_tokens") if req.get("max_tokens") is not None
+                      else req.get("max_completion_tokens") or 0)
+        stop = req.get("stop")
+        if stop is not None and not isinstance(stop, (str, list)):
+            raise ValueError("stop: a string or a list of strings")
+        sampling = self._sampling_from_raw(req, kobold=False)
+        spec = self._request_grammar(req)
+        if spec is not None:
+            sampling[GRAMMAR_KEY] = spec      # held from the first generated token
+        if stop is not None:
+            sampling["stop"] = stop
+        req[BIAS_KEY] = checked_bias(req, self.svc.engine)
+        self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
+        self._take_turn(bool(req.get("stream")))
+        self.svc.load()
+        ctx = self.svc.engine.max_context
+        if ctx <= 0:
+            ctx = getattr(self.svc.engine, "known_ctx", 0)
+        unset = max_new <= 0
+        if unset:
+            max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
+        prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
+                                 clip=unset or self.svc.fit_max_tokens)
+        prompt_text.max_new = max_new
+        cancel = self._client_cancel()
+        stream = bool(req.get("stream"))
+
+        def pieces():
+            text = []
+            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                            live=self.live):
+                if kind == "piece":
+                    text.append(x)
+                    yield x, None
+                elif kind == "ping":
+                    yield None, None
+                elif kind == "done":
+                    yield None, (x, "".join(text))
+
+        def chunk(text_piece, finish=None):
+            return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
+                    "model": self.svc.model,
+                    "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
+
+        if not stream:
+            text, tail = [], None
+            for piece, done in pieces():
+                if piece:
+                    text.append(piece)
+                elif done is not None:
+                    tail = done
+            d, full = tail
+            stop_hit = d.get("stop_sequence")
+            body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
+                   "model": self.svc.model,
+                   "choices": [{"index": 0, "text": body_text, "finish_reason": d["finish"],
+                                "stop_reason": stop_hit}],
+                   "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
+                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+            return self._json(200, out)
+        self._sse()
+        try:
+            for piece, done in pieces():
+                if piece:
+                    self.wfile.write(b"data: " + json.dumps(chunk(piece)).encode() + b"\n\n")
+                elif done is not None:
+                    d, full = done
+                    last = chunk("", finish=d["finish"])
+                    last["choices"][0]["stop_reason"] = d.get("stop_sequence")
+                    self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                else:
+                    self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+        except ClientGone:
+            pass
+
+    def _kobold_generate(self, req):
+        """KoboldCpp's POST /api/v1/generate (sync) and /api/extra/generate/stream (SSE): the horde worker's
+        text API.  The prompt continues raw; the samplers are the horde set (rep_pen, top_a, tfs, typical,
+        dynatemp, smoothing, xtc; mirostat is refused).  `stop_sequence` strings end the generation and are
+        left out of the text, as koboldcpp's `trim_stop` (its default, true) has them; with `trim_stop`
+        false the stop string that ended the generation is the text's end."""
+        kobold_stream = self.path.split("?")[0].rstrip("/") == "/api/extra/generate/stream"
+        prompt = req.get("prompt")
+        if not isinstance(prompt, str):
+            raise ValueError("prompt: a string")
+        max_new = int(req.get("max_length") or 0)
+        sampling = self._sampling_from_raw(req, kobold=True)
+        spec = self._request_grammar(req)
+        if spec is not None:
+            sampling[GRAMMAR_KEY] = spec      # held from the first generated token
+        stop = req.get("stop_sequence")
+        if stop is not None and not isinstance(stop, list):
+            raise ValueError("stop_sequence: a list of strings")
+        if stop:
+            sampling["stop"] = stop
+        trim_stop = req.get("trim_stop")
+        if trim_stop is not None and not isinstance(trim_stop, bool):
+            raise ValueError("trim_stop: true or false")
+        self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
+        self._take_turn(kobold_stream)
+        self.svc.load()
+        ctx = self.svc.engine.max_context
+        if ctx <= 0:
+            ctx = getattr(self.svc.engine, "known_ctx", 0)
+        unset = max_new <= 0
+        if unset:
+            max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
+        prompt_text = PromptText(self.svc.tok, prompt, (), clip=unset or self.svc.fit_max_tokens)
+        prompt_text.max_new = max_new
+        cancel = self._client_cancel()
+
+        pieces = []
+
+        def kept_stop(done):
+            """The stop string the text keeps: koboldcpp leaves it in only with trim_stop false."""
+            return (done.get("stop_sequence") or "") if trim_stop is False else ""
+
+        def collect():
+            text, done = [], None
+            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                            session=self._session_id(req), live=self.live):
+                if kind == "piece":
+                    text.append(x)
+                elif kind == "done":
+                    done = x
+            return "".join(text), done
+
+        if not kobold_stream:
+            text, done = collect()
+            return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
+        self._sse()
+        try:
+            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                            session=self._session_id(req), live=self.live):
+                if kind == "piece":
+                    pieces.append(x)
+                    self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
+                elif kind == "ping":
+                    self.wfile.write(b": keep-alive\n\n")
+                elif kind == "done":
+                    text = "".join(pieces) + kept_stop(x)
+                    self.wfile.write(b"data: " + json.dumps({"text": text, "events": None,
+                                                             "finish_reason": x["finish"]}).encode() + b"\n\n")
+                self.wfile.flush()
+        except ClientGone:
+            pass
+
+    def _tokencount(self, req):
+        text = req.get("prompt")
+        if not isinstance(text, str):
+            raise ValueError("prompt: a string")
+        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
+
+    def _tokenize(self, req):
+        """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
+        `parse_special` is false."""
+        content, parse = req.get("content"), req.get("parse_special", True)
+        if not isinstance(content, str):
+            raise ValueError("content: a string")
+        if not isinstance(parse, bool):
+            raise ValueError("parse_special: true or false")
+        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+
+    def _detokenize(self, req):
+        """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""
+        ids = req.get("tokens")
+        if not isinstance(ids, list) or not all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in ids):
+            raise ValueError("tokens: a list of token ids")
+        try:
+            text = self.svc.tok.decode(ids)
+        except (IndexError, KeyError):
+            raise ValueError("tokens: an id outside the model's vocabulary") from None
+        self._json(200, {"content": text})
+
+    def _count_tokens(self, req):
+        """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        stop_strings(req)                                 # same 400 as the request itself
+        self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
+
+    def _anthropic(self, req):
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
+        max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
+        response_format = anthropic_format(req)            # structured outputs
+        try:
+            self.svc.require_grammar(response_format)
+        except ValueError as e:
+            raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
+        req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+            tools, req.get("tool_choice"), req.get("tools"), response_format))
+        self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
+        checked_sampling(req)                             # likewise a sampling value out of range
+        self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
+        req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
+        stop_strings(req)                                 # likewise a bad stop
+        self._open_live("msg_" + uuid.uuid4().hex[:24], req)
+        self._take_turn(bool(req.get("stream")))
+        self.svc.load()
+        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                             image_access=self._image_access())
+        _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+        cancel = self._client_cancel()
+        events = primed(self.svc.monitor.capture(
+            anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                              session=self._session_id(req), live=self.live), "anthropic"), ids)
+        if not req.get("stream"):
+            return self._json(200, anthropic_collect(events))
+        self._sse()
+        try:
+            for item in events:
+                if item is None:
+                    self.wfile.write(b": keep-alive\n\n")
+                else:
+                    name, e = item
+                    self.wfile.write(f"event: {name}\n".encode() + b"data: " +
+                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+        except OSError:
+            cancel.set()
+            events.close()
+        except EngineDied as e:                          # mid-stream: an Anthropic error event
+            err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+        except ValueError as e:                          # engine ERR after the stream started
+            err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
