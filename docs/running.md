@@ -86,7 +86,7 @@ header. The top of the page always shows:
   server has none yet).
 - Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend, and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
-  decode looked it up lately, an ember edge a lookup off the GPUs in the last second. A dense model shows its weights by bytes.
+  decode looked it up lately, an ember edge a lookup off the GPUs in the last second.
   Experts on the SSD turn the heading amber.
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
@@ -113,8 +113,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   counts its lookups for each of them; a model whose slots run through the stages of `gpu-mode split` counts none per slot.
 - `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
-  `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
-  leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
+  `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
   RAM, `page_cache`, `other`; Linux only) and `disk_hist` (the read rate's last 60 s).
 - **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance, engine state, GPU and RAM); a dashboard made for another engine's names can use Prometheus relabeling.
 
@@ -132,8 +131,9 @@ write always leaves 4 GiB of the volume free. After a restart, a prompt that sta
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
-RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
-free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
+RAM copy of the experts stay. The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
+free RAM with 8 GiB to spare, and sleep needs a segmented expert cache (`--vram-elastic`, or elastic KV); without one the start
+warns and the model stays awake. `--idle-unload` ends the process instead.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
@@ -154,7 +154,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - `--vram-reserve-mib` below 256 is refused on WSL2 (128 on Linux): less free VRAM makes the driver page GPU memory.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
-  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy and top-up also leave 2 GiB beside the reserve
+  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). The RAM copy and its top-up also leave 2 GiB beside the reserve
   for the host memory the engine takes after they read the free RAM (CUDA graphs, the first request), so the free RAM settles
   above the guard, not on it. When some experts stay in the file, the
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
@@ -165,6 +165,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
+- The application cache (`--direct-cache-gib`) is RAM the OS cannot reclaim, unlike the file cache it replaces: size it and
+  `--resident-budget-gib` together, so both and the reserve fit the RAM.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
@@ -189,7 +191,7 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, Qwen3.8-Flash-Next reads video. A user message names a video as it names an image, from
+With image input on, both models read video (one vision tower and chat format); it is measured on Flash-Next. A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |
@@ -206,7 +208,7 @@ phone's portrait clip arrives sideways.
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints
 `video  on, FFmpeg 8 (...)`, or `video  off` with the reason, and then a video is refused with that reason. A video may be 1 GiB.
 
-Qwen3.8-Flash-Next's frames decode on the encoder's GPU with NVDEC (H.264, HEVC, AV1, VP9 and the older codecs FFmpeg's NVDEC takes); a stream NVDEC
+Frames decode on the encoder's GPU with NVDEC (H.264, HEVC, AV1, VP9 and the older codecs FFmpeg's NVDEC takes); a stream NVDEC
 refuses decodes on the CPU, with the same pixels. With `dynamic` the expert cache lends NVDEC the memory for the decode when no
 reply is running; beside a running reply the video decodes on the CPU, and the reply keeps going
 until the frames are encoded. Another question about the same video, in the same chat or a new one, starts from the video

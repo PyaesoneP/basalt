@@ -30,7 +30,9 @@ A config file is one JSON object. `models` lists the models; `engine` applies to
   `engine` (an engine flag) the same places, `model entry` a model entry only.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
   `image-dir`) takes a list. `model` paths are relative to the file.
-- A row that names its models (Flash-Next only, ...) stops the start in a model entry or on the command line of another model; in the top-level `engine` it is left out for that model, with a start line ([checks at start](models.md#checks-at-start)).
+- Both models run on one engine (`qwen4exp`) and accept the same flags. Where a row names one model, the other model starts with
+  the flag but does not use it, and its start log says so (`read-ahead` on Qwen4-35B-A3B). An entry with its own `engine-bin` is checked
+  against that binary's flags ([checks at start](models.md#checks-at-start)).
 - Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models).
   A wrong block or an unknown name stops the start. `api-key` cannot be in a file.
 - The defaults are the fastest settings that need no knowledge of the machine. The keys that change output or memory (8,192 context,
@@ -43,8 +45,8 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 
 | Setting | Rule |
 | --- | --- |
-| `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
-| `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold |
+| `peer-exclusive` | On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
+| `resident` | Free RAM above the safety floor, capped at the experts the GPUs do not hold |
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus half the E-cores |
 
@@ -56,6 +58,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `model` | model entry | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
 | `alias` | model entry | string | name in the file | The model name the API reports. |
+| `engine-bin` | model entry | path, relative to the file | `basalt serve`'s own binary | This model's engine binary. Its flags are checked against that binary's flag list, and a missing binary stops the start. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
@@ -78,6 +81,10 @@ Command line `--name`; the Where column says which config block takes it.
 | `reasoning-budget-tokens` | entry | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `thinking-loop-tokens` | entry | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
 | `answer-room` | entry | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
+| `totals-file` | server | path or `none` | `<config>.totals.json` beside the config (`<config>.totals.<model>.json` per model with several) | Persistent token counts. `none` keeps none. |
+| `totals-reset` | server | switch | off | Move the totals file to `.prev.json` and start counting again. |
+| `cost-in`, `cost-out` | server | USD per million tokens | 0 | Prices for input and output tokens; the stats page shows the totals' cost. |
+| `cost-cache-write`, `cost-cache-hit` | server | USD per million tokens | `cost-in` | Prices for newly read and reused (cached) prompt tokens. |
 | `config` | command line | path | none | The config file. Command line only. |
 
 ## Model and GPUs
@@ -94,7 +101,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | 8192 | Longest context. Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | `fp16`, `int8`, `q4_0`, `k8v4` | `fp16` | KV storage. `int8` halves VRAM; `q4_0` is 4-bit after rotation; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); not with `kv-resident`. |
+| `kv` | engine | `fp16`, `int8`, `q4_0`, `nvfp4`, `k8v4` | `fp16` | KV storage. `int8` halves VRAM; `q4_0` is 4-bit after rotation; `nvfp4` is E2M1 codes with an E4M3 scale per 16 values, K rotated, one card; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056). `nvfp4` and `k8v4` do not go with `kv-resident`. |
 | `kv-resident` | engine | cells (min 20,480) or `0` | 0 | Keep N cells of KV in VRAM and the rest in pinned RAM. With `parallel` and `kv` `int8`, every slot streams its own K/V this way. |
 | `rope-scaling` | engine | `none`, `linear`, `yarn` | model's, else `none` | Extend past the trained length. Fixed for the run, and it changes every position's rotation, short prompts too. |
 | `rope-scale` | engine | number | model's, else 1 | Factor for `linear` and `yarn`. |
@@ -106,31 +113,33 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `vram-reserve-mib` | engine | MiB, at least 256 (128 on Linux) | 700 (lowered to 300 on a card with too few slots) | VRAM kept free on the main card for graphs, scratch and the head. Raised to the floor the kernels need (`--parallel 4` on Linux: at least 320). |
-| `resident-experts` | engine | switch | on with a profile | Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
+| `resident-experts` | engine | switch | on with a profile | Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
 | `resident-budget-gib` | engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
-| `read-ahead` | engine | `gpu` | off | Flash-Next with `direct-cache-gib`, one card, no `batch`. While the CPU computes a layer's experts, the GPU runs the next two layers again on scratch rows, each FFN as its shared expert alone and each QSA layer's attention left out, and the second one's router logits pick the experts to read ahead (each one's logit within 0.1 of a token's 10th, at most 32, none a GPU holds). Those are read into the application cache below the layer's own reads, so the drive has reads in flight ahead of the layers. A guessed expert the layer then routes is waited for; one it does not route ages out. Output is unchanged. It takes a few MiB of VRAM. |
-| `mmap-experts` | engine | switch | off | Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
-| `shared-expert-arena` | engine | file path | off | Flash-Next only. One shared file for the resident arena across processes (put it on `/dev/shm`). |
+| `direct-cache-gib` | engine | GiB | 0 (off) | The application cache: N GiB of RAM holding the experts read from the SSD, read unbuffered (no OS file cache), least recently used out first, a region per blob size. Every pack: EXL3 experts in the checkpoint's files and the mapped FP8 and NVFP4 sections. A layer's reads run side by side, a long prompt borrows a segment of it between prompts, and the RAM copy re-ranks from it before each request ([expert tiers](../architecture/expert-tiers.md)). The cache is RAM the OS cannot reclaim: size it with `resident-budget-gib`. |
+| `read-ahead` | engine | `gpu` | off | Flash-Next with `direct-cache-gib`, `--serve`, one card, no `batch`. While the CPU computes a layer's experts, the GPU runs the next two layers again on scratch rows, each FFN as its shared expert alone and each QSA layer's attention left out, and the second one's router logits pick the experts to read ahead (each one's logit within 0.1 of a token's 10th, at most 32, none a GPU holds). Those are read into the application cache below the layer's own reads, so the drive has reads in flight ahead of the layers. A guessed expert the layer then routes is waited for; one it does not route ages out. Output is unchanged. It takes a few MiB of VRAM. On Qwen4-35B-A3B it is off, with a start warning: the approximate pass needs Flash-Next's widths. `gpu` is the only value. |
+| `mmap-experts` | engine | switch | off | Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
+| `shared-expert-arena` | engine | file path | off | One shared file for the resident arena across processes (put it on `/dev/shm`). |
 | `expert-profile` | engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
-| `expert-profile-save` | engine | file | off | Flash-Next only. Save the learned placement on exit and periodically; a start places from it. Learns from the adaptive tier, or without it from the resident RAM copy's re-rank (with `direct-cache-gib`), which keeps the VRAM set and reorders the rest. |
-| `expert-profile-save-every` | engine | minutes | 10 (`0` = on exit only) | Flash-Next only. Save period. |
-| `resident-cpu-experts` | engine | switch | off (implied by `resident-experts`) | Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
-| `vram-elastic` | engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
-| `vram-segment-mib` | engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |
+| `expert-profile-save` | engine | file | off | Save the learned placement on exit and periodically; a start places from it. Learns from the adaptive tier, or without it from the resident RAM copy's re-rank (with `direct-cache-gib`), which keeps the VRAM set and reorders the rest. |
+| `expert-profile-save-every` | engine | minutes | 10 (`0` = on exit only) | Save period. |
+| `resident-cpu-experts` | engine | switch | off (implied by `resident-experts`) | With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
+| `vram-elastic` | engine | switch | off | Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
+| `vram-segment-mib` | engine | MiB, at least 64 | 512 | Segment size for `vram-elastic`. |
 | `expert-cache` | engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
 | `ram-reserve-mib` | engine | MiB | 2048 | RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors) |
 | `adapt-every` | engine | windows | 1 on a server, 4 with `gpu-mode split` (`0` = off) | An adaptive round every N windows. [adaptive](adaptive.md) |
-| `adapt-swaps` | engine | integer | 96 (`0` = off) | Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
-| `peer-adapt-swaps` | engine | integer | `adapt-swaps` | Flash-Next only. Most experts one round swaps into the peer card. |
-| `adapt-decay` | engine | number | 0.85 (0.7 with `gpu-mode split`) | Flash-Next only. Factor applied to routing counts after each round. [adaptive](adaptive.md) |
+| `adapt-swaps` | engine | integer | 96 (`0` = off) | Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
+| `peer-adapt-swaps` | engine | integer | `adapt-swaps` | Most experts one round swaps into the peer card. |
+| `adapt-decay` | engine | number | 0.85 (0.7 with `gpu-mode split`) | Factor applied to routing counts after each round. [adaptive](adaptive.md) |
+| `pcie-frac` | engine | 0 to 1 | from the start's link probe | The share of each layer's missed experts the GPU reads over PCIe; the rest the CPU pool computes. |
 
 ## Prompt processing
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `prefill` | engine | `auto`, `auto:N` (N = 8192, 16384 or 32768), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
-| `prefill-layer-major` | engine | tokens | 0 (off) | Flash-Next only, on one card without `parallel`. A prompt of several chunks is read in groups of up to N tokens, each group layer by layer: every chunk through layer 1, then every chunk through layer 2, and so on, with the rows waiting in N x 40 KiB of pinned RAM between layers. A layer's experts then stream once per group instead of once per chunk (the streamed ring holds 512 experts, so the chunk comes out a little smaller). The output is the same as chunk by chunk. Checkpoints and progress come at group ends, and a cancel takes effect between groups; a draft layer takes each chunk's rows in the last layer's pass. With it on, a chunk from 2,048 tokens streams every expert (6,144 otherwise). |
-| `prefill-cpu-share` | engine | 0 to 1 | 0.6 | Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
+| `prefill` | engine | `auto`, `auto:N` (N = 8192, 16384 or 32768), or tokens | `auto` | Prompt chunk size. |
+| `prefill-layer-major` | engine | tokens | 0 (off) | On one card without `parallel`. A prompt of several chunks is read in groups of up to N tokens, each group layer by layer: every chunk through layer 1, then every chunk through layer 2, and so on, with the rows waiting in N x 40 KiB of pinned RAM between layers. A layer's experts then stream once per group instead of once per chunk (the streamed ring holds 512 experts, so the chunk comes out a little smaller). The output is the same as chunk by chunk. Checkpoints and progress come at group ends, and a cancel takes effect between groups; a draft layer takes each chunk's rows in the last layer's pass. With it on, a chunk from 2,048 tokens streams every expert (6,144 otherwise). |
+| `prefill-cpu-share` | engine | 0 to 1 | 0.6 | Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | engine | tokens | 64 (`0` = off) | A fresh part of at most N tokens is read through decode windows. |
 
 ## Drafting
@@ -142,10 +151,11 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `spec` | engine | integer | 8 with the pack's MTP drafter, else 0 | Verify windows of at most N tokens. `0` or `1` turns it off. |
 | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
 | `mtp-max-t` | engine | integer | 0 (= `spec`) | Caps the MTP's own windows. |
-| `mtp-window` | engine | cells | 32768 (`0` = all) | Flash-Next only. The drafter attends to the last N cells. |
-| `relaxed-drafting` | engine (`[P]`) | `true` or 0 to 1 | off | Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
-| `route-tail-skip` | engine (`[R]`) | `true` or 1 to 9 | off | Flash-Next only. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
-| `route-prior` | engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next only. **Changes output.** Adds LAMBDA to held experts' router logits. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `mtp-window` | engine | cells | 32768 (`0` = all) | The drafter attends to the last N cells. |
+| `relaxed-drafting` | engine (`[P]`) | `true` or 0 to 1 | off | **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
+| `route-tail-skip` | engine (`[R]`) | `true` or 1 to 9 | off | **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `route-prior` | engine (`[LAMBDA]`) | `true` or 0 to 16 | off | **Changes output.** Adds LAMBDA to held experts' router logits. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
+| `route-skip-uncached` | engine (`W`) | 0 to 1 | off | **Changes output.** In a decode window, does not read an expert that is in neither VRAM nor RAM (the RAM copy and the application cache) when every entry naming it has router weight under W. [quality](../precision/quality.md#lossy-routing-flags) |
 
 ## Parallel slots
 
@@ -160,7 +170,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
 | `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). Past it the least recently used checkpoint leaves. A pool below two checkpoints stops the start. |
-| `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
+| `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Also checkpoint every N freshly read tokens (RAM only). |
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
@@ -190,8 +200,8 @@ or a peer's prompt stage keeps it on every card: each stage applies the vector t
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | engine | file | off | A vector at scale 1. |
+| `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Vectors with their scales. |
+| `control-vector-layer-range` | engine | `A B` | 1 to last layer | Layers it applies to, inclusive. |
+| `cvec-mode` | engine | `add`, `project` | `add` | `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Each layer's own direction, or layer L's everywhere. |

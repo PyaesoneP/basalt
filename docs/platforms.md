@@ -4,7 +4,7 @@ Linux x86-64 with AVX2 (AVX-512 used when present) and an NVIDIA Blackwell card 
 Python 3.10+. CI builds it and runs the CPU tests; the GPU tests and the quality suite need a card.
 
 The main card is always sm_120, with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, a second card of sm_89
-(Ada) can be a Flash-Next peer that holds and computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card));
+(Ada) can be a peer that holds and computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card));
 every other path is Blackwell-only.
 
 An NVIDIA driver of the R580 branch or newer is needed (CUDA 13.0's Linux minimum is 580.95.05). Driver 615 builds before
