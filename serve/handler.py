@@ -388,142 +388,166 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
         return False
 
+    # GET: the static files under a prefix, then the routes by path (each method checks the key where one is needed)
+    GET_PREFIXES = (("/fonts/", "_get_font"), ("/web/", "_get_web"))
+    GET_ROUTES = {
+        "": "_get_index", "/api-monitor": "_get_monitor_page", "/api/monitor": "_get_monitor", "/metrics": "_get_metrics",
+        "/api/logs": "_get_logs", "/api/logs/stream": "_get_logs_stream", "/api/state/stream": "_get_state_stream",
+        "/health": "_get_health", "/api/health": "_get_health", "/status": "_get_status",
+        "/api/extra/version": "_get_version", "/v1/models": "_get_models", "/models": "_get_models",
+        "/props": "_get_props", "/slots": "_get_slots", "/v1/status": "_get_v1_status",
+    }
+
     def do_GET(self):
         path = request_path(self.path)
-        if path.startswith("/fonts/"):
-            name = path[len("/fonts/"):]
-            f = ROOT / "serve" / "web" / "fonts" / name
-            if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
-                self._json(404, {"error": {"message": "not found"}})
-                return
-            body = f.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "font/woff2")
-            self.send_header("Cache-Control", "max-age=86400")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if path.startswith("/web/"):
-            name = path[len("/web/"):]
-            types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                     ".svg": "image/svg+xml", ".png": "image/png"}
-            f = ROOT / "serve" / "web" / name
-            ext = os.path.splitext(name)[1]
-            if "/" in name or "\\" in name or ext not in types or not f.is_file():
-                self._json(404, {"error": {"message": "not found"}})
-                return
-            body = f.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", types[ext])
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if path == "/api-monitor":                      # the page is inert without the data, so it needs no key
-            body = (ROOT / "serve" / "web" / "monitor.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if path == "/api/monitor":
-            if not self._authorized():
-                return self._json(401, {"error": {"message": "unauthorized"}})
-            q = parse_qs(urlsplit(self.path).query)
-            rid = (q.get("id") or [None])[0]
-            data = gather(self.router.services, rid)
-            if rid is not None and data is None:
-                return self._json(404, {"error": {"message": "request not found"}})
-            return self._json(200, data)
-        if path == "/metrics":
-            if self._authorized():
-                qs = parse_qs(urlsplit(self.path).query)
-                name = qs.get("model", [None])[0]
-                fmt = qs.get("format", [None])[0]
-                from serve.prometheus import CONTENT_TYPE as PROM_CT, render_prometheus, wants_prometheus
-                if wants_prometheus(self.headers.get("Accept"), fmt):
-                    if name is not None:
-                        svcs = [self.router.service_for(name)]
-                        if svcs[0] is None:
-                            self._json(404, {"error": {"message": "model not found"}})
-                            return
-                    else:
-                        svcs = list(self.router.services) if hasattr(self.router, "services") else [self.router.shown()]
-                    entries = [(self.router.metrics(s), s.prom_snapshot()) for s in svcs]
-                    body = render_prometheus(entries).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", PROM_CT)
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                shown = self.router.shown() if name is None else self.router.service_for(name)
-                if shown is None:
-                    self._json(404, {"error": {"message": "model not found"}})
-                else:
-                    self._json(200, self.router.metrics(shown))
-        elif path == "/api/logs":
-            if self._authorized():
-                self._logs()
-        elif path == "/api/logs/stream":
-            if self._authorized():
-                stream_logs(self, self.front.logs)
-        elif path == "/api/state/stream":
-            if self._authorized():
-                stream_state(self, self.server.ui_state)
-        elif path == "":
-            body = (ROOT / "serve" / "web" / "index.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif path in ("/health", "/api/health"):
-            shown = self.router.shown()
-            load = shown.load_progress()
-            self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                             "images": shown.vision is not None, "api_key": bool(self.front.api_key),
-                             "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                             "percent": load.get("percent") if load else None, "swap": self.router.swap_status()})
-        elif path == "/status":
-            if not self._authorized():                  # it shows the last answer's tail
-                return
-            shown = self.router.shown()
-            with shown.status_lock:
-                s = dict(shown.status)
-            now = time.time()
-            if s.get("busy"):
-                s["elapsed_s"] = round(now - s["started"], 1)
-                if s.get("first_token"):
-                    s["tokens_per_s"] = round(shown._tok_s(), 1)
-                    s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
-            for k in ("started", "first_token"):
-                s.pop(k, None)
-            self._json(200, s)
-        elif path == "/api/extra/version":
-            self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
-        elif path in ("/v1/models", "/models"):
-            if self._authorized():
-                models = self.router.models()
-                # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
-                self._json(200, {"object": "list", "data": models, "models": models})
-        elif path == "/props":
-            if self._authorized():
-                self._props()
-        elif path == "/slots":
-            if self._authorized():
-                shown = self.router.shown()
-                loaded = not hasattr(shown.engine, "alive") or shown.engine.alive()
-                self._json(200, shown.slot_table()[0] if loaded else [])
-        elif path == "/v1/status":
-            if self._authorized():
-                self._json(200, {**self.router.shown().v1_status(), "models": self.router.models(), "swap": self.router.swap_status()})
-        else:
+        for prefix, name in self.GET_PREFIXES:
+            if path.startswith(prefix):
+                return getattr(self, name)(path[len(prefix):])
+        name = self.GET_ROUTES.get(path)
+        if name is None:
             self._json(404, {"error": {"message": "not found"}})
+            return
+        getattr(self, name)()
+
+    def _send_body(self, body: bytes, content_type: str, cache: str | None = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        if cache is not None:
+            self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_font(self, name):
+        f = ROOT / "serve" / "web" / "fonts" / name
+        if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
+            self._json(404, {"error": {"message": "not found"}})
+            return
+        self._send_body(f.read_bytes(), "font/woff2", "max-age=86400")
+
+    def _get_web(self, name):
+        types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                 ".svg": "image/svg+xml", ".png": "image/png"}
+        f = ROOT / "serve" / "web" / name
+        ext = os.path.splitext(name)[1]
+        if "/" in name or "\\" in name or ext not in types or not f.is_file():
+            self._json(404, {"error": {"message": "not found"}})
+            return
+        self._send_body(f.read_bytes(), types[ext], "no-cache")
+
+    def _get_index(self):
+        self._send_body((ROOT / "serve" / "web" / "index.html").read_bytes(), "text/html; charset=utf-8")
+
+    def _get_monitor_page(self):                        # the page is inert without the data, so it needs no key
+        self._send_body((ROOT / "serve" / "web" / "monitor.html").read_bytes(), "text/html; charset=utf-8")
+
+    def _get_monitor(self):
+        if not self._authorized():
+            return self._json(401, {"error": {"message": "unauthorized"}})
+        q = parse_qs(urlsplit(self.path).query)
+        rid = (q.get("id") or [None])[0]
+        data = gather(self.router.services, rid)
+        if rid is not None and data is None:
+            return self._json(404, {"error": {"message": "request not found"}})
+        return self._json(200, data)
+
+    def _get_metrics(self):
+        if not self._authorized():
+            return
+        qs = parse_qs(urlsplit(self.path).query)
+        name = qs.get("model", [None])[0]
+        fmt = qs.get("format", [None])[0]
+        from serve.prometheus import CONTENT_TYPE as PROM_CT, render_prometheus, wants_prometheus
+        if wants_prometheus(self.headers.get("Accept"), fmt):
+            if name is not None:
+                svcs = [self.router.service_for(name)]
+                if svcs[0] is None:
+                    self._json(404, {"error": {"message": "model not found"}})
+                    return
+            else:
+                svcs = list(self.router.services) if hasattr(self.router, "services") else [self.router.shown()]
+            entries = [(self.router.metrics(s), s.prom_snapshot()) for s in svcs]
+            self._send_body(render_prometheus(entries).encode("utf-8"), PROM_CT, "no-cache")
+            return
+        shown = self.router.shown() if name is None else self.router.service_for(name)
+        if shown is None:
+            self._json(404, {"error": {"message": "model not found"}})
+        else:
+            self._json(200, self.router.metrics(shown))
+
+    def _get_logs(self):
+        if self._authorized():
+            self._logs()
+
+    def _get_logs_stream(self):
+        if self._authorized():
+            stream_logs(self, self.front.logs)
+
+    def _get_state_stream(self):
+        if self._authorized():
+            stream_state(self, self.server.ui_state)
+
+    def _get_health(self):
+        shown = self.router.shown()
+        load = shown.load_progress()
+        self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                         "images": shown.vision is not None, "api_key": bool(self.front.api_key),
+                         "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                         "percent": load.get("percent") if load else None, "swap": self.router.swap_status()})
+
+    def _get_status(self):
+        if not self._authorized():                  # it shows the last answer's tail
+            return
+        shown = self.router.shown()
+        with shown.status_lock:
+            s = dict(shown.status)
+        now = time.time()
+        if s.get("busy"):
+            s["elapsed_s"] = round(now - s["started"], 1)
+            if s.get("first_token"):
+                s["tokens_per_s"] = round(shown._tok_s(), 1)
+                s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
+        for k in ("started", "first_token"):
+            s.pop(k, None)
+        self._json(200, s)
+
+    def _get_version(self):
+        self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
+
+    def _get_models(self):
+        if self._authorized():
+            models = self.router.models()
+            # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
+            self._json(200, {"object": "list", "data": models, "models": models})
+
+    def _get_props(self):
+        if self._authorized():
+            self._props()
+
+    def _get_slots(self):
+        if self._authorized():
+            shown = self.router.shown()
+            loaded = not hasattr(shown.engine, "alive") or shown.engine.alive()
+            self._json(200, shown.slot_table()[0] if loaded else [])
+
+    def _get_v1_status(self):
+        if self._authorized():
+            self._json(200, {**self.router.shown().v1_status(), "models": self.router.models(), "swap": self.router.swap_status()})
+
+    # POST: the control routes that run before any body is read, those that read a small JSON body, and the model
+    # routes (a JSON body, a served model, the chat errors)
+    POST_BEFORE_BODY = {"/api/monitor/clear": "_post_monitor_clear", "/unload": "_post_unload", "/load": "_post_load"}
+    POST_CONTROL = {
+        "/v1/load": "_post_model_load", "/v1/unload": "_post_model_load", "/models/load": "_post_model_load",
+        "/models/unload": "_post_model_load", "/api/pricing": "_post_pricing", "/api/totals-reset": "_post_totals_reset",
+        "/v1/answer_now": "_post_answer_now", "/v1/vram": "_post_vram",
+    }
+    POST_MODEL = {
+        "/v1/responses": "_responses", "/v1/chat/completions": "_openai", "/v1/completions": "_completions",
+        "/api/v1/generate": "_kobold_generate", "/api/extra/generate/stream": "_kobold_generate",
+        "/api/extra/tokencount": "_tokencount", "/v1/messages": "_anthropic",
+        "/v1/messages/count_tokens": "_count_tokens", "/tokenize": "_tokenize", "/detokenize": "_detokenize",
+    }
 
     def do_POST(self):
         if not self._authorized():
@@ -535,30 +559,10 @@ class Handler(BaseHTTPRequestHandler):
         own_what = OWN_PAGE_ROUTES.get(path)
         if own_what is not None and not self._own_page(own_what):
             return
-        if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
-            return
-        if path == "/api/monitor/clear":
-            return self._json(200, clear_monitor(self.router.services))
-        if path == "/unload":                            # unload between requests
-            try:
-                r = self.router.unload(self.router.shown())
-            except EngineStuck as e:
-                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
-                return
-            self._json(409 if r == "busy" else 200, {"status": r})
-            return
-        if path == "/load":                              # load ahead of a request
-            self.svc = self.router.shown()
-            try:
-                self._take_turn()
-                self.svc.load()
-                self._json(200, {"status": "loaded"})
-            except (GpuBusy, EngineDied) as e:
-                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
-            except ClientGone:
-                pass
-            finally:
-                self._end_request()
+        before = self.POST_BEFORE_BODY.get(path)
+        if before is not None:
+            if self._control_body():
+                getattr(self, before)()
             return
         try:
             body_limit = CONTROL_BODY_MAX if own_what is not None else None
@@ -569,93 +573,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                      "whole conversation to POST /v1/responses", code="not_found"))
                 return
-            if path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload"):
-                target = self.router.shown() if req.get("model") is None else self.router.service_for(req["model"])
-                if target is None:
-                    self._json(404, {"error": {"message": "model not found"}})
-                    return
-                self.svc = target
-                if path in ("/v1/unload", "/models/unload"):
-                    result = self.router.unload(target)
-                    if result == "busy":
-                        raise ModelBusy("a request is running or queued")
-                elif target.loading:                 # a load in progress: wait for it like any request
-                    self._take_turn()
-                    target.load()
-                    result = "loaded"
-                else:
-                    self._take_turn()                # another model's turn: this load waits for it
-                    if not target.fifo.acquire(blocking=False):
-                        raise ModelBusy("a request is running or queued")
-                    try:
-                        with target.status_lock:
-                            if target.status.get("busy") or target.status.get("queued"):
-                                raise ModelBusy("a request is running or queued")
-                        target.ensure_loaded()
-                        target.last_request_at = time.time()
-                    finally:
-                        target.fifo.release()
-                    result = "loaded"
-                self._json(200, {"status": result, **target.v1_status()})
-                return
-            if path == "/api/pricing":
-                shown = self.router.shown()
-                updates: dict[str, float | None] = {}
-                for field in ("cost_input_per_million", "cost_output_per_million",
-                              "cost_cache_write_per_million", "cost_cache_hit_per_million"):
-                    if field in req:
-                        v = req[field]
-                        if v is not None:
-                            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                                raise ValueError(f"{field}: a number or null")
-                            if not math.isfinite(v):
-                                raise ValueError(f"{field}: a finite number or null")
-                            if v < 0:
-                                raise ValueError(f"{field}: a non-negative number or null")
-                        updates[field] = float(v) if v is not None else None
-                from serve.totals import totals_with_cost
-                with shown.status_lock:
-                    for attr, val in updates.items():
-                        setattr(shown, attr, val)
-                    if shown.totals_path:
-                        shown._save_totals()
-                    totals = {"since": int(shown.started_at), "requests": shown.requests_done, **shown.totals}
-                    totals_with_cost(totals, shown.cost_input_per_million, shown.cost_output_per_million,
-                                     shown.cost_cache_write_per_million, shown.cost_cache_hit_per_million)
-                self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
-                return
-            if path == "/api/totals-reset":
-                shown = self.router.shown()
-                if not shown.totals_path:
-                    self._json(400, {"error": {"message": "no totals file configured"}})
-                    return
-                from serve.totals import totals_reset_file
-                with shown.status_lock:
-                    prev = totals_reset_file(shown.totals_path)
-                    shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
-                    shown.requests_done = 0
-                    shown.started_at = time.time()
-                    shown._save_totals()
-                self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
-                return
-            if path == "/v1/answer_now":
-                rid = req.get("request_id")
-                if rid is not None and not isinstance(rid, str):
-                    raise ValueError("request_id: a string")
-                try:
-                    self._json(200, self.router.live.answer_now(rid, None if rid else self._session_id(req)))
-                except AnswerNowRefused as e:
-                    self._json(e.status, e.body())
-                return
-            if path == "/v1/vram":                       # resize the VRAM reserve
-                r = req.get("reserve_mib")
-                if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
-                    raise ValueError("reserve_mib: a whole number of MiB (0 or more), or null for the start's")
-                try:
-                    out = self.router.vram(r)
-                    self._json(202 if out.get("status") == "pending" else 200, out)
-                except EngineDied as e:
-                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+            control = self.POST_CONTROL.get(path)
+            if control is not None:
+                getattr(self, control)(path, req)
                 return
             requested = req.get("model")
             # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it
@@ -677,29 +597,11 @@ class Handler(BaseHTTPRequestHandler):
             self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
             self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
             with document_sources(self._image_access()):   # a document by URL or path follows the image rules
-                if path == "/v1/responses":
-                    self._responses(req)
-                elif path == "/v1/chat/completions":
-                    self._openai(req)
-                elif path == "/v1/completions":
-                    self._completions(req)
-                elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
-                    self._kobold_generate(req)
-                elif path == "/api/extra/tokencount":
-                    text = req.get("prompt")
-                    if not isinstance(text, str):
-                        raise ValueError("prompt: a string")
-                    self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
-                elif path == "/v1/messages":
-                    self._anthropic(req)
-                elif path == "/v1/messages/count_tokens":
-                    self._count_tokens(req)
-                elif path == "/tokenize":
-                    self._tokenize(req)
-                elif path == "/detokenize":
-                    self._detokenize(req)
-                else:
+                route = self.POST_MODEL.get(path)
+                if route is None:
                     self._json(404, {"error": {"message": "not found"}})
+                else:
+                    getattr(self, route)(req)
         except EngineError as e:                         # the engine failed: not the request's fault
             if path == "/v1/responses":
                 self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
@@ -727,6 +629,125 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             self._end_request()
+
+
+    def _post_monitor_clear(self):
+        self._json(200, clear_monitor(self.router.services))
+
+    def _post_unload(self):                             # unload between requests
+        try:
+            r = self.router.unload(self.router.shown())
+        except EngineStuck as e:
+            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+            return
+        self._json(409 if r == "busy" else 200, {"status": r})
+
+    def _post_load(self):                               # load ahead of a request
+        self.svc = self.router.shown()
+        try:
+            self._take_turn()
+            self.svc.load()
+            self._json(200, {"status": "loaded"})
+        except (GpuBusy, EngineDied) as e:
+            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+        except ClientGone:
+            pass
+        finally:
+            self._end_request()
+
+    def _post_model_load(self, path, req):
+        target = self.router.shown() if req.get("model") is None else self.router.service_for(req["model"])
+        if target is None:
+            self._json(404, {"error": {"message": "model not found"}})
+            return
+        self.svc = target
+        if path in ("/v1/unload", "/models/unload"):
+            result = self.router.unload(target)
+            if result == "busy":
+                raise ModelBusy("a request is running or queued")
+        elif target.loading:                 # a load in progress: wait for it like any request
+            self._take_turn()
+            target.load()
+            result = "loaded"
+        else:
+            self._take_turn()                # another model's turn: this load waits for it
+            if not target.fifo.acquire(blocking=False):
+                raise ModelBusy("a request is running or queued")
+            try:
+                with target.status_lock:
+                    if target.status.get("busy") or target.status.get("queued"):
+                        raise ModelBusy("a request is running or queued")
+                target.ensure_loaded()
+                target.last_request_at = time.time()
+            finally:
+                target.fifo.release()
+            result = "loaded"
+        self._json(200, {"status": result, **target.v1_status()})
+
+    def _post_pricing(self, path, req):
+        shown = self.router.shown()
+        updates: dict[str, float | None] = {}
+        for field in ("cost_input_per_million", "cost_output_per_million",
+                      "cost_cache_write_per_million", "cost_cache_hit_per_million"):
+            if field in req:
+                v = req[field]
+                if v is not None:
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        raise ValueError(f"{field}: a number or null")
+                    if not math.isfinite(v):
+                        raise ValueError(f"{field}: a finite number or null")
+                    if v < 0:
+                        raise ValueError(f"{field}: a non-negative number or null")
+                updates[field] = float(v) if v is not None else None
+        from serve.totals import totals_with_cost
+        with shown.status_lock:
+            for attr, val in updates.items():
+                setattr(shown, attr, val)
+            if shown.totals_path:
+                shown._save_totals()
+            totals = {"since": int(shown.started_at), "requests": shown.requests_done, **shown.totals}
+            totals_with_cost(totals, shown.cost_input_per_million, shown.cost_output_per_million,
+                             shown.cost_cache_write_per_million, shown.cost_cache_hit_per_million)
+        self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
+
+    def _post_totals_reset(self, path, req):
+        shown = self.router.shown()
+        if not shown.totals_path:
+            self._json(400, {"error": {"message": "no totals file configured"}})
+            return
+        from serve.totals import totals_reset_file
+        with shown.status_lock:
+            prev = totals_reset_file(shown.totals_path)
+            shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+            shown.requests_done = 0
+            shown.started_at = time.time()
+            shown._save_totals()
+        self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
+
+    def _post_answer_now(self, path, req):
+        rid = req.get("request_id")
+        if rid is not None and not isinstance(rid, str):
+            raise ValueError("request_id: a string")
+        try:
+            self._json(200, self.router.live.answer_now(rid, None if rid else self._session_id(req)))
+        except AnswerNowRefused as e:
+            self._json(e.status, e.body())
+
+    def _post_vram(self, path, req):
+        r = req.get("reserve_mib")
+        if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
+            raise ValueError("reserve_mib: a whole number of MiB (0 or more), or null for the start's")
+        try:
+            out = self.router.vram(r)
+            self._json(202 if out.get("status") == "pending" else 200, out)
+        except EngineDied as e:
+            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+
+    def _tokencount(self, req):
+        text = req.get("prompt")
+        if not isinstance(text, str):
+            raise ValueError("prompt: a string")
+        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
 
     def _end_request(self) -> None:
         if getattr(self, "svc", None) is not None:
