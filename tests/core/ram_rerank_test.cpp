@@ -6,7 +6,7 @@
 //                           the copy and frees its slot, the refusals change nothing, and every blob a batch returns
 //                           afterwards, through evictions, is still the file's (needs a CUDA device; exits 77 without).
 #include "basalt/core/expert_cache.hpp"
-#include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_expert_source.hpp"
 #include "basalt/core/expert_tier_plans.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 

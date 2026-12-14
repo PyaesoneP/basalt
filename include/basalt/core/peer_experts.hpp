@@ -16,7 +16,7 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
-#include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_expert_source.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>

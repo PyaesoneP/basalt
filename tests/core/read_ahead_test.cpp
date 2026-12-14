@@ -5,7 +5,7 @@
 // nothing is evicted.  plain: a mapped pack whose layers have two blob sizes, so the cache keeps two size classes)
 // Every 150 rounds the cache's lendable segment is lent (as a long prompt borrows it for its rows) and given back:
 // all of it, or its first half while the batches keep using the other half's cache places.
-#include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_expert_source.hpp"
 #include "basalt/core/expert_readers.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"

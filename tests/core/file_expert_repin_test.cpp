@@ -4,7 +4,7 @@
 // same bytes and the bytes unchanged; then a copy out of it into the GPU cache and back.  A synthetic expert file and a
 // small GPU expert cache; needs a CUDA device (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
-#include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_expert_source.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
