@@ -165,8 +165,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             o.direct_cache_bytes = (uint64_t) (gib * 1073741824.0);
         }
-        else if (a == "--read-ahead") o.read_ahead = next("--read-ahead");   // core/read_ahead_predictor.hpp
-        else if (a == "--read-ahead-train") o.read_ahead_train = next("--read-ahead-train");
+        else if (a == "--read-ahead") {   // core/read_ahead.hpp
+            if (std::string(next("--read-ahead")) != "gpu") {
+                basalt::log::error("basalt generate", "--read-ahead takes gpu");
+                return 2;
+            }
+            o.read_ahead = true;
+        }
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");
             char* end = nullptr;

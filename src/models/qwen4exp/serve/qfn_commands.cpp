@@ -3,7 +3,6 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
-#include "basalt/models/qwen4exp/prefill/read_ahead_train.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "../../../program/tokenizer/unicode_flags.hpp"
@@ -275,18 +274,6 @@ void QfnRuntime::at_exit() {
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin
-    if (basalt::prefill::ReadAheadTrainer* rt = basalt::prefill::ReadAheadTrainer::active()) {   // --read-ahead-train
-        const auto t0 = Clock::now();
-        std::string e;
-        if (rt->tokens() == 0)
-            basalt::log::warn("basalt serve", "read-ahead-train: no prompt was read, so no predictor was saved");
-        else if (rt->save(o.read_ahead_train, (int) ss.k, routers_fingerprint(), e))
-            basalt::log::info("basalt serve", "read-ahead predictor learned from %llu prompt tokens saved to %s (%.0f s)",
-                              (unsigned long long) rt->tokens(), o.read_ahead_train.c_str(),
-                              std::chrono::duration<double>(Clock::now() - t0).count());
-        else
-            basalt::log::warn("basalt serve", "the read-ahead predictor was not saved: %s", e.c_str());
-    }
 }
 
 // --diag-batch-check: the shared batch check over the slots' sessions (model/batch_check.hpp) in place of serving

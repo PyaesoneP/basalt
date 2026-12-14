@@ -3,7 +3,7 @@
 
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
-#include "basalt/core/read_ahead_predictor.hpp"
+#include "basalt/core/read_ahead.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -18,14 +18,13 @@ struct AheadWorker;
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing.
 struct ExpertDispatch {
-    /// The read-ahead (null: off): at layer l a helper thread scores the predictor of layer l + lead on layer l's FFN
-    /// input and asks the source to read those experts no GPU holds before that layer routes (ExpertSource::read_ahead),
-    /// so the drive has reads in flight ahead of the layers.  A prediction only: what is computed is unchanged.
-    std::shared_ptr<const ReadAheadPredictor> ahead;
-    /// Or the GPU's approximate pass (Verifier::approx_logits): layer l + kReadAheadLead's router logits [n_tok][n_expert]
-    /// from the window in flight once layer l has routed; false: no prediction this time.  Used instead of `ahead`.
+    /// The read-ahead (empty: off), the GPU's approximate pass (Verifier::approx_logits): layer l + kReadAheadLead's
+    /// router logits [n_tok][n_expert] from the window in flight once layer l has routed; false: no prediction this time.
+    /// A helper thread picks from them the experts no GPU holds and asks the source to read those before that layer
+    /// routes (ExpertSource::read_ahead), so the drive has reads in flight ahead of the layers.  A prediction only: what
+    /// is computed is unchanged.
     std::function<bool(int64_t layer, int64_t n_tok, float* logits)> ahead_pass;
-    std::shared_ptr<AheadWorker> ahead_worker;   ///< the predictor's thread, started at the first layer
+    std::shared_ptr<AheadWorker> ahead_worker;   ///< the read-ahead's thread, started at the first layer
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     int64_t n_expert = basalt::models::qwen4exp::active_shape().ne;

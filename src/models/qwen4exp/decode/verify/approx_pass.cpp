@@ -17,7 +17,7 @@
 
 #include "common.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/core/read_ahead_predictor.hpp"
+#include "basalt/core/read_ahead.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"

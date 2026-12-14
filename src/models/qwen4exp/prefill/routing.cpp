@@ -4,7 +4,6 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
-#include "basalt/models/qwen4exp/prefill/read_ahead_train.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -26,8 +25,6 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
-    if (ReadAheadTrainer* rt = ReadAheadTrainer::active())   // --read-ahead-train: the router's input and logits
-        rt->add((int) l, p0, T, m.mixed_bf, m.logits, m.cs);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)

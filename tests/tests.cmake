@@ -2,8 +2,8 @@
 
 # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
 basalt_test(gguf_reader_test cpu SOURCES tests/artifact/gguf_reader_test.cpp LIBS artifact)
-# the read-ahead predictor: ridge solve, file, int8 rows, pick rule
-basalt_test(read_ahead_predictor_test cpu SOURCES tests/core/read_ahead_predictor_test.cpp LIBS core TIMEOUT 60)
+# the read-ahead's pick rule on given router logits
+basalt_test(read_ahead_pick_test cpu SOURCES tests/core/read_ahead_pick_test.cpp LIBS core TIMEOUT 60)
 # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
 basalt_test(gguf_split_test cpu
             SOURCES tests/core/gguf_split_test.cpp

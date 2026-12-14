@@ -64,11 +64,8 @@ struct CommonOptions {
     /// --direct-cache-gib: RAM for the application expert cache (EXL3 experts read unbuffered into an LRU of blob slots,
     /// no OS file cache); 0: the stage slots recycle and the OS file cache serves repeats.
     uint64_t direct_cache_bytes = 0;
-    /// --read-ahead: with the application cache, the predictor file the read-ahead scores (core/read_ahead_predictor.hpp);
-    /// empty: no read-ahead.
-    std::string read_ahead;
-    /// --read-ahead-train: learn a predictor from the prompts this server reads and write it here on exit.
-    std::string read_ahead_train;
+    /// --read-ahead gpu: with the application cache, an approximate pass on the GPU picks the experts read ahead.
+    bool read_ahead = false;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
     /// this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
