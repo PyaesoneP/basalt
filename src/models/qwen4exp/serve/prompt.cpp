@@ -157,8 +157,8 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     if (beside_) {
         loan_lim = runtime_.kLendCapDecoding;
         // the RAM-backed slots are the cache's last ones: those still live after the KV took its share
-        if (runtime_.src.complement_ready())
-            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, runtime_.src.resident_lent_slots() -
+        if (runtime_.src.ram().complement_ready())
+            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, runtime_.src.ram().resident_lent_slots() -
                                                                          (runtime_.xcache.full_slots() - runtime_.xcache.slots())));
     }
     if (loan_lim != std::numeric_limits<int64_t>::max() && !runtime_.pf_parts.empty() && runtime_.pf_parts[0].first >= 0) {

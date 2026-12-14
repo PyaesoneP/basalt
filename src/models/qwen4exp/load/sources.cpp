@@ -1,3 +1,4 @@
+#include "basalt/core/file_expert_source.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 

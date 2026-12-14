@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.engine.errors import EngineError  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.engine.process import request_err  # noqa: E402
+from serve.engine.protocol import request_err  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402

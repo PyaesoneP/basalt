@@ -1,6 +1,6 @@
 # Adaptive expert tier
 
-Flash-Next only. The GPUs hold part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
+The GPUs hold part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
 used experts into VRAM. The defaults are the fastest the project measured.
 
 ## How a round works

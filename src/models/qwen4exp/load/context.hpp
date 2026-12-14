@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/core/file_expert_source.hpp"
+#include "basalt/core/arena_expert_source.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"

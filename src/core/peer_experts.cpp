@@ -641,14 +641,14 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         // the slot is refilled at apply_pending, once the copy has landed
         for (const Swap& s : swaps) {
             const int32_t slot = res_[(size_t) (s.layer * n_expert_ + s.out)];
-            if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
+            if (slot < 0 || !fsrc_->ram().has_resident(s.layer, s.in)) continue;
             uint64_t off = kHasPlace;
-            if (!fsrc_->has_resident(s.layer, s.out)) {
-                uint8_t* dst = fsrc_->spare_take(s.layer, off);
+            if (!fsrc_->ram().has_resident(s.layer, s.out)) {
+                uint8_t* dst = fsrc_->ram().spare_take(s.layer, off);
                 if (dst == nullptr) continue;
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
-                    fsrc_->spare_return(s.layer, off);
+                    fsrc_->ram().spare_return(s.layer, off);
                     return false;
                 }
             }
@@ -851,13 +851,13 @@ bool PeerExperts::issue_pending(bool wait) {
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
-        if (res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot || (placed && !fsrc_->has_resident(x.layer, x.out))) {
-            if (!placed) fsrc_->spare_return(x.layer, x.off);
+        if (res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot || (placed && !fsrc_->ram().has_resident(x.layer, x.out))) {
+            if (!placed) fsrc_->ram().spare_return(x.layer, x.off);
             continue;
         }
         const uint8_t* b = src_->blob(x.layer, x.in);
-        if (!placed && !fsrc_->spare_land(x.layer, x.out, x.off)) {
-            fsrc_->spare_return(x.layer, x.off);   // the victim got a place meanwhile: try again next round
+        if (!placed && !fsrc_->ram().spare_land(x.layer, x.out, x.off)) {
+            fsrc_->ram().spare_return(x.layer, x.off);   // the victim got a place meanwhile: try again next round
             continue;
         }
         if (b == nullptr ||
@@ -885,7 +885,7 @@ void PeerExperts::apply_pending(bool wait) {
     }
     for (const auto& [i, slot] : pending_) {
         res_[(size_t) i] = slot;
-        if (fsrc_ != nullptr) fsrc_->spare_release((int64_t) i / n_expert_, (int64_t) i % n_expert_);   // peer-only now
+        if (fsrc_ != nullptr) fsrc_->ram().spare_release((int64_t) i / n_expert_, (int64_t) i % n_expert_);   // peer-only now
     }
     pending_.clear();
 }

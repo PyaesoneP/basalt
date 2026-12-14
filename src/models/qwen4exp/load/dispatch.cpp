@@ -80,7 +80,7 @@ int dispatch(Context& context) {
     auto report_expert_tiers = [&]() {
         uint64_t b_vram = 0, b_peer = 0, b_ram = 0, b_top = 0, b_file = 0;
         int64_t n_file = 0;
-        const bool ram_ok = srcp == &src && src.complement_ready();
+        const bool ram_ok = srcp == &src && src.ram().complement_ready();
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -94,7 +94,7 @@ int dispatch(Context& context) {
                 if (on_gpu) b_vram += blob;
                 else if (on_peer) b_peer += blob;
                 else if (arena_ok) b_ram += blob;
-                else if (ram_ok && src.has_resident(l, e)) (src.resident_in_top_up(l, e) ? b_top : b_ram) += blob;
+                else if (ram_ok && src.ram().has_resident(l, e)) (src.ram().resident_in_top_up(l, e) ? b_top : b_ram) += blob;
                 else {
                     b_file += blob;
                     ++n_file;

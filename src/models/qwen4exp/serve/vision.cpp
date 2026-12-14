@@ -150,7 +150,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     // less than the prompt path's loan region, which always has one)
     auto lendable = [&]() -> int64_t {
         std::vector<uint8_t> in_ram;
-        if (srcp == &src && src.complement_ready()) {
+        if (srcp == &src && src.ram().complement_ready()) {
             in_ram.resize(host_res.size());
             for (size_t i = 0; i < host_res.size(); ++i)
                 in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;

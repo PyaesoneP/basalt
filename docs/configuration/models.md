@@ -20,6 +20,8 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `lazy`, `open`, `debug`, `request-lines`.
+- An entry may name its own engine binary, `engine-bin` (relative to the file); its flags are then checked against that binary's.
+  Without it, every model runs on `basalt serve`'s own binary.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
@@ -32,7 +34,7 @@ Each entry is checked before anything loads, by the engine's own rules:
 
 | | Model entry or command line | Top-level `engine` |
 |---|---|---|
-| Flag the model does not have | stops the start | left out for that model; a start line says so |
+| Flag the model's engine does not have | stops the start | left out for that model; a start line says so |
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 

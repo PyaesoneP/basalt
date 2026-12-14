@@ -64,7 +64,8 @@ All models compared: [models](docs/models/index.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md),
+- **Build and develop:** [building](docs/building.md), [expert tiers](docs/architecture/expert-tiers.md),
+  [serving](docs/architecture/serving.md), [adding a model](docs/architecture/adding-a-model.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
 ## Credits
@@ -104,9 +105,17 @@ gate on the served settings.
 
 Fork-specific behaviour:
 - `--read-ahead gpu`: while the CPU pool computes a layer, the idle GPU reruns the next two layers approximately
-  (shared expert only) and its router logits pick the experts to read ahead.
+  (shared expert only) and its router logits pick the experts to read ahead. Flash-Next only; `gpu` is the only value. The
+  learned predictor it replaced (`--read-ahead FILE`, `--read-ahead-train`) measured no decode win and is gone.
 - `--direct-cache-gib` gives mapped packs (FP8/NVFP4) the unbuffered application cache, lendable prompt rows, and
   the per-request RAM re-rank, previously EXL3-only.
+- `--prefill-layer-major N` reads a long prompt in groups of up to N tokens, layer by layer, so each layer's experts
+  stream once per group.
+- `--route-skip-uncached W` (lossy, off): a decode window skips a light expert only the SSD holds.
+- `--pcie-frac F` fixes the share of missed experts the GPU reads over PCIe instead of the start's link probe.
+- A model entry may name its own `engine-bin`, so one server can run models on different engine builds.
+- An EXL3 pack drafts: its draft head is decoded from the EXL3 output head. Wider windows round EXL3 experts
+  differently, so `--spec 1` is its plain decode.
 - The local `Qwen4-35B-A3B-FP8.basalt` pack carries an appended drafter and a rebuilt `hc8` (appendix sections;
   undo files live outside the repo). Engine commits `22a4522cd` and `8117f4fa8` are required to read it.
 - The upstream EXL3 code is a different lineage; nothing cross-cherry-picks between the two.

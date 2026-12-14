@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.engine.protocol import sampling_keys  # noqa: E402
 from serve.api.grammar import engine_key  # noqa: E402
 from serve.config import GRAMMAR_DEFAULT, build_parser, grammar_words  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
@@ -321,18 +322,18 @@ class EngineWithoutTheFlag(unittest.TestCase):
 
 class Wire(unittest.TestCase):
     def test_key_is_one_word(self):
-        keys = ProcessEngine.sampling_keys({"_grammar": {"kind": "json_schema", "schema": {"description": "a b\n"}}})
+        keys = sampling_keys({"_grammar": {"kind": "json_schema", "schema": {"description": "a b\n"}}})
         self.assertEqual(len(keys.split()), 1)
         self.assertEqual(json.loads(keys.split("grammar=")[1]),
                          {"kind": "json_schema", "schema": {"description": "a b\n"}})
 
     def test_no_spec_no_key(self):
         self.assertEqual(engine_key(None), "")
-        self.assertNotIn("grammar", ProcessEngine.sampling_keys({"_grammar": None}))
-        self.assertNotIn("gprompt", ProcessEngine.sampling_keys({"_gprompt": 42}))
+        self.assertNotIn("grammar", sampling_keys({"_grammar": None}))
+        self.assertNotIn("gprompt", sampling_keys({"_gprompt": 42}))
 
     def test_gprompt_wire_key(self):
-        keys = ProcessEngine.sampling_keys({"_grammar": {"kind": "json_object"}, "_gprompt": 42})
+        keys = sampling_keys({"_grammar": {"kind": "json_object"}, "_gprompt": 42})
         self.assertIn(" gprompt=42", keys)
 
     def test_engine_words(self):

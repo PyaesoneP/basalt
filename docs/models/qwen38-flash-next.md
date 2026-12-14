@@ -5,7 +5,9 @@ quality: [precision](../precision/qwen38-flash-next.md).
 
 ## Pack
 
-Packs on [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), all named `Qwen3.8-FN-` plus:
+This fork serves the EXL3 pack: turboderp's EXL3 checkpoint, its experts read in place from the checkpoint's shards, built with
+the converter ([EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)). Upstream's packs on
+[Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) run too, all named `Qwen3.8-FN-` plus:
 
 - `NVFP4-DQ6_K` (default) and `NVFP4-DQ8`: NVIDIA's NVFP4 experts. `D` is the dense projections' format: Q6_K, or Q8_0 for DQ8.
   DQ8 is slower than DQ6_K and has a lower KLD ([precision](../precision/qwen38-flash-next.md#6-bit-dense-projections)).
@@ -43,6 +45,21 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   cache reaches the slots a prompt chunk needs, past which a request is refused. `/v1/status` gives its current value as
   `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
 
+## Experts on the SSD
+
+When the experts do not fit in VRAM and RAM, the rest are read from the drive per token:
+
+- **Application cache** (`--direct-cache-gib N`): N GiB of RAM hold the experts read from the SSD, read unbuffered. A layer's reads
+  run side by side and demand first; repeats are served in place.
+- **Re-rank:** with the cache on, before each request the RAM copy swaps its coldest experts for the ones the last requests
+  routed most and the cache holds whole (at most 1 GiB of copies, no SSD read). Output is unchanged.
+- **Read-ahead** (`--read-ahead gpu`, with the cache, one card, no `--parallel`): while the CPU computes a layer, the GPU runs
+  the next two layers approximately and reads the experts their router picks into the cache ahead of the layer.
+- **Layer-major prompts** (`--prefill-layer-major N`, one card, no `--parallel`): a long prompt is read in groups of up to N tokens,
+  layer by layer, so each layer's experts stream once per group.
+
+The components behind them: [expert tiers](../architecture/expert-tiers.md).
+
 ## Long prompts
 
 - `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
@@ -55,7 +72,10 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
-plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
+plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)), except on an EXL3 pack: its
+experts run in verify windows, and a wider window rounds them differently, so `--spec 1` is its plain decode. The EXL3 pack's draft
+head is the output head's rows decoded from EXL3 and requantized to Q8_0 at load (about 280 MiB of VRAM), which moves the acceptance
+rate, never the text. Structured output drafts best
 and prose least.
 
 ## Parallel slots
@@ -69,7 +89,7 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 
 ## Lossy flags
 
-Off by default. `--relaxed-drafting`, `--route-prior` and `--route-tail-skip` each change output, and each is named in one start
+Off by default. `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` and `--route-skip-uncached` each change output, and each is named in one start
 warning. What they do and what they cost: [precision](../precision/qwen38-flash-next.md#relaxed-drafting); the two routing flags
 work the same on every MoE model ([quality](../precision/quality.md#lossy-routing-flags)).
 

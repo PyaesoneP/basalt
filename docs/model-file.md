@@ -29,4 +29,11 @@ NVFP4, QAD, FP4-Local and EXL3: [Flash-Next packs](model-file/qwen38-flash-next.
 `python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt` builds the whole pack from Qwen's FP8 checkpoint
 (`tools/convert/checkpoint_qwen4moe.py`). The routed experts keep the checkpoint's FP8 codes and FP32 block-128 scales, every
 other float tensor stays BF16, and the PLE n-gram table is read in place from the checkpoint's FP8 shards, so the checkpoint must
-stay where it is. Only the hyper-connections get 8-bit copies (`hc8`). The pack has no drafter.
+stay where it is. Only the hyper-connections get 8-bit copies (`hc8`).
+
+The converter writes no drafter (the checkpoint's `mtp.*` tensors are left out). A pack that has one, such as an A3B pack built
+with the drafter, can lend its four sections (`mtp/dense`, `mtp/dense.index`, `mtp/experts`, `mtp/draft_vocab`): `append_section` in
+`tools/model_file.py` adds a section past the file's end without moving any other, then rewrites the header in one write, and
+`undo_append` restores the file bit for bit from the undo folder it kept. `meta.mtp.copied_from` names the source pack and each
+section's hash. The engine then drafts with it at A3B's widths: the draft layer's experts are Q2_0, and the draft rows of the BF16
+output head are requantized to Q8_0 at load, which moves the acceptance rate and never the text.

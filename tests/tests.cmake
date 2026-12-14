@@ -2,8 +2,12 @@
 
 # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
 basalt_test(gguf_reader_test cpu SOURCES tests/artifact/gguf_reader_test.cpp LIBS artifact)
-# the read-ahead predictor: ridge solve, file, int8 rows, pick rule
-basalt_test(read_ahead_predictor_test cpu SOURCES tests/core/read_ahead_predictor_test.cpp LIBS core TIMEOUT 60)
+# the read-ahead's pick rule on given router logits
+basalt_test(read_ahead_pick_test cpu SOURCES tests/core/read_ahead_pick_test.cpp LIBS core TIMEOUT 60)
+# the expert read plan: the unbuffered-span test, the chunk splits, the read-ahead cancel rule, the staging victim
+basalt_test(expert_read_plan_test cpu SOURCES tests/core/expert_read_plan_test.cpp LIBS tiers TIMEOUT 60)
+# the conversation load's plan: the cut, the K/V layers' shapes and checks, the blocks read, a section's part, a queued cut
+basalt_test(conversation_load_test cpu SOURCES tests/core/conversation_load_test.cpp LIBS tiers TIMEOUT 60)
 # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
 basalt_test(gguf_split_test cpu
             SOURCES tests/core/gguf_split_test.cpp
@@ -489,9 +493,6 @@ basalt_cpu_test(NAME bf16_bits_test COMMAND bf16_bits_test)
 add_executable(route_lossy_test tests/kernels/route_lossy_test.cpp)
 target_include_directories(route_lossy_test PRIVATE include)
 basalt_cpu_test(NAME route_lossy_test COMMAND route_lossy_test)
-
-# the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
-basalt_test(router_dot_parity gpu SOURCES tests/kernels/cpu/router_dot_parity.cpp LIBS kernels_cpu)
 
 # a small chunk's experts on the CPU pool against MMQ and a double-precision reference
 basalt_test(prefill_cpu_share_test gpu

@@ -84,7 +84,9 @@ the last requests routed most and the cache holds whole replace the copy's colde
 no SSD read. Which experts a conversation routes differs from the profile and stays steady within it, so this cut the SSD reads
 of a 12-turn agent conversation by 12% and sped its decode up 10%. Experts move only between RAM places, so output is unchanged.
 
-`--spec` defaults to 1: one row per decode step, the plain decode. Wider windows can change tokens: an 8-row window differed from
-the plain decode in tests. The engine loads no drafter from this pack, because its draft head is cut from the output head's rows,
-which an EXL3 head does not have. The expert placement (the RAM copy's size and the adaptive tier) also changes the rounding, so
+The pack drafts with its MTP drafter. The draft head is cut from the output head's rows, which an EXL3 head stores as a trellis, so
+at load the engine decodes the draft vocabulary's rows in blocks of 4,096 and requantizes them to Q8_0 (275.7 MiB over 106,299
+tokens, built in about 10 s). The experts run in verify windows, and a wider window rounds them differently from the plain decode:
+an 8-row window differed from it in tests, so `--spec 1` (one row per step) is the plain decode.
+The expert placement (the RAM copy's size and the adaptive tier) also changes the rounding, so
 pin it for repeatable output: `--resident-budget-gib N --adapt-swaps 0 --peer-adapt-swaps 0`.

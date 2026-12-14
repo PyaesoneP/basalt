@@ -4,7 +4,7 @@
 // same bytes and the bytes unchanged; then a copy out of it into the GPU cache and back.  A synthetic expert file and a
 // small GPU expert cache; needs a CUDA device (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
-#include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_expert_source.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -95,14 +95,14 @@ int run() {
         }
     // planned, the copy holds no pinned or locked page: it takes its RAM as the pass reads into it, and is pinned after
     LoadPlan reads;
-    require(src.plan_cache_complement(reads, cache, err, true, {}, -1, 0), err);
-    require(src.pinned_bytes() == 0 && src.locked_bytes() == 0 && !registered(src.blob(0, held)), "pinned before its reads");
-    require(src.pin_pending() > 0, "the registration after the reads is pending");
+    require(src.ram().plan_cache_complement(reads, cache, err, true, {}, -1, 0), err);
+    require(src.ram().pinned_bytes() == 0 && src.ram().locked_bytes() == 0 && !registered(src.blob(0, held)), "pinned before its reads");
+    require(src.ram().pin_pending() > 0, "the registration after the reads is pending");
     Loader loader;
     require(loader.run(reads, err), err);
-    require(src.finish_complement(loader.unbuffered(), err), err);
-    require(src.pin_pending() == 0, "nothing is pending after the reads");
-    if (!src.complement_pinned()) {
+    require(src.ram().finish_complement(loader.unbuffered(), err), err);
+    require(src.ram().pin_pending() == 0, "nothing is pending after the reads");
+    if (!src.ram().complement_pinned()) {
         std::puts("the driver did not register the copy: skipped");
         return 77;
     }
@@ -112,7 +112,7 @@ int run() {
     std::vector<const void*> alias;
     bool host_alias = true;   // the driver maps the registered copy at its host address: the sleep needs that
     for (const auto& [l, e] : probe) {
-        require(src.has_resident(l, e) && src.pinned(l, e), "a resident expert is pinned after the load");
+        require(src.ram().has_resident(l, e) && src.pinned(l, e), "a resident expert is pinned after the load");
         require(registered(src.blob(l, e)), "expert registration after load");
         require_alias_maps(src.device_alias(l, e), src.blob(l, e), (size_t) blob, "the device alias after the load");
         bytes.emplace_back(src.blob(l, e), src.blob(l, e) + blob);
@@ -122,23 +122,23 @@ int run() {
     if (!host_alias) {
         // the sleep is refused where the device alias is not the host address (one registered range read at its host
         // addresses); the copy stays registered and the read path below still runs
-        const bool refused = src.unpin_complement(err);
+        const bool refused = src.ram().unpin_complement(err);
         require(!refused, "the sleep is accepted although the device alias is not the host address");
         std::printf("file_expert_repin_test: this driver does not map the registered copy at its host address, the sleep is "
                     "refused: %s; the repin cycles are skipped\n",
                     err.c_str());
     }
     for (int cycle = 0; host_alias && cycle < 2; ++cycle) {
-        const bool unpinned = src.unpin_complement(err);
+        const bool unpinned = src.ram().unpin_complement(err);
         require(unpinned, "unpin: " + err);
-        require(src.complement_unpinned(), "unpinned");
+        require(src.ram().complement_unpinned(), "unpinned");
         for (const auto& [l, e] : probe) require(!registered(src.blob(l, e)), "the copy is no longer registered");
-        src.repin_start(2);
+        src.ram().repin_start(2);
         for (const auto& [l, e] : probe)
-            require(src.repin_wait(src.blob(l, e), blob) && registered(src.blob(l, e)), "a range waited for is registered");
-        const bool repinned = src.repin_finish(err);
+            require(src.ram().repin_wait(src.blob(l, e), blob) && registered(src.blob(l, e)), "a range waited for is registered");
+        const bool repinned = src.ram().repin_finish(err);
         require(repinned, "repin: " + err);
-        require(!src.complement_unpinned(), "registered again");
+        require(!src.ram().complement_unpinned(), "registered again");
         for (size_t k = 0; k < probe.size(); ++k) {
             const auto& [l, e] = probe[k];
             require(registered(src.blob(l, e)) && src.device_alias(l, e) == alias[k], "the same addresses again");
@@ -155,7 +155,7 @@ int run() {
     require(back == bytes[0], "the slot holds the expert's bytes");
     // a sleep left in place at the end: closing frees an unregistered copy
     if (host_alias) {
-        const bool unpinned = src.unpin_complement(err);
+        const bool unpinned = src.ram().unpin_complement(err);
         require(unpinned, "unpin at the end: " + err);
     }
     src.close();

@@ -117,10 +117,10 @@ void QfnRequest::report_request(const DoneCounts& dc) {
                           (long long) (runtime_.xq_noplace - noplace0));
     // the resident RAM mode, cumulative: experts read from the experts section since the copy was made (what the plain
     // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
-    if (runtime_.src.complement_ready())
+    if (runtime_.src.ram().complement_ready())
         basalt::log::info("basalt serve", "resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
                              "VRAM tier, %lld blob reads from the file",
-                     (double) runtime_.src.resident_bytes() / 1073741824.0, (long long) runtime_.src.exchanges(),
+                     (double) runtime_.src.ram().resident_bytes() / 1073741824.0, (long long) runtime_.src.ram().exchanges(),
                      (long long) runtime_.src.file_reads());
     // the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
     if (runtime_.srcp == &runtime_.src)

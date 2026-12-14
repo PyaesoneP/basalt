@@ -179,18 +179,18 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
             mv.clear();
             auto return_spares = [&](size_t from) {
                 for (size_t idx = from; idx < mv.size(); ++idx)
-                    if (mv[idx].xchg) src.spare_return(mv[idx].out / g.n_expert, mv[idx].off);
+                    if (mv[idx].xchg) src.ram().spare_return(mv[idx].out / g.n_expert, mv[idx].off);
             };
             for (; at < todo.size(); ++at) {
                 const auto [slot, in] = todo[at];
                 if (host_res[(size_t) in] >= 0) { later.push_back(todo[at]); continue; }
                 const int32_t out = holder[(size_t) slot];
                 const int64_t li = in / g.n_expert, ei = in % g.n_expert;
-                const bool xchg = out >= 0 && src.complement_ready() && src.has_resident(li, ei) &&
-                                  !src.has_resident(out / g.n_expert, out % g.n_expert);
+                const bool xchg = out >= 0 && src.ram().complement_ready() && src.ram().has_resident(li, ei) &&
+                                  !src.ram().has_resident(out / g.n_expert, out % g.n_expert);
                 uint64_t off = 0;
                 if (xchg) {
-                    uint8_t* dst = src.spare_take(out / g.n_expert, off);
+                    uint8_t* dst = src.ram().spare_take(out / g.n_expert, off);
                     if (dst == nullptr) {
                         if (mv.empty()) { e = "PROBE adapt: no free RAM place for an evicted expert"; return false; }
                         break;
@@ -199,7 +199,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
                                         cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                         e = std::string("PROBE adapt: an eviction copy failed: ") + cudaGetErrorString(cudaGetLastError());
                         (void) cudaStreamSynchronize(adapt_stream);
-                        src.spare_return(out / g.n_expert, off);
+                        src.ram().spare_return(out / g.n_expert, off);
                         return_spares(0);
                         return false;
                     }
@@ -216,7 +216,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
                 const Mv& m = mv[mi];
                 if (m.out < 0) continue;
                 const int64_t lo = m.out / g.n_expert, eo = m.out % g.n_expert;
-                if (m.xchg && !src.spare_land(lo, eo, m.off)) {
+                if (m.xchg && !src.ram().spare_land(lo, eo, m.off)) {
                     return_spares(mi);
                     e = "PROBE adapt: an evicted expert has no RAM place";
                     return false;
@@ -245,7 +245,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
                 const int64_t li = m.in / g.n_expert, ei = m.in % g.n_expert;
                 host_res[(size_t) m.in] = m.slot;
                 holder[(size_t) m.slot] = m.in;
-                if (m.xchg) src.spare_release(li, ei);
+                if (m.xchg) src.ram().spare_release(li, ei);
                 srcp->release(li, ei);
                 ++moved;
             }

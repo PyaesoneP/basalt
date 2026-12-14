@@ -27,8 +27,10 @@ from serve.engine.errors import EngineDied, EngineStartError, GpuBusy  # noqa: E
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.progress import start_failure_hint  # noqa: E402
+from serve.engine.protocol import sampling_keys  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import CTX_SLACK, Service, prompt_tokens_seen, request_timings  # noqa: E402
+from serve.service import CTX_SLACK, Service  # noqa: E402
+from serve.turn_events import prompt_tokens_seen, request_timings  # noqa: E402
 from serve.util.text import ByteTokenizer, control_literals  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
@@ -1112,7 +1114,7 @@ class SamplingKeys(unittest.TestCase):
     """The GEN line's sampling keys carry each value as sent; a penalty without a window gets the default one."""
 
     def keys(self, **sampling):
-        return ProcessEngine.sampling_keys(sampling).split()
+        return sampling_keys(sampling).split()
 
     def test_values_as_sent(self):
         for top_k in (10, 64, 65, 100, 0, -1, 248320):
@@ -1182,8 +1184,8 @@ class SamplingChecked(unittest.TestCase):
                                          data=json.dumps(data).encode())
             with urllib.request.urlopen(req, timeout=30) as r:
                 self.assertEqual(r.status, 200)
-            self.assertIn(" top_k=1000", ProcessEngine.sampling_keys(engine.requests[0][1]))
-            self.assertIn(" seed=0", ProcessEngine.sampling_keys(engine.requests[0][1]))
+            self.assertIn(" top_k=1000", sampling_keys(engine.requests[0][1]))
+            self.assertIn(" seed=0", sampling_keys(engine.requests[0][1]))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1581,7 +1583,7 @@ class SsdShare(unittest.TestCase):
         self.assertIn("pcie=20.0%  ssd=4.0%", out.getvalue())
 
     def test_spill_in_metrics(self):
-        from serve.service import spill_of
+        from serve.turn_events import spill_of
         info = {"expert_slots": 9, "spill_experts": 320, "spill_total": 15360, "spill_bytes": 2751463424}
         self.assertEqual(spill_of(info), {"experts": 320, "total": 15360, "bytes": 2751463424})
         self.assertEqual(info, {"expert_slots": 9})                 # the raw words leave the engine block
@@ -2263,7 +2265,7 @@ class LiveRate(unittest.TestCase):
             self.assertIn(want, out.getvalue())
 
     def test_done_line_formats(self):
-        from serve.service import done_line, request_timings
+        from serve.turn_events import done_line, request_timings
         last = {"prompt_ms": 1200.0, "decode_ms": 8560.0, "generated": 412, "reused": 3700,
                 "drafts_offered": 100, "drafts_accepted": 65}
         tm = request_timings(3838, 412, last)

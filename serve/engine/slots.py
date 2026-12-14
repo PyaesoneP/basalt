@@ -82,3 +82,39 @@ class AdmissionQueue:
 
     def __len__(self) -> int:
         return len(self.waiters)
+
+
+def resumes(slot: int, meet: list[int], size: int) -> bool:
+    """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
+    return 0 < meet[slot] < size
+
+
+def pick_slot(order: list[int], busy: list[bool], held: list[int], used: list[float], owner: dict, meet: list[int],
+              size: int, session: str | None = None) -> int | None:
+    """A free slot for a prompt of `size` tokens (`meet`: the tokens of it each slot's idle conversation covers, as
+    the engine matched them; `order`, `busy`, `held`, `used`, `owner`: the slots' order, whether each runs a request,
+    the tokens it holds, when it was last used and the session that owns it): one of this session's own slots whose
+    conversation this prompt continues first (the longest held prefix - a conversation stays where its K/V sits),
+    then an unowned slot (the longest held prefix, else an empty one, then the least recently used), then the
+    session's other own slot, and only then another session's: that owner lost its conversation.  None when none is
+    free."""
+    free = [b for b in order if not busy[b]]
+    if not free:
+        return None
+
+    def held_prefix(b):
+        return meet[b] if 0 < meet[b] < size else 0
+
+    def best(pool: list[int]) -> int:
+        top = max(pool, key=held_prefix)
+        return top if held_prefix(top) > 0 else min(pool, key=lambda b: (held[b] > 0, used[b]))
+
+    mine = [b for b in free if session is not None and owner.get(b) == session]
+    if mine:
+        top = best(mine)
+        if held_prefix(top) > 0:
+            return top
+    unowned = [b for b in free if b not in owner]   # owner is keyed by slot
+    if unowned:
+        return best(unowned)
+    return best(mine or free)

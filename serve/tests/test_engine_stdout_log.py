@@ -11,7 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.engine.process import ProcessEngine, log_unparsed
+from serve.engine.lines import log_unparsed
+from serve.engine.process import ProcessEngine
 from serve.util.loglevel import STAMP, WARN, LevelReader
 
 TRAP = "mkb_hang: layer 34 never rang (k_mid wait timed out)"

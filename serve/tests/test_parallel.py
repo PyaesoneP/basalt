@@ -1122,7 +1122,7 @@ class ParallelService(unittest.TestCase):
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
         token, and their ~0 ms must not become the request's prompt time (a huge tok/s in the done line)."""
-        from serve.service import done_line
+        from serve.turn_events import done_line
         self.start(2, counts=True, slot_cache=True, pms=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
@@ -1509,9 +1509,9 @@ class RestartRaces(unittest.TestCase):
         self.assertGreater(seen[1][0], len(ids))
 
     def test_reply_key_reaches_the_engine_line(self):
-        from serve.engine.process import ProcessEngine
-        self.assertIn(" reply=37", ProcessEngine.sampling_keys({REPLY_KEY: 37}))
-        self.assertNotIn("reply=", ProcessEngine.sampling_keys({}))
+        from serve.engine.protocol import sampling_keys
+        self.assertIn(" reply=37", sampling_keys({REPLY_KEY: 37}))
+        self.assertNotIn("reply=", sampling_keys({}))
 
 
 class ConcurrencyLifecycleResources(unittest.TestCase):
@@ -1661,7 +1661,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
 
     def test_pump_lines_closes_stream_on_eof_and_error(self):
         import io
-        from serve.engine.process import pump_lines
+        from serve.engine.lines import pump_lines
 
         s1 = io.StringIO("a\nb\n")
         seen = []

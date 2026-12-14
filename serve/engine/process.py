@@ -35,32 +35,28 @@ Protocol (one line each):
 """
 from __future__ import annotations
 
-import io
 import json
-import math
 import os
 import queue
-import re
 import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
-from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
-from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key, parse_line as logprob_line, \
-    token as logprob_token
+from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
-from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, room_error
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked
+from serve.engine.lines import (AUTO_FLAGS, conversation_facts, engine_line, frame_pipes, info_facts, log_unparsed,
+                                pump_lines, relay_auto_flags, stamped_writer)
+from serve.engine.protocol import prompt_ref, request_err, run_keys, sampling_keys, still_met
+from serve.engine.slots import AdmissionQueue, pick_slot, resumes
+from serve.prompt import PromptText, room_error
 from serve.util import vram
-from serve.util.console import tagged
-from serve.util.loglevel import STAMP_FORMAT, unstamp
-from serve.engine.progress import narrate_start, server_line, start_errors, start_failure_hint, start_last_line
+from serve.util.loglevel import unstamp
+from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 
 
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
@@ -77,131 +73,13 @@ PP_SLACK = 3.0
 # says nothing for this long is ended, and the next request starts it again.
 ENGINE_READY_S = 900.0
 QUIT_S = 20.0            # an engine's time to end after QUIT
-QUIT_DISK_S = 300.0      # ... with a disk tier (it writes the conversations it holds first) or --read-ahead-train (it
-                         # solves and writes the predictor)
-
-
-def conversation_facts(line: str) -> dict:
-    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`): the cache's figures
-    after a park or, with restored and restored_ms, after a restore."""
-    facts = {}
-    for kv in line.split()[1:]:
-        k, _, v = kv.partition("=")
-        try:
-            facts[k] = float(v) if k.endswith("_ms") else int(v)
-        except ValueError:
-            pass
-    return facts
-
-
-def engine_line(line: str) -> str:
-    """Drop the `\r` a text-mode stream puts before a line's final `\n`; the line keeps its `\n`."""
-    return line[:-2] + "\n" if line.endswith("\r\n") else line
-
-
-def info_facts(line: str) -> dict:
-    """The key=value facts of an `INFO` line, integers as ints."""
-    facts = {}
-    for kv in line.split()[1:]:
-        k, _, v = kv.partition("=")
-        facts[k] = int(v) if v.lstrip("-").isdigit() else v
-    return facts
-
-
-AUTO_FLAGS = "auto flags: "
-# the console's names: short ones, and `resident` is only the experts held in RAM, not the model
-AUTO_NAMES = {"peer-exclusive": "peer-excl", "pool-workers": "pool", "resident": "ram-experts"}
-
-
-def relay_auto_flags(line: str) -> bool:
-    """Print the engine's auto-picked flags as a server line; False when the line is not that line."""
-    if not line.startswith(AUTO_FLAGS):
-        return False
-    pairs = []
-    for item in line.rstrip("\n")[len(AUTO_FLAGS):].split(", "):
-        name, _, value = item.partition(" ")
-        pairs.append(f"{AUTO_NAMES.get(name, name)}={value.replace(' ', '')}" if value else name)
-    server_line(tagged("auto", " ".join(pairs)))
-    return True
-
-
-# First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
-# its log, such as a device-side trap message.
-PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ") + CONSOLE_LINES
-
-
-def log_unparsed(line: str, log) -> None:
-    """Write an engine stdout line the server does not parse to the engine log, as it came."""
-    if line.startswith(PROTOCOL_LINES) or not line.strip() or not hasattr(log, "write"):
-        return
-    try:
-        log.write(line if line.endswith("\n") else line + "\n")
-        log.flush()
-    except (OSError, ValueError):                       # the log is gone (the engine is being replaced)
-        pass
-
-
-def frame_pipes(proc, stderr_pipe: bool) -> None:
-    """Frame a child's pipes on `\n` alone, both directions: the text-mode default for a pipe writes `\r\n` on
-    Windows, and ends a line at a `\r` that belongs to the line rather than ending it.  Only Popen's own text
-    wrappers carry that default; a stream the caller made is left as it is."""
-    if isinstance(proc.stdin, io.TextIOWrapper):
-        proc.stdin.reconfigure(newline="\n", write_through=True, line_buffering=True)
-    if isinstance(proc.stdout, io.TextIOWrapper):
-        proc.stdout.reconfigure(newline="\n")
-    if stderr_pipe and isinstance(proc.stderr, io.TextIOWrapper):
-        proc.stderr.reconfigure(newline="\n")
-
-
-def pump_lines(stream, sink) -> None:
-    """Pass each line of a child's pipe to `sink` until it closes."""
-    try:
-        for line in stream:
-            sink(engine_line(line))
-    except (OSError, ValueError):
-        pass
-    finally:
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-
-def stamped_writer(log):
-    """The sink that writes each engine stderr line to `log` after the local time it arrived, `MM-DD HH:MM:SS `."""
-    def write(line: str) -> None:
-        try:
-            log.write(time.strftime(STAMP_FORMAT) + line)
-            log.flush()
-        except (OSError, ValueError):                   # the log is gone (the engine is being replaced)
-            pass
-    return write
+QUIT_DISK_S = 300.0      # ... with a disk tier (it writes the conversations it holds first)
 
 
 REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on stdout
-PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
-
-
-def _number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
-# Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
-REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
-                "a token id is outside the vocabulary", "this engine was started without --vision",
-                "the prompt cannot end in an image")
-
-
-def request_err(err: str, shown: str | None = None) -> ValueError:
-    """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
-    else EngineError."""
-    message = split_err(err)[2]
-    return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)
-
-
 class ProcessEngine:
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
@@ -292,8 +170,7 @@ class ProcessEngine:
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
-        self.quit_s = (QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0"
-                       or flag_value(args, "--read-ahead-train") else QUIT_S)
+        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
         self.proc, self.pump, self.err_pump, self.log = None, None, None, None
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
@@ -871,91 +748,6 @@ class ProcessEngine:
             if have_ctl:
                 self.ctl.release()
 
-    @staticmethod
-    def sampling_keys(sampling: dict) -> str:
-        """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
-        config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
-        penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
-        keys = ""
-        t = sampling.get("temperature")
-        if _number(t) and float(t) > 0.0:
-            keys += f" temperature={float(t)!r}"
-        tp = sampling.get("top_p")
-        if _number(tp):
-            keys += f" top_p={float(tp)!r}"
-        tk = sampling.get("top_k")
-        if _number(tk) and tk == int(tk):
-            keys += f" top_k={int(tk)}"
-        mp = sampling.get("min_p")
-        if _number(mp):
-            keys += f" min_p={float(mp)!r}"
-        rp = sampling.get("repetition_penalty")
-        rp_on = _number(rp) and float(rp) != 1.0
-        pf = sampling.get("frequency_penalty")
-        pf_on = _number(pf) and float(pf) != 0.0
-        pp = sampling.get("presence_penalty")
-        pp_on = _number(pp) and float(pp) != 0.0
-        if rp_on:
-            keys += f" penalty_repeat={float(rp)!r}"
-        if pf_on:
-            keys += f" penalty_freq={float(pf)!r}"
-        if pp_on:
-            keys += f" penalty_present={float(pp)!r}"
-        if rp_on or pf_on or pp_on:
-            # the window the penalties count over: the request's, else llama.cpp's default
-            pln = sampling.get("penalty_last_n")
-            keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
-        seed = sampling.get("seed")
-        if _number(seed) and seed == int(seed):
-            keys += f" seed={int(seed)}"
-        # the horde/koboldcpp filters and the dynamic temperature + smoothing (the engine refuses a list
-        # filter or a dynamic temperature on the wide path; config.checked_sampling validates the ranges)
-        z = sampling.get("tfs")
-        if _number(z) and 0.0 < float(z) < 1.0:
-            keys += f" tfs={float(z)!r}"
-        ty = sampling.get("typical")
-        if _number(ty) and 0.0 < float(ty) < 1.0:
-            keys += f" typ={float(ty)!r}"
-        ta = sampling.get("top_a")
-        if _number(ta) and float(ta) > 0.0:
-            keys += f" top_a={float(ta)!r}"
-        xp = sampling.get("xtc_probability")
-        if _number(xp) and float(xp) > 0.0:
-            keys += f" xtc_p={float(xp)!r}"
-            xt = sampling.get("xtc_threshold")
-            if _number(xt) and float(xt) > 0.0:
-                keys += f" xtc_t={float(xt)!r}"
-        lo, hi = sampling.get("dynatemp_min"), sampling.get("dynatemp_max")
-        if _number(lo) and _number(hi) and float(lo) != float(hi):
-            keys += f" dyna_lo={float(lo)!r} dyna_hi={float(hi)!r}"
-            ex = sampling.get("dynatemp_exponent")
-            if _number(ex) and float(ex) > 0.0:
-                keys += f" dyna_exp={float(ex)!r}"
-        sf = sampling.get("smoothing_factor")
-        if _number(sf) and float(sf) > 0.0:
-            keys += f" sm_f={float(sf)!r}"
-            sc = sampling.get("smoothing_curve")
-            if _number(sc):
-                keys += f" sm_c={float(sc)!r}"
-        # relaxed_drafting: this request's --relaxed-drafting threshold, 0 or false for exact sampling
-        rd = sampling.get("relaxed_drafting")
-        if rd is False:
-            keys += " relax=0"
-        elif _number(rd):
-            keys += f" relax={float(rd)!r}"
-        gram = grammar_key(sampling.get(GRAMMAR_KEY))
-        gp = gprompt_key(sampling.get(GPROMPT_KEY)) if gram else ""
-        reply = sampling.get(REPLY_KEY)
-        rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
-        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY))
-
-    @staticmethod
-    def projection_key(sampling: dict) -> str:
-        """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
-        on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
-
     def _send(self, text: str):
         try:
             with self.wlock:
@@ -1277,7 +1069,7 @@ class ProcessEngine:
                     pass
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon):
-        keys = self.sampling_keys(sampling or {})
+        keys = sampling_keys(sampling or {})
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1296,17 +1088,17 @@ class ProcessEngine:
                 meet = self._meet(handle, self.gen)
                 epoch = snap
 
-        def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
+        def gen_keys() -> str:
+            return run_keys(keys, n, bool(out))
 
         def size() -> int:
             return n + len(extra)
 
-        def ref() -> str:           # where a GEN line has its ids
-            return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
+        def ref() -> str:
+            return prompt_ref(handle, extra)
 
-        def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
-            return [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+        def meets() -> list[int]:
+            return still_met(meet, epoch, self.slot_epoch)
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
@@ -1432,7 +1224,7 @@ class ProcessEngine:
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session)
                                     if (ticket is not None and slot is not None
-                                            and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size()))):
+                                            and self.admission.may_go(ticket, resumes(slot, cur_meets, size()))):
                                         self.slot_busy[slot] = True
                                         self.claim_slot(slot, session)
                                         slot_gen = self.gen
@@ -1690,11 +1482,6 @@ class ProcessEngine:
         self._hold(slot, run_size + len(gen) - 1 if gen else 0)
         self.slot_used[slot] = time.time()
 
-    @staticmethod
-    def _resumes(slot: int, meet: list[int], size: int) -> bool:
-        """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
-        return 0 < meet[slot] < size
-
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
@@ -1757,32 +1544,10 @@ class ProcessEngine:
             return self.waiting + len(self.admission)
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None) -> int | None:
-        """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
-        conversation covers, as the engine matched them): one of this session's own slots whose conversation this
-        prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
-        slot (the longest held prefix, else an empty one, then the least recently used), then the session's other
-        own slot, and only then another session's: that owner lost its conversation.  None when none is free.
-        Read-only: `claim_slot` records the choice."""
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
-        if not free:
-            return None
-
-        def held_prefix(b):
-            return meet[b] if 0 < meet[b] < size else 0
-
-        def best(pool: list[int]) -> int:
-            top = max(pool, key=held_prefix)
-            return top if held_prefix(top) > 0 else min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
-
-        mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
-        if mine:
-            top = best(mine)
-            if held_prefix(top) > 0:
-                return top
-        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
-        if unowned:
-            return best(unowned)
-        return best(mine or free)
+        """A free slot of this engine for a prompt of `size` tokens, in slots.pick_slot's order (caller holds slot_cv;
+        `meet`: the tokens of it each slot's idle conversation covers).  Read-only: `claim_slot` records the choice."""
+        return pick_slot(self.slot_order, self.slot_busy, self.slot_held, self.slot_used, self.slot_owner, meet, size,
+                         session)
 
     def claim_slot(self, slot: int, session: str | None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
@@ -1818,15 +1583,15 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GENI {int(max_new)}{sampling_keys(sampling or {})} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{sampling_keys(sampling or {})}"
         try:
             if text is not None:
                 body = text.text
                 spans = text.byte_spans()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                self.proc.stdin.write(f"GENT {int(max_new)}{sampling_keys(sampling or {})}{clip} "
                                       f"{len(body.encode('utf-8'))}{plain}\n{body}")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
