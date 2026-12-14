@@ -6,6 +6,8 @@ basalt_test(gguf_reader_test cpu SOURCES tests/artifact/gguf_reader_test.cpp LIB
 basalt_test(read_ahead_pick_test cpu SOURCES tests/core/read_ahead_pick_test.cpp LIBS core TIMEOUT 60)
 # the expert read plan: the unbuffered-span test, the chunk splits, the read-ahead cancel rule, the staging victim
 basalt_test(expert_read_plan_test cpu SOURCES tests/core/expert_read_plan_test.cpp LIBS tiers TIMEOUT 60)
+# the conversation load's plan: the cut, the K/V layers' shapes and checks, the blocks read, a section's part, a queued cut
+basalt_test(conversation_load_test cpu SOURCES tests/core/conversation_load_test.cpp LIBS tiers TIMEOUT 60)
 # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
 basalt_test(gguf_split_test cpu
             SOURCES tests/core/gguf_split_test.cpp

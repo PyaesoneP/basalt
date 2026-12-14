@@ -101,6 +101,10 @@ private:
     void writer();
     bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
     Entry* find_entry_locked(const Match& m) const;
+    struct LoadView;                         ///< an entry as a load reads it (conversation_load.hpp)
+    bool load_view(const Match& m, LoadView& v, std::string& error);
+    bool load_files(const LoadView& v, int64_t tokens, SavedConversation& img, uint64_t& read, std::string& error);
+    void drop_failed_load(const std::string& name, const std::string& bad_part);
     void evict_locked();
     void drop_locked(size_t index);
     void release_locked(const std::vector<std::string>& refs);

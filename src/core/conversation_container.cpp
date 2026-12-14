@@ -59,6 +59,26 @@ std::string hex16(uint64_t v) {
     return b;
 }
 
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), cvec ? 1 : 2);
+    for (const auto& k : imgs) {
+        if (k.start >= (int64_t) n) continue;
+        h = conversation_store_hash(&k.start, sizeof k.start, h);
+        h = conversation_store_hash(&k.hash, sizeof k.hash, h);
+    }
+    return h;
+}
+
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    return key_of(ids.data(), ids.size(), imgs, cvec);
+}
+
+std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens) {
+    std::vector<ConversationImageKey> v;
+    for (const auto& k : all) if (k.start < tokens) v.push_back(k);
+    return v;
+}
+
 std::string conversation_name(uint64_t identity, uint64_t key) { return hex16(identity) + "-" + hex16(key) + kExt; }
 std::string part_name(uint64_t identity, char kind, uint64_t key) {
     return hex16(identity) + "-" + kind + hex16(key) + kExt;

@@ -92,6 +92,13 @@ inline bool mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
     return true;
 }
 
+// the K/V shapes a conversation file records (its kKvRate sections): a layer's bytes per cell (k, v and their
+// scales) and per pooled row
+struct Rate {
+    uint64_t cell[4] = {0, 0, 0, 0};
+    uint64_t row = 0;
+};
+
 using Aligned = ConversationStoreBuffer;
 
 std::string hex16(uint64_t v);
@@ -118,6 +125,11 @@ std::string part_name(uint64_t identity, char kind, uint64_t key);
 enum class NameKind { kOther, kConversation, kBlock, kState };
 NameKind name_kind(const std::string& name, const std::string& prefix);
 
+// the key of a token prefix: its tokens, the pictures that start in it and the control-vector state
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec);
+// the images of `all` that start before `tokens`
+std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
 // a part file's key: its token prefix and its bytes (the sections' shapes and their block hashes)
 uint64_t content_key(const std::vector<Section>& table, const std::vector<uint64_t>& hashes, uint64_t prefix_key);
 
