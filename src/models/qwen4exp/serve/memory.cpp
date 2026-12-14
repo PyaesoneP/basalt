@@ -38,7 +38,7 @@ void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots le
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
 bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
-    if (!src.complement_ready()) return true;
+    if (!src.ram().complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
     if (!pf_parts.empty() && pf_parts[0].first >= 0) {
@@ -49,21 +49,21 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
     std::vector<int32_t> slots;
     for (size_t i = 0; i < host_res.size(); ++i) {
         const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
-        if (host_res[i] >= from && !src.has_resident(layer, ex)) {
+        if (host_res[i] >= from && !src.ram().has_resident(layer, ex)) {
             give.emplace_back((int32_t) layer, (int32_t) ex);
             slots.push_back(host_res[i]);
         }
     }
     if (give.empty()) return true;
     std::vector<uint8_t*> dst;
-    if (!src.homes_take(give, e, dst)) return false;
+    if (!src.ram().homes_take(give, e, dst)) return false;
     for (size_t k = 0; k < give.size(); ++k) {
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(give[k].first);
         if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
             e = std::string("copying an expert to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
             (void) cudaDeviceSynchronize();   // queued copies stop writing before their regions are freed
             (void) cudaGetLastError();
-            src.homes_abort();
+            src.ram().homes_abort();
             return false;
         }
     }
@@ -71,12 +71,12 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
         e = std::string("copying the experts to RAM failed: ") + cudaGetErrorString(cudaGetLastError());
         (void) cudaDeviceSynchronize();
         (void) cudaGetLastError();
-        src.homes_abort();
+        src.ram().homes_abort();
         return false;
     }
-    src.homes_commit();
+    src.ram().homes_commit();
     basalt::log::info("basalt serve", "VRAM: %zu experts moved from the cache to RAM (%.0f MiB held)", give.size(),
-                 (double) src.homes_bytes() / 1048576.0);
+                 (double) src.ram().homes_bytes() / 1048576.0);
     return true;
 }
 
@@ -153,7 +153,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    if (host_res[j] >= 0 || (src.ram().complement_ready() && !src.ram().has_resident(layer, ex))) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
                 }
@@ -168,12 +168,12 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
             host_res[(size_t) pick] = slot;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
-        const bool repinning = src.complement_unpinned();
+        const bool repinning = src.ram().complement_unpinned();
         if (repinning)
             std::sort(fills.begin(), fills.end(),
                       [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
         for (const Fill& f : fills) {
-            if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
+            if (repinning && !src.ram().repin_wait(f.b, (uint64_t) f.bytes)) {
                 e = "VRAM: the RAM copy could not be registered again";
                 return false;
             }
@@ -189,17 +189,17 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
         // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved
         // back).  The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
-        if (src.complement_ready()) {
+        if (src.ram().complement_ready()) {
             const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
             size_t released = 0;
             for (size_t j = 0; j < host_res.size(); ++j)
                 if (host_res[j] >= 0 && host_res[j] < loan_from &&
-                    src.home_release((int64_t) j / g.n_expert, (int64_t) j % g.n_expert))
+                    src.ram().home_release((int64_t) j / g.n_expert, (int64_t) j % g.n_expert))
                     ++released;
-            const uint64_t freed = src.homes_reclaim() + src.homes_compact();
+            const uint64_t freed = src.ram().homes_reclaim() + src.ram().homes_compact();
             basalt::log::info("basalt serve", "VRAM: %zu RAM homes released, %.0f MiB freed, %.0f MiB kept for the "
                               "prompt loan (slots from %lld)", released, (double) freed / 1048576.0,
-                              (double) src.homes_bytes() / 1048576.0, (long long) std::min<int64_t>(loan_from, live));
+                              (double) src.ram().homes_bytes() / 1048576.0, (long long) std::min<int64_t>(loan_from, live));
         }
     }
     relend();
@@ -215,7 +215,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                   "expert_cache_mib=%lld expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld "
                   "ram_homes_mib=%lld\n", reserve, (long long) gpu_slots(), (long long) xcache.full_slots(),
                   (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
-                  (long long) (free_b >> 20), (long long) o.prefill_chunk, (long long) (src.homes_bytes() >> 20));
+                  (long long) (free_b >> 20), (long long) o.prefill_chunk, (long long) (src.ram().homes_bytes() >> 20));
     if (reply != nullptr) *reply = line;
     else std::fputs(line, stdout);
     return true;
@@ -227,16 +227,16 @@ int QfnRuntime::init_memory() {
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
-    if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
+    if (srcp == &src && src.ram().complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
-        const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
+        const uint64_t add = src.ram().top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
             return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
         }, o.resident_pin, n_top);
         if (add > 0) {
-            basalt::platform::watch_resident_ram(true, src.resident_bytes() + add);
+            basalt::platform::watch_resident_ram(true, src.ram().resident_bytes() + add);
             basalt::log::info("basalt generate", "RAM top-up: +%.2f GiB, %lld experts (total %.2f GiB)",
                          (double) add / 1073741824.0, (long long) n_top,
-                         (double) (src.resident_bytes() + add) / 1073741824.0);
+                         (double) (src.ram().resident_bytes() + add) / 1073741824.0);
         }
     }
     report_expert_tiers();
@@ -246,7 +246,7 @@ int QfnRuntime::init_memory() {
     start_guard();
 
     // a VRAM shrink's RAM homes stop 256 MiB above the reserve
-    src.set_homes_reserve(256ull << 20);
+    src.ram().set_homes_reserve(256ull << 20);
     if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
         basalt::log::info("basalt serve", "RAM %.2f GiB free, guard %.2f GiB", (double) avail / 1073741824.0,
                           (double) guard_floor / 1073741824.0);

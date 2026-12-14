@@ -93,7 +93,7 @@ int resident_plan(Context& context) {
         int d0 = 0;
         cudaGetDevice(&d0);
         // the RAM copy, when it is registered after the start's pass, maps itself on each card then
-        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
+        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->ram().pin_pending());
         const uint64_t first_keep = (uint64_t) peer_split_bytes(d0) + peer_prompt_bytes();
         TierPeers::Open in;
         in.profile = &profile;

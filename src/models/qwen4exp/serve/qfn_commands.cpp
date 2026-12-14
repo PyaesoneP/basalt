@@ -57,7 +57,7 @@ bool QfnRuntime::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::ve
     basalt::core::ExpertMapTally& m = drive.d.map;
     if (!m.is_open()) m.open((int) g.n_layers, (int) g.n_expert);
     total = m.total();
-    const bool ram_ok = srcp == &src && src.complement_ready(), arena = srcp != &src;
+    const bool ram_ok = srcp == &src && src.ram().complement_ready(), arena = srcp != &src;
     homes.clear();
     for (const int32_t p : m.pairs()) {
         const int64_t l = p / g.n_expert, e = p % g.n_expert;
@@ -66,7 +66,7 @@ bool QfnRuntime::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::ve
         bool on_peer = peer.valid() && peer.has(l, e);
         for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
         homes.push_back((uint8_t) (on_gpu ? basalt::core::ExpertHome::Vram : on_peer ? basalt::core::ExpertHome::Peer
-                                   : arena || (ram_ok && src.has_resident(l, e)) ? basalt::core::ExpertHome::Ram
+                                   : arena || (ram_ok && src.ram().has_resident(l, e)) ? basalt::core::ExpertHome::Ram
                                                                                  : basalt::core::ExpertHome::File));
     }
     m.take(routed);
@@ -116,22 +116,22 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     // fails WAKE: the server then starts the engine again.
     std::string perr, reply, uerr;
     const auto tp = Clock::now();
-    const bool repin = !down && src.complement_unpinned();
+    const bool repin = !down && src.ram().complement_unpinned();
     std::function<bool(const void*, uint64_t)> ready;
     if (repin) {
-        src.repin_start(4);
-        ready = [this](const void* p, uint64_t n) { return src.repin_wait(p, n); };
+        src.ram().repin_start(4);
+        ready = [this](const void* p, uint64_t n) { return src.ram().repin_wait(p, n); };
     }
     const bool peer_ok = !peer.valid() || (down ? peer.sleep(perr) : peer.wake(perr, ready));
     vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
     if (repin) {
-        if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
+        if (!src.ram().repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && src.complement_ready()) {
+    if (down && verr.empty() && src.ram().complement_ready()) {
         const auto tu = Clock::now();
-        if (src.unpin_complement(uerr))
+        if (src.ram().unpin_complement(uerr))
             basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
                               std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
         else
@@ -199,7 +199,7 @@ void QfnRuntime::print_info() {
                     (long long) slots_primary, (long long) mib_primary,
                     o.spec, o.mtp_max_t,
                     o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
-                    (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
+                    (long long) ((o.mmap_experts ? src.ram().resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                     pool.workers(), o.pcie_frac,
                     (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                     (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token, o.vram_elastic && xcache.segmented() ? 1 : 0,
@@ -209,7 +209,7 @@ void QfnRuntime::print_info() {
                                    " solo_any_slot=" + std::to_string(slot0_is_solo ? 1 : 0)).c_str() : "",
                     quant_label.c_str(), gpu_ids.c_str(),
                     // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
-                    (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
+                    (long long) ((srcp == &src ? (src.ram().complement_ready() ? src.ram().resident_bytes() : 0)
                                                : basalt::kernels::cpu::expert_layout().total) >> 20));
         // whether the in-engine encoder reads video (FFmpeg found at run time), for the server's start line
         if (o.vision_in_engine) std::printf("%s\n", basalt::vision::video_line().c_str());

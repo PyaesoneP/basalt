@@ -121,7 +121,7 @@ int prompt_split(Context& context) {
     auto& pstages = *context.pstages;
 
     // the split reads the experts its cards lack from the RAM copy: without one it is off
-    if (split_want && !src.complement_ready()) {
+    if (split_want && !src.ram().complement_ready()) {
         basalt::core::log_prompt_split_off("basalt generate", "no RAM copy of the experts");
         split_want = false;
         pstages.clear();

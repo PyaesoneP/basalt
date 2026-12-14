@@ -117,7 +117,7 @@ int decode(Context& context) {
                 return;
             }
             adapt_ev_live = false;
-            src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
+            src.ram().commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed

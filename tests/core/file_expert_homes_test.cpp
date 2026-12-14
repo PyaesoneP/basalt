@@ -73,72 +73,72 @@ int run() {
             const int32_t slot = cache.admit(l, e);
             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
         }
-    require(src.pin_cache_complement(cache, err, false, {}, -1, 0), err);
-    require(src.reserve_exchanges(4, err), err);
+    require(src.ram().pin_cache_complement(cache, err, false, {}, -1, 0), err);
+    require(src.ram().reserve_exchanges(4, err), err);
 
     // an adaptive swap lands: from here the exchange table stays allocated (the case a plain emptiness guard misses)
-    require(src.has_resident(0, 60) && !src.has_resident(0, 0), "start state");
+    require(src.ram().has_resident(0, 60) && !src.ram().has_resident(0, 0), "start state");
     std::vector<uint8_t> out_blob(src.blob(0, 0), src.blob(0, 0) + blob);
-    std::copy(out_blob.begin(), out_blob.end(), src.exchange_buffer(0));
-    require(src.stage_exchange(0, 60, 0, 0), "stage_exchange");
-    require(src.exchanges_staged() && src.commit_exchanges() == 1, "commit_exchanges");
-    require(src.has_resident(0, 0) && !src.has_resident(0, 60), "the swap moved the place");
+    std::copy(out_blob.begin(), out_blob.end(), src.ram().exchange_buffer(0));
+    require(src.ram().stage_exchange(0, 60, 0, 0), "stage_exchange");
+    require(src.ram().exchanges_staged() && src.ram().commit_exchanges() == 1, "commit_exchanges");
+    require(src.ram().has_resident(0, 0) && !src.ram().has_resident(0, 60), "the swap moved the place");
 
     // homes for the cache's experts the copy does not hold (a shrink giving them back)
     std::vector<std::pair<int32_t, int32_t>> give;
     for (int32_t l = 0; l < layers; ++l)
         for (int32_t e = 0; e < held; ++e)
-            if (!src.has_resident(l, e)) give.emplace_back(l, e);
+            if (!src.ram().has_resident(l, e)) give.emplace_back(l, e);
     require(give.size() == (size_t) (layers * held - 1), "give list");
     std::vector<uint8_t*> dst;
-    require(src.homes_take(give, err, dst), "homes_take: " + err);
+    require(src.ram().homes_take(give, err, dst), "homes_take: " + err);
     for (size_t k = 0; k < give.size(); ++k) std::copy(src.blob(give[k].first, give[k].second),
                                                       src.blob(give[k].first, give[k].second) + blob, dst[k]);
     // (blob() reads the file for these: no copy exists yet)
-    src.homes_commit();
-    require(src.has_resident(1, 3) && src.equals_file(1, 3, src.blob(1, 3)), "a homed expert reads its file bytes");
-    uint64_t homed = src.homes_bytes();
+    src.ram().homes_commit();
+    require(src.ram().has_resident(1, 3) && src.equals_file(1, 3, src.blob(1, 3)), "a homed expert reads its file bytes");
+    uint64_t homed = src.ram().homes_bytes();
     require(homed >= (uint64_t) give.size() * blob && homed > (192ull << 20), "several regions were taken");
 
     // every expert but each 20th goes back into a slot: the regions with a survivor stay, an empty one is returned
     std::vector<std::pair<int32_t, int32_t>> keep;
     for (size_t k = 0; k < give.size(); ++k) {
         if (k % 20 == 0) keep.push_back(give[k]);
-        else require(src.home_release(give[k].first, give[k].second), "home_release");
+        else require(src.ram().home_release(give[k].first, give[k].second), "home_release");
     }
-    const uint64_t returned = src.homes_reclaim();
-    require(returned > 0 && src.homes_bytes() + returned == homed, "a region with no expert was not returned");
+    const uint64_t returned = src.ram().homes_reclaim();
+    require(returned > 0 && src.ram().homes_bytes() + returned == homed, "a region with no expert was not returned");
     homed -= returned;
-    require(src.homes_bytes() > (96ull << 20), "regions with a survivor were freed");
+    require(src.ram().homes_bytes() > (96ull << 20), "regions with a survivor were freed");
 
     // an exchange in flight: no new take, no compaction
-    std::copy(out_blob.begin(), out_blob.end(), src.exchange_buffer(1));
-    require(src.stage_exchange(0, 61, 60, 1), "second stage_exchange");
+    std::copy(out_blob.begin(), out_blob.end(), src.ram().exchange_buffer(1));
+    require(src.ram().stage_exchange(0, 61, 60, 1), "second stage_exchange");
     std::vector<uint8_t*> none;
-    require(!src.homes_take({{0, 62}}, err, none) && err.find("in flight") != std::string::npos, "take with a swap staged");
-    require(src.homes_compact() == 0 && src.homes_bytes() == homed, "compaction with a swap staged");
-    require(src.commit_exchanges() == 1, "second commit_exchanges");
+    require(!src.ram().homes_take({{0, 62}}, err, none) && err.find("in flight") != std::string::npos, "take with a swap staged");
+    require(src.ram().homes_compact() == 0 && src.ram().homes_bytes() == homed, "compaction with a swap staged");
+    require(src.ram().commit_exchanges() == 1, "second commit_exchanges");
 
     // the exchange table is allocated and stays so: compaction still runs and frees the sparse regions
-    const uint64_t freed = src.homes_compact();
-    require(freed > 0 && freed + src.homes_bytes() == homed, "compaction did not report the net bytes freed");
-    require(src.homes_bytes() == keep.size() * blob, "compaction after an adaptive swap kept more than the survivors");
+    const uint64_t freed = src.ram().homes_compact();
+    require(freed > 0 && freed + src.ram().homes_bytes() == homed, "compaction did not report the net bytes freed");
+    require(src.ram().homes_bytes() == keep.size() * blob, "compaction after an adaptive swap kept more than the survivors");
     for (const auto& [l, e] : keep)
-        require(src.has_resident(l, e) && src.equals_file(l, e, src.blob(l, e)), "a survivor lost its bytes");
+        require(src.ram().has_resident(l, e) && src.equals_file(l, e, src.blob(l, e)), "a survivor lost its bytes");
     for (size_t k = 0; k < give.size(); ++k)
-        if (k % 20 != 0) require(!src.has_resident(give[k].first, give[k].second), "a released expert still has a place");
-    require(src.homes_compact() == 0, "dense homes reported a second saving");
+        if (k % 20 != 0) require(!src.ram().has_resident(give[k].first, give[k].second), "a released expert still has a place");
+    require(src.ram().homes_compact() == 0, "dense homes reported a second saving");
 
     // the RAM reserve counts against the budget
-    src.set_homes_reserve(~0ull >> 1);
-    const uint64_t kept_bytes = src.homes_bytes();
-    require(!src.homes_take({{0, 2}}, err, none) && !err.empty() && src.homes_bytes() == kept_bytes,
+    src.ram().set_homes_reserve(~0ull >> 1);
+    const uint64_t kept_bytes = src.ram().homes_bytes();
+    require(!src.ram().homes_take({{0, 2}}, err, none) && !err.empty() && src.ram().homes_bytes() == kept_bytes,
             "a take that leaves less than the reserve free was accepted");
-    src.set_homes_reserve(0);
-    const uint64_t before = src.homes_bytes();
-    require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
-    src.homes_abort();
-    require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+    src.ram().set_homes_reserve(0);
+    const uint64_t before = src.ram().homes_bytes();
+    require(src.ram().homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
+    src.ram().homes_abort();
+    require(src.ram().homes_bytes() == before && !src.ram().has_resident(0, 2), "an aborted take left a region or a place");
     return 0;
 }
 

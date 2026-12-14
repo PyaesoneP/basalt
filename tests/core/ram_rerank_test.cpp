@@ -129,23 +129,23 @@ int swap() {
     std::vector<std::pair<int32_t, int32_t>> rank;
     for (int32_t e = kHeld; e < kExperts; ++e)
         for (int32_t l = 0; l < kLayers; ++l) rank.emplace_back(l, e);
-    require(src.pin_cache_complement(cache, err, false, {}, -1, 0, 20 * kBlob, &rank), "copy: " + err);
+    require(src.ram().pin_cache_complement(cache, err, false, {}, -1, 0, 20 * kBlob, &rank), "copy: " + err);
     require(src.app_cache_on(), "the application cache is on");
     int32_t out = -1, in = -1;
     for (int32_t e = kHeld; e < kExperts; ++e) {
-        if (src.has_resident(0, e) && out < 0) out = e;
-        if (!src.has_resident(0, e)) in = e;   // the last expert outside the copy
+        if (src.ram().has_resident(0, e) && out < 0) out = e;
+        if (!src.ram().has_resident(0, e)) in = e;   // the last expert outside the copy
     }
     require(out >= 0 && in >= 0, "the copy holds some of layer 0's experts and not others");
 
     // refusals: `in` not in the cache yet; `out` not in the copy; `in` already in the copy
-    require(src.rerank_swap(0, in, out) == 0 && src.has_resident(0, out) && !src.has_resident(0, in), "a move of an uncached expert");
+    require(src.rerank_swap(0, in, out) == 0 && src.ram().has_resident(0, out) && !src.ram().has_resident(0, in), "a move of an uncached expert");
     batch(src, 0, {in});
-    require(src.in_ram(0, in) && !src.has_resident(0, in), "a batch leaves the expert whole in the cache");
+    require(src.in_ram(0, in) && !src.ram().has_resident(0, in), "a batch leaves the expert whole in the cache");
     require(src.rerank_swap(0, in, in) == 0 && src.rerank_swap(0, out, in) == 0, "a move onto an expert outside the copy");
     const uint8_t* before = src.resident_blob(0, out);
     require(src.rerank_swap(0, in, out) == kBlob, "the move copies one blob");
-    require(src.has_resident(0, in) && !src.has_resident(0, out) && src.resident_blob(0, in) == before,
+    require(src.ram().has_resident(0, in) && !src.ram().has_resident(0, out) && src.resident_blob(0, in) == before,
             "the moved expert takes the other's place");
     require(is_file(src, 0, in, src.resident_blob(0, in)) && src.warm_blob(0, in) == src.resident_blob(0, in),
             "the moved expert's bytes in the copy are the file's");
@@ -162,7 +162,7 @@ int swap() {
         if (round % 50 == 49) {   // another move, of whichever cached expert and resident one the layer has now
             int32_t i2 = -1, o2 = -1;
             for (int32_t e = kHeld; e < kExperts; ++e) {
-                if (src.has_resident(l, e)) o2 = e;
+                if (src.ram().has_resident(l, e)) o2 = e;
                 else if (src.in_ram(l, e)) i2 = e;
             }
             if (i2 >= 0 && o2 >= 0) {

@@ -148,7 +148,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
         if (apply_thr.joinable()) apply_thr.join();
         if (copy_live && copy_done) {   // the RAM copies are done: their bookkeeping, between windows
             basalt::core::decode_events().tag(1u << 3);
-            runtime_.src.commit_exchanges();
+            runtime_.src.ram().commit_exchanges();
             copy_live = false;
         }
         ++adapt_age;
@@ -159,7 +159,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
         if (runtime_.kv_floor > 0 && p + T + 64 > basalt::core::session_kv_cells(*runtime_.rsp)) {
             if (adapt_thr.joinable()) adapt_thr.join();
-            if (copy_live) { runtime_.src.commit_exchanges(); copy_live = false; }   // as at the request's end
+            if (copy_live) { runtime_.src.ram().commit_exchanges(); copy_live = false; }   // as at the request's end
             if (!runtime_.kv_fit(*runtime_.rsp, p + runtime_.kKvGrowCells, runtime_.err, true, p + runtime_.kKvWindowCells)) {
                 if (runtime_.kv_short) {
                     kv_stop = runtime_.err;
@@ -223,7 +223,7 @@ inline void QfnRequest::tier_before(int T, int e0, bool from_sfx) {
         adapt_ok = true;
         do_adapt = !runtime_.drive.d.usage.empty() && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
                               (runtime_.adapt_fast ? runtime_.xq_stage == 0
-                                          : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged()));
+                                          : (runtime_.pending.empty() && !copy_live && !runtime_.src.ram().exchanges_staged()));
     adapt_early = false;
     adapt_go.store(0, std::memory_order_relaxed);   // 1 go, 2 dropped (the window failed)
     (void) e0;
@@ -252,7 +252,7 @@ inline void QfnRequest::tier_after_commit() {
                         std::string perr;
                         if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
                     }
-                    if (copies) copy_done = !runtime_.src.exchanges_staged() || runtime_.src.copy_exchanges(8ull << 20);
+                    if (copies) copy_done = !runtime_.src.ram().exchanges_staged() || runtime_.src.ram().copy_exchanges(8ull << 20);
                 });
             }
         }
@@ -475,7 +475,7 @@ inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_p
 
 void QfnRequest::decode_end() {
     if (apply_thr.joinable()) apply_thr.join();
-    if (copy_live) runtime_.src.commit_exchanges();   // swaps applied early: the rest of their copies
+    if (copy_live) runtime_.src.ram().commit_exchanges();   // swaps applied early: the rest of their copies
     copy_live = false;
 }
 
