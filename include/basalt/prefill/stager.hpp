@@ -11,6 +11,7 @@
 #pragma once
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/expert_readers.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"

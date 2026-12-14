@@ -45,6 +45,8 @@ namespace basalt::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
 class LoadPlan;
+struct RoleReaders;   // the reader threads (expert_readers.hpp)
+struct AheadReaders;
 
 /// The files the experts come from: the blobs, and (for the shared arena's fingerprint) the index and layout they
 /// were converted with.
@@ -75,11 +77,6 @@ struct FilePiece {
     /// Not const: a reader that fails a read through the descriptor demotes it here, once, for every piece.
     std::atomic<int>* direct_live = nullptr;
 };
-
-/// Reads the pieces of one blob (`n` ranges of one file) into `dst`.  The pieces are read as one span of the file: one
-/// unbuffered read where `direct` is open, through a per-thread aligned buffer, and each piece is copied from it.  A
-/// span the read cannot complete is copied from the mapping instead, and the call returns false.
-bool read_file_pieces(const FilePiece* parts, int n, uint8_t* dst);
 
 /// Where one routed expert's bytes come from.
 ///
@@ -447,7 +444,6 @@ private:
     // ---- read-ahead (read_ahead): a predicted blob is read into its cache slot by the ahead readers; `ahead_left_`
     // is the slot's chunks still being read (a slot with any is never claimed), `ahead` marks a slot no batch has
     // asked for yet.  A batch that meets a slot still being read waits for it (ahead_slot_ maps its blob index).
-    struct AheadReaders;
     std::unique_ptr<AheadReaders> ahead_readers_;
     std::atomic<int> demand_busy_{0};   ///< needed reads in flight (RoleReaders), which the read-ahead yields to
     std::recursive_mutex direct_mu_;   ///< the cache's map, LRU and counters: a read_ahead() runs on another thread
@@ -489,7 +485,6 @@ private:
     /// The slot for (layer, expert)'s blob, its bookkeeping done; `fill` is set when its bytes must still be read.
     StageSlot* stage_claim(int64_t layer, int64_t expert, bool& fill);
     /// The threads that read a layer's staged roles side by side (layer_blobs_start()); started at the first batch.
-    struct RoleReaders;
     std::unique_ptr<RoleReaders> role_readers_;
     // ---- EXL3 packs (expert layout v8): the experts stay in the checkpoint's safetensors files, read in place.
     // Maps every file the layout's index names; a blob is then its three roles' ranges, one after another, and

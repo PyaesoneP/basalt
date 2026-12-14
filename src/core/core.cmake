@@ -9,6 +9,6 @@ target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_runtime_target})
 
 # the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card)
-add_library(tiers STATIC src/core/expert_source.cpp src/core/arena_expert_source.cpp src/core/expert_tier_plans.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/arena_expert_source.cpp src/core/expert_tier_plans.cpp src/core/expert_readers.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
