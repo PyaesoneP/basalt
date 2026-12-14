@@ -1509,9 +1509,9 @@ class RestartRaces(unittest.TestCase):
         self.assertGreater(seen[1][0], len(ids))
 
     def test_reply_key_reaches_the_engine_line(self):
-        from serve.engine.process import ProcessEngine
-        self.assertIn(" reply=37", ProcessEngine.sampling_keys({REPLY_KEY: 37}))
-        self.assertNotIn("reply=", ProcessEngine.sampling_keys({}))
+        from serve.engine.protocol import sampling_keys
+        self.assertIn(" reply=37", sampling_keys({REPLY_KEY: 37}))
+        self.assertNotIn("reply=", sampling_keys({}))
 
 
 class ConcurrencyLifecycleResources(unittest.TestCase):
@@ -1661,7 +1661,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
 
     def test_pump_lines_closes_stream_on_eof_and_error(self):
         import io
-        from serve.engine.process import pump_lines
+        from serve.engine.lines import pump_lines
 
         s1 = io.StringIO("a\nb\n")
         seen = []

@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.mock import MockEngine
-from serve.engine.process import ProcessEngine, conversation_facts
+from serve.engine.lines import conversation_facts
+from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service

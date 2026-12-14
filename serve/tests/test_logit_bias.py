@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.engine.protocol import sampling_keys  # noqa: E402
 from serve.api.logit_bias import REQUEST_KEY, checked, engine_key, normalize  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
@@ -45,9 +46,9 @@ class Parsing(unittest.TestCase):
         self.assertEqual(engine_key({}), "")
         self.assertEqual(engine_key(None), "")
         self.assertEqual(engine_key({"7": -100.0}), "")           # a body's own string keys are never forwarded
-        self.assertEqual(ProcessEngine.sampling_keys({REQUEST_KEY: {7: -100.0, 3: 100.0}, "temperature": 0.5}),
+        self.assertEqual(sampling_keys({REQUEST_KEY: {7: -100.0, 3: 100.0}, "temperature": 0.5}),
                          " temperature=0.5 logit_bias=3:100,7:-100")
-        self.assertEqual(ProcessEngine.sampling_keys({"logit_bias": {"7": -100}}), "")
+        self.assertEqual(sampling_keys({"logit_bias": {"7": -100}}), "")
 
     def test_engine_support(self):
         req = {"logit_bias": {"5": 1}}
@@ -117,7 +118,7 @@ class Http(unittest.TestCase):
         self.assertEqual(self.post("/v1/responses", input="hi", **body)[0], 200)
         self.assertTrue(self.engine.requests)
         for _, sampling in self.engine.requests:
-            self.assertNotIn("logit_bias", ProcessEngine.sampling_keys(sampling))
+            self.assertNotIn("logit_bias", sampling_keys(sampling))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,8 @@ from unittest import mock
 
 from serve.engine import process
 from serve.engine.errors import EngineError, split_err
-from serve.engine.process import ProcessEngine, request_err
+from serve.engine.process import ProcessEngine
+from serve.engine.protocol import request_err
 from serve.prompt import PromptText
 from serve.util.text import ByteTokenizer
 

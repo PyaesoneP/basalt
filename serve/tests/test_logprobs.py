@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 import urllib.request
 
+from serve.engine.protocol import sampling_keys  # noqa: E402
 from serve.api import logprobs
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.openai import openai_chunks, openai_collect
@@ -35,10 +36,10 @@ class Check(unittest.TestCase):
     def test_gen_line(self):
         from serve.engine.process import ProcessEngine
         base = {"temperature": 0.7, "top_p": 0.9, "seed": 3}
-        self.assertNotIn("logprobs", ProcessEngine.sampling_keys(base))                       # unasked: the line as before
-        self.assertNotIn("logprobs", ProcessEngine.sampling_keys({**base, logprobs.REQUEST_KEY: None}))
-        self.assertEqual(ProcessEngine.sampling_keys({**base, logprobs.REQUEST_KEY: 4}),
-                         ProcessEngine.sampling_keys(base) + " logprobs=4")
+        self.assertNotIn("logprobs", sampling_keys(base))                       # unasked: the line as before
+        self.assertNotIn("logprobs", sampling_keys({**base, logprobs.REQUEST_KEY: None}))
+        self.assertEqual(sampling_keys({**base, logprobs.REQUEST_KEY: 4}),
+                         sampling_keys(base) + " logprobs=4")
 
     def test_line_and_token(self):
         parsed = logprobs.parse_line("7 -0.5 7:-0.5 9:-1.25".split())

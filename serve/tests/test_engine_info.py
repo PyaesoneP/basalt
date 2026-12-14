@@ -13,7 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.engine.process import ProcessEngine, info_facts
+from serve.engine.lines import info_facts
+from serve.engine.process import ProcessEngine
 
 FAKE = r'''
 import sys
