@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from serve.service_stats import rate_of  # noqa: E402
 from serve.util import telemetry
 from serve.frontend import ChatTemplate
 from serve.util.logbuf import LogBuffer
@@ -635,7 +636,7 @@ class LiveRate(unittest.TestCase):
             n += 1
             rate.append((now - 2 + (i + 1) / 150, n))
         s = {"busy": True, "first_token": now - 10, "generated": n}
-        self.assertAlmostEqual(Service._rate_of(s, list(rate)), 150, delta=10)
+        self.assertAlmostEqual(rate_of(s, list(rate), time.time()), 150, delta=10)
 
 
 if __name__ == "__main__":
