@@ -94,7 +94,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 | Peer's driver | `include/basalt/model/peer_hooks.hpp` |
 | Split's driver | `include/basalt/model/split_hooks.hpp`, `src/model/split_hooks.cpp` |
 | Transfers: peer access for every pair, device-to-device or host-staged copies, link probes | `include/basalt/core/card_link.hpp` |
-| Prompt stages and peer expert storage | `core/prompt_stage.hpp`, `core/peer_experts.hpp`, `core/expert_tier.cpp` |
+| Prompt stages and peer expert storage | `core/prompt_stage.hpp`, `core/peer_experts.hpp`, `src/core/peer_experts.cpp`, `src/core/prompt_stage.cpp` |
 | The conformance check | `tools/gpu_identity.py` |
 
 The flow is the same for every model: parse and narrow the cards; check `gpu_modes()` (an unsupported mode, or more cards than the

@@ -13,10 +13,8 @@ A model lives in `src/models/<arch>/` and `include/basalt/models/<arch>/`. Share
   (`core/checkpoint_transfer.hpp`) and never reads the model's memory itself.
   A model whose caches hold state that only moves forward - a recurrent state, a conv history - has to restart that state when a read
   starts at `pos == 0`: the engine keeps one session per slot across conversations, and a model that keeps no checkpoints gets no other
-  signal that a conversation begins (there is no reset hook on `ModelSession`, and the two calls that could bring a parked conversation
-  back - `running_state` and `save_cells` - are the ones such a model declines; serve reads a declined restore as its cue to drop the
-  resume and read the prompt from the start, `restore_image` in `serve/session_engine.cpp`, so `pos == 0` really is where a fresh
-  conversation arrives). Skipping it does not corrupt one conversation, only every later one in that slot, so it is a
+  signal that a conversation begins (there is no reset hook on `ModelSession`; a model with its own serving restores conversations
+  through its `Request` overrides, such as `restore_image`, in `src/program/serve/request_restore.cpp`'s order). Skipping it does not corrupt one conversation, only every later one in that slot, so it is a
   perplexity number and not a crash.
   Not every forward-only buffer needs it, only the ones a read takes before it writes, so ask that of each in turn: a cache written at
   every position a window reaches cannot serve a stale row, and neither can a handoff keyed by absolute position that every window
