@@ -17,6 +17,7 @@
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_file_map.hpp"
+#include "basalt/core/expert_slots.hpp"
 #include "basalt/core/file_piece.hpp"
 #include "basalt/core/expert_tier_plans.hpp"
 #include "basalt/core/hit_hook.hpp"
@@ -47,8 +48,6 @@ namespace basalt::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
 class LoadPlan;
-struct RoleReaders;   // the reader threads (expert_readers.hpp)
-struct AheadReaders;
 
 /// The files the experts come from: the blobs, and (for the shared arena's fingerprint) the index and layout they
 /// were converted with.
@@ -322,7 +321,7 @@ public:
     /// is not whole in the cache.
     uint64_t rerank_swap(int64_t layer, int64_t in, int64_t out);
     /// Whether the application cache is on (--direct-cache-gib): the re-rank's moves come out of it.
-    bool app_cache_on() const { return direct_on(); }
+    bool app_cache_on() const { return cache_.on(); }
     /// A place `spare_take` gave, unused.
     void spare_return(int64_t layer, uint64_t off);
     /// After loading, before any reader runs: keeps more experts in RAM, in a second region placed after the first
@@ -355,9 +354,9 @@ public:
     /// The application expert cache's RAM (--direct-cache-gib), before open(); 0: none.
     /// `lend_bytes` more of it are a page-locked segment that `lend` hands out whole (the layer-major prompt rows):
     /// cache places between prompts.
-    void set_direct_cache(uint64_t bytes, uint64_t lend_bytes = 0) { direct_want_ = bytes; lend_want_ = lend_bytes; }
+    void set_direct_cache(uint64_t bytes, uint64_t lend_bytes = 0) { cache_.want(bytes, lend_bytes); }
     void* lend(uint64_t bytes) override;
-    uint64_t lend_bytes() const { return lend_bytes_; }   ///< the lendable segment's size (0: none)
+    uint64_t lend_bytes() const { return cache_.lend_bytes(); }   ///< the lendable segment's size (0: none)
     bool in_ram(int64_t layer, int64_t expert) override;
     void return_lent() override;
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
@@ -403,65 +402,15 @@ private:
     mutable std::once_flag advise_once_;
     /// The blobs not held in RAM are read as file pieces into the application cache or the staging slots (EXL3, or a
     /// mapped pack with the cache on), not touched in the mapping.
-    bool reads_pieces() const { return map_.in_place() || (map_.base() != nullptr && map_.plain_direct() >= 0 && direct_on()); }
-    /// The EXL3 blobs are assembled into a pool of blob-sized slots: `blob()` returns the slot that holds the (layer,
-    /// expert) blob.  A slot is reused only once `kStageAge` generations have passed since its blob was last asked for
-    /// (a generation is a change of layer between two calls), so a pointer holds through the layer it was asked for and
-    /// the next two.  A caller that keeps a layer's pointers uses them within that window (the CPU jobs of a layer end
-    /// at its combine); a batch that spans layers reads the file ranges (file_pieces) instead.
-    struct StageSlot { uint8_t* data = nullptr; int64_t key = -1; uint64_t gen = 0; int prev = -1, next = -1; int cls = 0; bool ahead = false; };
-    // ---- the application cache (BASALT_DIRECT_CACHE_GIB): one arena cut into a region per blob size (a slot holds one
-    // blob of its size, so no layer pays for the largest one), an LRU list per region (head: newest), misses read
-    // unbuffered.  direct_claim picks the oldest slot of the layer's region no blob is needed from any more.
-    uint8_t* direct_arena_ = nullptr;
-    std::vector<StageSlot> direct_slots_;
-    std::unordered_map<int64_t, size_t> direct_of_;
-    int64_t direct_layer_ = -1;
-    uint64_t direct_gen_ = 0;
-    StageSlot* direct_claim(int64_t layer, int64_t expert, bool& fill, bool count = true);
-    // ---- read-ahead (read_ahead): a predicted blob is read into its cache slot by the ahead readers; `ahead_left_`
-    // is the slot's chunks still being read (a slot with any is never claimed), `ahead` marks a slot no batch has
-    // asked for yet.  A batch that meets a slot still being read waits for it (ahead_slot_ maps its blob index).
-    std::unique_ptr<AheadReaders> ahead_readers_;
+    bool reads_pieces() const { return map_.in_place() || (map_.base() != nullptr && map_.plain_direct() >= 0 && cache_.on()); }
+    StagePool stage_;   ///< the staging slots of the blobs no cache holds
+    AppCache cache_;    ///< the application cache (--direct-cache-gib) and its read-ahead
+    /// A batch that meets a slot the read-ahead is still reading waits for it: per blob of the last batch, that slot, or -1.
+    std::vector<int> ahead_slot_;
     std::atomic<int> demand_busy_{0};   ///< needed reads in flight (RoleReaders), which the read-ahead yields to
-    std::recursive_mutex direct_mu_;   ///< the cache's map, LRU and counters: a read_ahead() runs on another thread
-    std::unique_ptr<std::atomic<int>[]> ahead_left_;
-    std::vector<int> ahead_slot_;   ///< per blob of the last batch: the cache slot a read-ahead is filling, or -1
-    uint64_t ahead_issued_ = 0, ahead_used_ = 0, ahead_late_ = 0, ahead_cancelled_ = 0, ahead_unused_ = 0;
-    static constexpr int kAheadReaders = 6;          ///< read-ahead threads: at most this many chunks in flight
-    static constexpr int kAheadBesideNeeded = 2;     ///< read-ahead chunks in flight while a needed read is
-    static constexpr uint64_t kAheadChunk = 512u << 10;   ///< a read-ahead chunk: a needed read waits behind no more
-    /// Drops the queued read-aheads no batch can use any more: those of layers up to `layer` that the batch's
-    /// `experts` do not name (a read already started is left to finish).
-    void ahead_cancel(int64_t layer, const int32_t* experts, int n);
-    std::vector<int> lru_head_, lru_tail_;    ///< per size class
-    std::vector<int> direct_class_;           ///< per layer: its size class
-    uint64_t direct_hits_ = 0, direct_misses_ = 0, direct_blob_hits_ = 0, direct_blob_reads_ = 0;
-    void lru_unlink(int i);
-    void lru_push_front(int i);
-    void lru_push_back(int i);
-    bool direct_on() const { return direct_arena_ != nullptr; }
-    void direct_init();
-    static constexpr uint64_t kStageAge = 3;
     /// The reader threads of layer_blobs_start().
     static constexpr int kRoleReaders = 8;
-    static constexpr int kDirectChunks = 3;   ///< unbuffered chunks one expert's span is read in
-    std::vector<StageSlot> stage_;
-    std::unordered_map<int64_t, size_t> stage_of_;   ///< (layer, expert) -> the slot holding its blob
-    int64_t stage_layer_ = -1;
-    uint64_t stage_gen_ = 0;                         ///< advances at each layer change of `blob()`
-    uint64_t stage_bytes_ = 0;                       ///< the largest blob
-    uint64_t direct_want_ = 0;                       ///< set_direct_cache
-    uint64_t lend_want_ = 0;                         ///< set_direct_cache: the lendable segment
-    uint8_t* lend_arena_ = nullptr;                  ///< that segment (page-locked), its slots from `lend_first_` on
-    uint64_t lend_bytes_ = 0;
-    size_t lend_first_ = 0;
-    bool lent_ = false;
-    std::vector<int> lent_slots_;                    ///< the segment's slots the lent bytes cover
-    bool lend_pinned_ = false;                       ///< page-locked at the first lend
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
-    /// The slot for (layer, expert)'s blob, its bookkeeping done; `fill` is set when its bytes must still be read.
-    StageSlot* stage_claim(int64_t layer, int64_t expert, bool& fill);
     /// The threads that read a layer's staged roles side by side (layer_blobs_start()); started at the first batch.
     std::unique_ptr<RoleReaders> role_readers_;
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;

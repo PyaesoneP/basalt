@@ -55,49 +55,26 @@ bool available_memory_bytes(uint64_t& bytes) {
 
 FileExpertSource::FileExpertSource() = default;
 
-FileExpertSource::~FileExpertSource() { ahead_readers_.reset(); role_readers_.reset(); advise_worker_.reset(); close(); }
+FileExpertSource::~FileExpertSource() { cache_.stop_ahead(); role_readers_.reset(); advise_worker_.reset(); close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
-    if (!map_.open(experts, n_layers, n_expert, direct_want_ > 0, err)) { close(); return false; }
+    if (!map_.open(experts, n_layers, n_expert, cache_.wanted() > 0, err)) { close(); return false; }
     // the application cache: an EXL3 pack's blobs are always read as pieces, a mapped pack's when the cache is asked for
-    if (map_.in_place() || (direct_want_ > 0 && map_.fd() >= 0)) {
-        stage_bytes_ = std::max(stage_bytes_, map_.largest_blob());   // a staging slot holds any blob
-        direct_init();
+    if (map_.in_place() || (cache_.wanted() > 0 && map_.fd() >= 0)) {
+        stage_.hold(map_.largest_blob());   // a staging slot holds any blob
+        cache_.init(map_, stage_.blob_bytes());
     }
     return true;
 }
 
 void FileExpertSource::close() {
-    ahead_readers_.reset();   // its reads land in the cache's slots
-    ahead_left_.reset();
+    cache_.stop_ahead();   // its reads land in the cache's slots
     ahead_slot_.clear();
     if (role_readers_) role_readers_->finish();
     repin_join();
-    for (StageSlot& s : stage_)
-        if (s.data != nullptr) basalt::platform::free_aligned(s.data);
-    stage_.clear();
-    if (direct_arena_ != nullptr) basalt::platform::free_aligned(direct_arena_);
-    direct_arena_ = nullptr;
-    if (lend_arena_ != nullptr) {
-        if (lend_pinned_) (void) cudaHostUnregister(lend_arena_);
-        basalt::platform::free_aligned(lend_arena_);
-    }
-    lend_arena_ = nullptr;
-    lend_bytes_ = 0;
-    lend_first_ = 0;
-    lent_ = false;
-    lend_pinned_ = false;
-    direct_slots_.clear();
-    direct_of_.clear();
-    lru_head_.clear();
-    lru_tail_.clear();
-    direct_class_.clear();
-    direct_layer_ = -1;
-    direct_gen_ = 0;
-    stage_of_.clear();
-    stage_layer_ = -1;
-    stage_gen_ = 0;
+    stage_.close();
+    cache_.close();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
         else {
@@ -185,183 +162,26 @@ bool ExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int 
 }
 
 
-// The application cache: one arena of blob slots, and no OS file cache: the files' cached pages are dropped here and
-// every read of the slots is unbuffered.  A slot is the size of its layer's blob (rounded to a page), so a pack whose
-// layers have blobs of several sizes keeps a region per size, each with its own LRU, and no slot is padded to the
-// largest blob; every layer gets the same number of slots.
-void FileExpertSource::direct_init() {
-    const uint64_t want = direct_want_;
-    if (want == 0 || stage_bytes_ == 0) return;
-    if (map_.unbuffered_refused()) {
-        basalt::log::warn("basalt", "--direct-cache-gib: the file system refuses unbuffered reads; cache off");
-        return;
-    }
-    std::vector<uint64_t> cls_bytes, cls_slots;
-    uint64_t k = 0;
-    if (!detail::make_direct_cache_plan(map_.layer_blob_bytes(), want, direct_class_, cls_bytes, cls_slots, k)) return;
-    uint64_t n = 0, total = 0;
-    for (size_t c = 0; c < cls_bytes.size(); ++c) {
-        n += cls_slots[c];
-        total += cls_slots[c] * cls_bytes[c];
-    }
-    if (n < 16) { direct_class_.clear(); return; }
-    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned((size_t) total, 2u << 20);
-    if (arena == nullptr) {
-        direct_class_.clear();
-        basalt::log::warn("basalt", "--direct-cache-gib: %.1f GiB of RAM is not available; cache off", (double) want / 1073741824.0);
-        return;
-    }
-    std::memset(arena, 0, (size_t) total);   // commits the pages now; the padding after the roles reads as zeros
-    // The lendable segment: the same classes in the same proportion; its slots follow the arena's.  It is page-locked
-    // at its first lend (so a prompt's copies stream to and from it), as the rows' own RAM was at the first long prompt:
-    // the VRAM the driver keeps for that is not there when the GPU's expert cache is sized, the same as before.
-    std::vector<uint64_t> seg_slots(cls_bytes.size(), 0);
-    if (lend_want_ > 0) {
-        std::vector<int> seg_class;
-        std::vector<uint64_t> seg_bytes, seg_n;
-        uint64_t seg_k = 0;
-        uint8_t* seg = nullptr;
-        if (detail::make_direct_cache_plan(map_.layer_blob_bytes(), lend_want_, seg_class, seg_bytes, seg_n, seg_k) &&
-            seg_bytes == cls_bytes)
-            seg = (uint8_t*) basalt::platform::alloc_aligned((size_t) lend_want_, 2u << 20);
-        if (seg != nullptr) std::memset(seg, 0, (size_t) lend_want_);
-        if (seg == nullptr) {
-            basalt::log::warn("basalt", "application expert cache: the %.2f GiB lendable segment is not available; the "
-                              "prompt rows get their own RAM", (double) lend_want_ / 1073741824.0);
-        } else {
-            lend_arena_ = seg;
-            lend_bytes_ = lend_want_;
-            seg_slots = seg_n;
-        }
-    }
-    uint64_t seg_total = 0;
-    for (const uint64_t x : seg_slots) seg_total += x;
-    direct_arena_ = arena;
-    lend_first_ = (size_t) n;
-    direct_slots_.assign((size_t) (n + seg_total), StageSlot{});
-    ahead_left_.reset(new std::atomic<int>[(size_t) (n + seg_total)]);
-    for (uint64_t j = 0; j < n + seg_total; ++j) ahead_left_[j].store(0, std::memory_order_relaxed);
-    lru_head_.assign(cls_bytes.size(), -1);
-    lru_tail_.assign(cls_bytes.size(), -1);
-    std::string sizes;
-    uint8_t* at = arena;
-    size_t i = 0;
-    for (size_t c = 0; c < cls_bytes.size(); ++c) {
-        for (uint64_t j = 0; j < cls_slots[c]; ++j, ++i) {
-            direct_slots_[i].data = at;
-            direct_slots_[i].cls = (int) c;
-            at += cls_bytes[c];
-            lru_push_front((int) i);
-        }
-        char b[64];
-        std::snprintf(b, sizeof b, "%s%llu of %.2f MiB", c == 0 ? "" : ", ", (unsigned long long) (cls_slots[c] + seg_slots[c]),
-                      (double) cls_bytes[c] / 1048576.0);
-        sizes += b;
-    }
-    at = lend_arena_;
-    for (size_t c = 0; c < cls_bytes.size(); ++c)
-        for (uint64_t j = 0; j < seg_slots[c]; ++j, ++i) {
-            direct_slots_[i].data = at;
-            direct_slots_[i].cls = (int) c;
-            at += cls_bytes[c];
-            lru_push_front((int) i);
-        }
-    direct_of_.reserve((size_t) (n + seg_total) * 2);
-    map_.drop_file_cache();
-    uint64_t seg_used = 0;
-    for (size_t c = 0; c < cls_bytes.size(); ++c) seg_used += seg_slots[c] * cls_bytes[c];
-    basalt::log::info("basalt generate", "application expert cache: %llu slots (%s; %llu per layer), %.2f GiB, unbuffered reads%s",
-                      (unsigned long long) (n + seg_total), sizes.c_str(), (unsigned long long) (k + (seg_total ? seg_total * k / n : 0)),
-                      (double) (total + seg_used) / 1073741824.0,
-                      lend_arena_ != nullptr ? (", " + std::to_string((unsigned long long) seg_total) +
-                                                " of them in RAM a long prompt borrows for its rows").c_str() : "");
-}
 
 // A layer-major prompt's rows: the segment's slots leave the LRU (no claim finds them) once no read lands in them, and
 // come back empty at the oldest end.
 void* FileExpertSource::lend(uint64_t bytes) {
-    if (lend_arena_ == nullptr || lent_ || bytes > lend_bytes_) return nullptr;
-    if (!lend_pinned_) {
-        if (cudaHostRegister(lend_arena_, (size_t) lend_bytes_, cudaHostRegisterPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            basalt::log::warn("basalt", "application expert cache: its %.2f GiB segment could not be page-locked; the "
-                              "prompt rows get their own RAM", (double) lend_bytes_ / 1073741824.0);
-            return nullptr;
-        }
-        lend_pinned_ = true;
-    }
+    if (!cache_.lend_ready(bytes)) return nullptr;
     if (role_readers_) role_readers_->finish();
-    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
-    // only the segment's slots that overlap the bytes lent are emptied; the others keep their blobs and stay in use
-    const uint8_t* lent_end = lend_arena_ + bytes;
-    lent_slots_.clear();
-    for (size_t i = lend_first_; i < direct_slots_.size(); ++i)
-        if (direct_slots_[i].data < lent_end) lent_slots_.push_back((int) i);
-    const auto lent_slot = [&](int sl) {
-        return (size_t) sl >= lend_first_ && direct_slots_[(size_t) sl].data < lent_end;
-    };
-    if (ahead_readers_) {
-        std::vector<int> freed;
-        ahead_readers_->cancel(lent_slot, freed);
-        for (const int i : lent_slots_) ahead_readers_->wait(i);   // a chunk already started
-    }
-    for (const int i : lent_slots_) {
-        StageSlot& v = direct_slots_[(size_t) i];
-        if (v.key >= 0) {
-            const auto old = direct_of_.find(v.key);
-            if (old != direct_of_.end() && old->second == i) direct_of_.erase(old);
-        }
-        v.key = -1;
-        v.ahead = false;
-        lru_unlink(i);
-    }
-    lent_ = true;
-    return lend_arena_;
+    return cache_.lend(bytes);
 }
 
 bool FileExpertSource::in_ram(int64_t layer, int64_t expert) {
     if (resident_blob(layer, expert) != nullptr) return true;
-    if (!direct_on()) return false;
-    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
-    const int64_t key = layer * map_.n_expert() + expert;
-    const auto held = direct_of_.find(key);
-    return held != direct_of_.end() && direct_slots_[held->second].key == key;
+    if (!cache_.on()) return false;
+    std::lock_guard<std::recursive_mutex> dl(cache_.mutex());
+    return cache_.find(layer * map_.n_expert() + expert) >= 0;
 }
 
-void FileExpertSource::return_lent() {
-    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
-    if (!lent_) return;
-    for (const int i : lent_slots_) lru_push_back(i);
-    lent_slots_.clear();
-    lent_ = false;
-}
+void FileExpertSource::return_lent() { cache_.return_lent(); }
 
-void FileExpertSource::lru_push_back(int i) {
-    StageSlot& s = direct_slots_[(size_t) i];
-    int& tail = lru_tail_[(size_t) s.cls];
-    s.next = -1;
-    s.prev = tail;
-    if (tail >= 0) direct_slots_[(size_t) tail].next = i;
-    tail = i;
-    if (lru_head_[(size_t) s.cls] < 0) lru_head_[(size_t) s.cls] = i;
-}
 
-void FileExpertSource::lru_unlink(int i) {
-    StageSlot& s = direct_slots_[(size_t) i];
-    if (s.prev >= 0) direct_slots_[(size_t) s.prev].next = s.next; else lru_head_[(size_t) s.cls] = s.next;
-    if (s.next >= 0) direct_slots_[(size_t) s.next].prev = s.prev; else lru_tail_[(size_t) s.cls] = s.prev;
-    s.prev = s.next = -1;
-}
 
-void FileExpertSource::lru_push_front(int i) {
-    StageSlot& s = direct_slots_[(size_t) i];
-    int& head = lru_head_[(size_t) s.cls];
-    s.prev = -1;
-    s.next = head;
-    if (head >= 0) direct_slots_[(size_t) head].prev = i;
-    head = i;
-    if (lru_tail_[(size_t) s.cls] < 0) lru_tail_[(size_t) s.cls] = i;
-}
 
 
 
@@ -383,111 +203,34 @@ int FileExpertSource::file_pieces(int64_t layer, int64_t expert, FilePiece (&out
 }
 
 
-FileExpertSource::StageSlot* FileExpertSource::stage_claim(int64_t layer, int64_t expert, bool& fill) {
-    fill = false;
-    if (layer != stage_layer_) {
-        stage_layer_ = layer;
-        ++stage_gen_;
-    }
-    const int64_t key = layer * map_.n_expert() + expert;
-    const auto held = stage_of_.find(key);
-    if (held != stage_of_.end() && stage_[held->second].key == key) {   // still staged: the same bytes, no read
-        stage_[held->second].gen = stage_gen_;
-        return &stage_[held->second];
-    }
-    // the slot to fill: the one asked for longest ago among those no blob is needed from any more, else a new one
-    size_t pick = stage_.size();
-    for (size_t i = 0; i < stage_.size(); ++i)
-        if (stage_[i].gen + kStageAge <= stage_gen_ && (pick == stage_.size() || stage_[i].gen < stage_[pick].gen)) pick = i;
-    if (pick == stage_.size()) {
-        StageSlot fresh;
-        fresh.data = (uint8_t*) basalt::platform::alloc_aligned((size_t) stage_bytes_, 4096);
-        if (fresh.data == nullptr) return nullptr;
-        std::memset(fresh.data, 0, (size_t) stage_bytes_);   // the padding after the roles reads as zeros
-        stage_.push_back(fresh);
-    }
-    StageSlot& s = stage_[pick];
-    if (s.key >= 0) {
-        const auto old = stage_of_.find(s.key);
-        if (old != stage_of_.end() && old->second == pick) stage_of_.erase(old);
-    }
-    s.key = key;
-    s.gen = stage_gen_;
-    stage_of_[key] = pick;
-    fill = true;
-    return &s;
-}
 
-// The application cache's claim: a hit moves the slot to the front of the LRU; a miss takes the oldest slot no blob of
-// the last kStageAge layers is read from.  A generation is a change of layer between two needed claims (`count`): a
-// read-ahead's claim for a later layer does not age the slots a layer in flight reads.
-FileExpertSource::StageSlot* FileExpertSource::direct_claim(int64_t layer, int64_t expert, bool& fill, bool count) {
-    fill = false;
-    if (count && layer != direct_layer_) {
-        direct_layer_ = layer;
-        ++direct_gen_;
-    }
-    const int64_t key = layer * map_.n_expert() + expert;
-    const auto held = direct_of_.find(key);
-    if (held != direct_of_.end() && direct_slots_[held->second].key == key) {
-        StageSlot& h = direct_slots_[held->second];
-        h.gen = direct_gen_;
-        if (count) ++direct_hits_;
-        lru_unlink((int) held->second);
-        lru_push_front((int) held->second);
-        return &h;
-    }
-    int pick = lru_tail_[(size_t) direct_class_[(size_t) layer]];
-    while (pick >= 0 && ((direct_slots_[(size_t) pick].key >= 0 && direct_slots_[(size_t) pick].gen + kStageAge > direct_gen_) ||
-                         ahead_left_[(size_t) pick].load(std::memory_order_acquire) != 0))
-        pick = direct_slots_[(size_t) pick].prev;   // a fresh slot (no key) is free at any generation; a slot being read is not
-    if (pick < 0) return nullptr;
-    StageSlot& v = direct_slots_[(size_t) pick];
-    if (v.ahead) ++ahead_unused_;   // read ahead and never asked for
-    v.ahead = false;
-    if (v.key >= 0) {
-        const auto old = direct_of_.find(v.key);
-        if (old != direct_of_.end() && old->second == (size_t) pick) direct_of_.erase(old);
-    }
-    v.key = key;
-    v.gen = direct_gen_;
-    direct_of_[key] = (size_t) pick;
-    lru_unlink(pick);
-    lru_push_front(pick);
-    if (count) ++direct_misses_;
-    fill = true;
-    return &v;
-}
 
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     if (role_readers_) role_readers_->finish();   // a slot of the last batch is whole when blob() returns it
-    std::unique_lock<std::recursive_mutex> dl(direct_mu_, std::defer_lock);
-    if (direct_on()) {   // the application cache holds it: no read
+    const int64_t key = layer * map_.n_expert() + expert;
+    std::unique_lock<std::recursive_mutex> dl(cache_.mutex(), std::defer_lock);
+    if (cache_.on()) {   // the application cache holds it: no read
         dl.lock();
-        const int64_t key = layer * map_.n_expert() + expert;
-        const auto h = direct_of_.find(key);
-        if (h != direct_of_.end() && direct_slots_[h->second].key == key) {
-            ++direct_blob_hits_;
-            if (ahead_readers_) ahead_readers_->wait((int) h->second);
-            return direct_slots_[h->second].data;
+        if (const int h = cache_.find(key); h >= 0) {
+            ++cache_.stats.blob_hits;
+            if (AheadReaders* a = cache_.ahead()) a->wait(h);
+            return cache_.slot(h).data;
         }
-        ++direct_blob_reads_;
+        ++cache_.stats.blob_reads;
     }
     bool fill = false;
-    StageSlot* s = stage_claim(layer, expert, fill);
+    StageSlot* s = stage_.claim(layer, key, fill);
     if (s == nullptr) return nullptr;
     if (fill) {
         FilePiece dp[3];
-        if (direct_on() && map_.pieces(layer, expert, dp) == 3 && dp[0].direct >= 0 && dp[0].fd == dp[1].fd && dp[1].fd == dp[2].fd) {
+        if (cache_.on() && map_.pieces(layer, expert, dp) == 3 && direct_span(dp)) {
             // one unbuffered read of the span, the roles copied into blob order (no mapped pages, no OS file cache)
             if (!read_file_pieces(dp, 3, s->data)) {
-                stage_of_.erase(s->key);
-                s->key = -1;
+                stage_.forget(s);
                 return nullptr;
             }
         } else if (!map_.copy_from_files(layer, expert, s->data)) {
-            stage_of_.erase(s->key);
-            s->key = -1;
+            stage_.forget(s);
             return nullptr;
         }
         file_read_bytes_.fetch_add(map_.layer_blob_bytes()[(size_t) layer], std::memory_order_relaxed);
@@ -497,7 +240,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
 
 bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, int n, const uint8_t** out,
                                          bool* pending) {
-    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
+    std::lock_guard<std::recursive_mutex> dl(cache_.mutex());
     if (role_readers_) role_readers_->finish();   // the last batch's slots may be reused below
     if (!reads_pieces() || layer < 0 || layer >= map_.n_layers())
         return ExpertSource::layer_blobs_start(layer, experts, n, out, pending);
@@ -508,7 +251,9 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
     auto& batch = role_readers_->batch;
     role_readers_->left_of.assign((size_t) n, 0);
     ahead_slot_.assign((size_t) n, -1);
-    if (ahead_readers_) ahead_cancel(layer, experts, n);
+    AheadReaders* ahead = cache_.ahead();
+    if (ahead) cache_.ahead_cancel(layer, experts, n, map_.n_expert());
+    AppCacheStats& st = cache_.stats;
     bool ok = true;
     for (int i = 0; i < n; ++i) {
         out[i] = nullptr;
@@ -526,48 +271,45 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
             ++reads_;
             continue;
         }
+        const int64_t key = layer * map_.n_expert() + e;
         bool fill = false;
-        StageSlot* s = direct_on() ? direct_claim(layer, e, fill) : stage_claim(layer, e, fill);
+        StageSlot* s = cache_.on() ? cache_.claim(layer, key, fill) : stage_.claim(layer, key, fill);
         FilePiece p[3];
         if (s != nullptr && fill && map_.pieces(layer, e, p) != 3) {
-            (direct_on() ? direct_of_ : stage_of_).erase(s->key);
-            s->key = -1;
+            if (cache_.on()) cache_.forget(s);
+            else stage_.forget(s);
             s = nullptr;
         }
         if (s == nullptr) {
             ok = false;
             continue;
         }
-        if (!fill && direct_on()) {   // in the cache: maybe read ahead, maybe still being read
-            const int si = (int) (s - direct_slots_.data());
+        if (!fill && cache_.on()) {   // in the cache: maybe read ahead, maybe still being read
+            const int si = cache_.slot_of(s);
             if (s->ahead) {
                 s->ahead = false;
-                ++ahead_used_;
+                ++st.ahead_used;
             }
-            if (ahead_readers_ && !ahead_readers_->ready(si)) {
+            if (ahead && !ahead->ready(si)) {
                 ahead_slot_[(size_t) i] = si;
                 pending[i] = true;
-                ++ahead_late_;
-                ahead_readers_->promote(si);
+                ++st.ahead_late;
+                ahead->promote(si);
             }
         }
-        if (fill && direct_on() && p[0].direct >= 0 && p[1].direct >= 0 && p[2].direct >= 0 &&
-            p[0].fd == p[1].fd && p[1].fd == p[2].fd) {
+        if (fill && cache_.on() && direct_span(p)) {
             // one aligned span of the file holds the three roles: read it unbuffered in kDirectChunks parts side by
             // side, each part scattered into the blob's role order
-            uint64_t lo = ~0ull, hi = 0;
-            for (const FilePiece& x : p) { lo = std::min(lo, x.offset); hi = std::max(hi, x.offset + x.bytes); }
-            const uint64_t alo = lo & ~4095ull, ahi = (hi + 4095ull) & ~4095ull;
-            const uint64_t per = (((ahi - alo) / kDirectChunks) + 4095ull) & ~4095ull;
+            const ChunkPlan c = chunks_of(p, kDirectChunks);
             int nchunk = 0;
-            for (uint64_t a = alo; a < ahi; a += per) {
+            for (uint64_t a = c.alo; a < c.ahi; a += c.per) {
                 RoleReaders::Task t;
                 t.p = p[0];
                 t.dst = s->data;
                 t.blob = i;
                 t.chunk = true;
                 t.ca = a;
-                t.cb = std::min(ahi, a + per);
+                t.cb = std::min(c.ahi, a + c.per);
                 t.pc[0] = p[0], t.pc[1] = p[1], t.pc[2] = p[2];
                 batch.push_back(t);
                 ++nchunk;
@@ -586,117 +328,76 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
         out[i] = s->data;
     }
     role_readers_->start();
-    if (direct_on() && direct_hits_ + direct_misses_ > 0 && (direct_hits_ + direct_misses_) / 9600 != (direct_hits_ + direct_misses_ - (uint64_t) n) / 9600) {
+    if (cache_.on() && st.hits + st.misses > 0 && (st.hits + st.misses) / 9600 != (st.hits + st.misses - (uint64_t) n) / 9600) {
         double f_ms = 0, f_max = 0, q_ms = 0, r_ms = 0;
         uint64_t f_n = 0, t_n = 0;
         role_readers_->take_fill_stats(f_ms, f_max, q_ms, r_ms, f_n, t_n);
-        basalt::log::info("basalt", "application cache: %llu hits, %llu misses (%.1f%% hit); GPU-cache fills: %llu from it, %llu read; chunks %llu ok, %llu short; fills %.2f ms issue->ready (max %.2f, %llu), queue %.2f + read %.2f ms/task (%llu)", (unsigned long long) direct_hits_,
-                          (unsigned long long) direct_misses_, 100.0 * (double) direct_hits_ / (double) (direct_hits_ + direct_misses_),
-                          (unsigned long long) direct_blob_hits_, (unsigned long long) direct_blob_reads_,
+        basalt::log::info("basalt", "application cache: %llu hits, %llu misses (%.1f%% hit); GPU-cache fills: %llu from it, %llu read; chunks %llu ok, %llu short; fills %.2f ms issue->ready (max %.2f, %llu), queue %.2f + read %.2f ms/task (%llu)", (unsigned long long) st.hits,
+                          (unsigned long long) st.misses, 100.0 * (double) st.hits / (double) (st.hits + st.misses),
+                          (unsigned long long) st.blob_hits, (unsigned long long) st.blob_reads,
                           (unsigned long long) RoleReaders::chunks_ok.load(), (unsigned long long) RoleReaders::chunks_fallback.load(),
                           f_ms, f_max, (unsigned long long) f_n, q_ms, r_ms, (unsigned long long) t_n);
-        if (ahead_issued_ > 0)
+        if (st.ahead_issued > 0)
             basalt::log::info("basalt", "read-ahead: %llu blobs read ahead, %llu asked for (%llu of them still being read), "
-                              "%llu dropped unread, %llu evicted unused, %llu promoted", (unsigned long long) ahead_issued_,
-                              (unsigned long long) ahead_used_, (unsigned long long) ahead_late_,
-                              (unsigned long long) ahead_cancelled_, (unsigned long long) ahead_unused_,
-                              (unsigned long long) ahead_readers_->promoted);
+                              "%llu dropped unread, %llu evicted unused, %llu promoted", (unsigned long long) st.ahead_issued,
+                              (unsigned long long) st.ahead_used, (unsigned long long) st.ahead_late,
+                              (unsigned long long) st.ahead_cancelled, (unsigned long long) st.ahead_unused,
+                              (unsigned long long) cache_.ahead()->promoted);
     }
     return ok;
 }
 
-void FileExpertSource::ahead_cancel(int64_t layer, const int32_t* experts, int n) {
-    std::vector<int> freed;
-    ahead_readers_->cancel([&](int sl) {
-        const int64_t key = direct_slots_[(size_t) sl].key;
-        if (key < 0) return true;
-        const int64_t l = key / map_.n_expert(), e = key % map_.n_expert();
-        if (l > layer) return false;   // a later layer: still a prediction
-        if (l == layer)
-            for (int i = 0; i < n; ++i)
-                if (experts[i] == e) return false;
-        return true;
-    }, freed);
-    for (const int sl : freed) {
-        StageSlot& v = direct_slots_[(size_t) sl];
-        if (v.key >= 0) {
-            const auto old = direct_of_.find(v.key);
-            if (old != direct_of_.end() && old->second == (size_t) sl) direct_of_.erase(old);
-        }
-        v.key = -1;
-        v.ahead = false;
-        lru_unlink(sl);   // the oldest place: the next claim of its size takes it
-        StageSlot& t = v;
-        const int tail = lru_tail_[(size_t) t.cls];
-        t.prev = tail;
-        t.next = -1;
-        if (tail >= 0) direct_slots_[(size_t) tail].next = sl; else lru_head_[(size_t) t.cls] = sl;
-        lru_tail_[(size_t) t.cls] = sl;
-        ++ahead_cancelled_;
-    }
-}
 
 void FileExpertSource::read_ahead(int64_t layer, const int32_t* experts, int n) {
-    if (!direct_on() || !reads_pieces() || layer < 0 || layer >= map_.n_layers() || n <= 0) return;
-    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
-    if (!ahead_readers_)
-        ahead_readers_.reset(new AheadReaders(kAheadReaders, ahead_left_.get(), direct_slots_.size(), &demand_busy_,
-                                              kAheadBesideNeeded, kAheadReaders));
+    if (!cache_.on() || !reads_pieces() || layer < 0 || layer >= map_.n_layers() || n <= 0) return;
+    std::lock_guard<std::recursive_mutex> dl(cache_.mutex());
+    AheadReaders& ahead = cache_.ahead_start(&demand_busy_);
     std::vector<AheadReaders::Item> items;
     for (int i = 0; i < n; ++i) {
         const int64_t e = experts[i];
         if (e < 0 || e >= map_.n_expert() || resident_blob(layer, e) != nullptr) continue;
         const int64_t key = layer * map_.n_expert() + e;
-        const auto held = direct_of_.find(key);
-        if (held != direct_of_.end() && direct_slots_[held->second].key == key) continue;   // cached or being read
+        if (cache_.find(key) >= 0) continue;   // cached or being read
         bool fill = false;
-        StageSlot* s = direct_claim(layer, e, fill, false);
+        StageSlot* s = cache_.claim(layer, key, fill, false);
         if (s == nullptr || !fill) continue;
         FilePiece p[3];
-        if (map_.pieces(layer, e, p) != 3 || p[0].direct < 0 || p[1].direct < 0 || p[2].direct < 0 || p[0].fd != p[1].fd ||
-            p[1].fd != p[2].fd) {
-            direct_of_.erase(s->key);
-            s->key = -1;
+        if (map_.pieces(layer, e, p) != 3 || !direct_span(p)) {
+            cache_.forget(s);
             continue;
         }
-        const int si = (int) (s - direct_slots_.data());
-        uint64_t lo = ~0ull, hi = 0;
-        for (const FilePiece& x : p) { lo = std::min(lo, x.offset); hi = std::max(hi, x.offset + x.bytes); }
-        const uint64_t alo = lo & ~4095ull, ahi = (hi + 4095ull) & ~4095ull;
-        const uint64_t parts = std::max<uint64_t>(1, (ahi - alo + kAheadChunk / 2) / kAheadChunk);
-        const uint64_t per = (((ahi - alo) / parts) + 4095ull) & ~4095ull;
+        const int si = cache_.slot_of(s);
+        const ChunkPlan c = chunks_near(p, kAheadChunk);
         int nchunk = 0;
-        for (uint64_t a = alo; a < ahi; a += per) {
+        for (uint64_t a = c.alo; a < c.ahi; a += c.per) {
             AheadReaders::Item it;
             it.layer = layer;
             it.t.p = p[0];
             it.t.dst = s->data;
             it.t.chunk = true;
             it.t.ca = a;
-            it.t.cb = std::min(ahi, a + per);
+            it.t.cb = std::min(c.ahi, a + c.per);
             it.t.pc[0] = p[0], it.t.pc[1] = p[1], it.t.pc[2] = p[2];
             it.slot = si;
             items.push_back(it);
             ++nchunk;
         }
-        ahead_left_[(size_t) si].store(nchunk, std::memory_order_release);
-        s->ahead = true;
-        ++ahead_issued_;
+        cache_.ahead_issue(si, nchunk);
         file_read_bytes_.fetch_add(map_.layer_blob_bytes()[(size_t) layer], std::memory_order_relaxed);
     }
-    ahead_readers_->push(items);
+    ahead.push(items);
 }
 
 void FileExpertSource::blob_wait(int i) {
     if (i >= 0 && (size_t) i < ahead_slot_.size() && ahead_slot_[(size_t) i] >= 0) {
-        ahead_readers_->wait(ahead_slot_[(size_t) i]);
+        cache_.ahead()->wait(ahead_slot_[(size_t) i]);
         return;
     }
     if (role_readers_) role_readers_->wait(i);
 }
 
 bool FileExpertSource::blob_ready(int i) {
-    if (i >= 0 && (size_t) i < ahead_slot_.size() && ahead_slot_[(size_t) i] >= 0) return ahead_readers_->ready(ahead_slot_[(size_t) i]);
+    if (i >= 0 && (size_t) i < ahead_slot_.size() && ahead_slot_[(size_t) i] >= 0) return cache_.ahead()->ready(ahead_slot_[(size_t) i]);
     return !role_readers_ || role_readers_->ready(i);
 }
 
@@ -1584,30 +1285,24 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
 }
 
 uint64_t FileExpertSource::rerank_swap(int64_t layer, int64_t in, int64_t out) {
-    if (!complement_ready_ || !direct_on() || layer < 0 || layer >= map_.n_layers() || in < 0 || out < 0 ||
+    if (!complement_ready_ || !cache_.on() || layer < 0 || layer >= map_.n_layers() || in < 0 || out < 0 ||
         in >= map_.n_expert() || out >= map_.n_expert() || in == out)
         return 0;
     const size_t io = (size_t) (layer * map_.n_expert() + out), ii = (size_t) (layer * map_.n_expert() + in);
     if (io >= complement_offsets_.size() || complement_offsets_[io] == kNoComplement || complement_offsets_[ii] != kNoComplement)
         return 0;
-    std::lock_guard<std::recursive_mutex> dl(direct_mu_);
-    const int64_t key = layer * map_.n_expert() + in;
-    const auto h = direct_of_.find(key);
-    if (h == direct_of_.end()) return 0;
-    const int sl = (int) h->second;
-    StageSlot& v = direct_slots_[(size_t) sl];
-    if (v.key != key || v.ahead || (ahead_left_ && ahead_left_[(size_t) sl].load(std::memory_order_acquire) != 0))
-        return 0;
+    std::lock_guard<std::recursive_mutex> dl(cache_.mutex());
+    const int sl = cache_.find(layer * map_.n_expert() + in);
+    if (sl < 0) return 0;
+    StageSlot& v = cache_.slot(sl);
+    if (v.ahead || cache_.being_read(sl)) return 0;
     const uint64_t off = complement_offsets_[io], bytes = map_.layer_blob_bytes()[(size_t) layer];
     uint8_t* dst = (uint8_t*) host_at(off, bytes);
     if (dst == nullptr) return 0;
     std::memcpy(dst, v.data, (size_t) bytes);
     complement_offsets_[ii] = off;
     complement_offsets_[io] = kNoComplement;
-    direct_of_.erase(h);
-    v.key = -1;
-    lru_unlink(sl);
-    lru_push_back(sl);
+    cache_.drop_to_oldest(sl);
     ++places_gen_;
     return bytes;
 }
@@ -1724,14 +1419,13 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
 // it holds the lock for is skipped.
 const uint8_t* FileExpertSource::warm_blob(int64_t layer, int64_t expert) {
     if (const uint8_t* r = resident_blob(layer, expert)) return r;
-    if (!direct_on() || layer < 0 || expert < 0 || layer >= map_.n_layers() || expert >= map_.n_expert()) return nullptr;
-    std::unique_lock<std::recursive_mutex> dl(direct_mu_, std::try_to_lock);
+    if (!cache_.on() || layer < 0 || expert < 0 || layer >= map_.n_layers() || expert >= map_.n_expert()) return nullptr;
+    std::unique_lock<std::recursive_mutex> dl(cache_.mutex(), std::try_to_lock);
     if (!dl.owns_lock()) return nullptr;
-    const int64_t key = layer * map_.n_expert() + expert;
-    const auto h = direct_of_.find(key);
-    if (h == direct_of_.end() || direct_slots_[h->second].key != key) return nullptr;
-    if (ahead_left_ && ahead_left_[h->second].load(std::memory_order_acquire) != 0) return nullptr;   // still read
-    return direct_slots_[h->second].data;
+    const int h = cache_.find(layer * map_.n_expert() + expert);
+    if (h < 0) return nullptr;
+    if (cache_.being_read(h)) return nullptr;   // still read
+    return cache_.slot(h).data;
 }
 
 // A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
@@ -1767,7 +1461,7 @@ struct FileExpertSource::AdviseWorker {
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if (!map_.readable() || ids == nullptr || n <= 0) return;
-    if (direct_on()) return;   // no OS file cache to warm
+    if (cache_.on()) return;   // no OS file cache to warm
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {

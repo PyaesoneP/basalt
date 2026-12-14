@@ -4,6 +4,8 @@
 basalt_test(gguf_reader_test cpu SOURCES tests/artifact/gguf_reader_test.cpp LIBS artifact)
 # the read-ahead's pick rule on given router logits
 basalt_test(read_ahead_pick_test cpu SOURCES tests/core/read_ahead_pick_test.cpp LIBS core TIMEOUT 60)
+# the expert read plan: the unbuffered-span test, the chunk splits, the read-ahead cancel rule, the staging victim
+basalt_test(expert_read_plan_test cpu SOURCES tests/core/expert_read_plan_test.cpp LIBS tiers TIMEOUT 60)
 # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
 basalt_test(gguf_split_test cpu
             SOURCES tests/core/gguf_split_test.cpp
