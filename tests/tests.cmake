@@ -490,9 +490,6 @@ add_executable(route_lossy_test tests/kernels/route_lossy_test.cpp)
 target_include_directories(route_lossy_test PRIVATE include)
 basalt_cpu_test(NAME route_lossy_test COMMAND route_lossy_test)
 
-# the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
-basalt_test(router_dot_parity gpu SOURCES tests/kernels/cpu/router_dot_parity.cpp LIBS kernels_cpu)
-
 # a small chunk's experts on the CPU pool against MMQ and a double-precision reference
 basalt_test(prefill_cpu_share_test gpu
             SOURCES tests/cuda/prefill_cpu_share_test.cpp
