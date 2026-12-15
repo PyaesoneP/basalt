@@ -883,34 +883,48 @@ __device__ __forceinline__ void persist_down_item(const PersistArgs& a, int grp,
         __syncthreads();
     }
 }
+// The work items are handed out in ticket order (a.sync[1]), every gate/up item before any down item: a block that
+// waits for a group's gate/up items waits only for blocks already running, which never wait.  So the kernel ends at any
+// grid size and whatever else the SMs hold (a fixed split, block b taking items b, b + nb, ..., needs every block resident
+// at once: a 3.5-bit layer's grid, two blocks an SM, hung beside the window's other kernels).  Each item is still one
+// block's whole product, so the output is the same.
 template <int K, int cb>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K>) persist_experts_kernel(const PersistArgs a) {
     __shared__ __align__(16) BlockSmem<K> sm;
+    __shared__ unsigned int item;
     const int tid = threadIdx.x;
     const int ng = *a.n_groups;
     const int nu = a.n_ff / kCols, nd = a.n_embd / kCols;
-    const int nb = (int) gridDim.x, b = (int) blockIdx.x;
-    unsigned int* done = a.sync + 1;
-    for (int it = b; it < ng * nu; it += nb) {
-        const int grp = it / nu;
-        persist_gu_item<K, cb>(a, grp, it - grp * nu, sm);
-        __threadfence();
+    const unsigned int n_gu = (unsigned int) (ng * nu), n_all = (unsigned int) (ng * (nu + nd));
+    unsigned int* ticket = a.sync + 1;
+    unsigned int* done = a.sync + 2;
+    for (;;) {
+        if (tid == 0) item = atomicAdd(ticket, 1u);
         __syncthreads();
-        if (tid == 0) atomicAdd(done + grp, 1u);
-    }
-    for (int it = b; it < ng * nd; it += nb) {
-        const int grp = it / nd;
-        if (tid == 0) {
-            while (*(volatile unsigned int*) (done + grp) < (unsigned int) nu) __nanosleep(20);
+        const unsigned int it = item;
+        __syncthreads();
+        if (it >= n_all) break;
+        if (it < n_gu) {
+            const int grp = (int) it / nu;
+            persist_gu_item<K, cb>(a, grp, (int) it - grp * nu, sm);
             __threadfence();
+            __syncthreads();
+            if (tid == 0) atomicAdd(done + grp, 1u);
+        } else {
+            const int d = (int) (it - n_gu), grp = d / nd;
+            if (tid == 0) {
+                while (*(volatile unsigned int*) (done + grp) < (unsigned int) nu) __nanosleep(20);
+                __threadfence();
+            }
+            __syncthreads();
+            persist_down_item<K, cb>(a, grp, d - grp * nd, sm);
         }
-        __syncthreads();
-        persist_down_item<K, cb>(a, grp, it - grp * nd, sm);
     }
     __threadfence();
     __syncthreads();
-    if (tid == 0 && atomicAdd(a.sync, 1u) + 1u == (unsigned int) nb) {
+    if (tid == 0 && atomicAdd(a.sync, 1u) + 1u == gridDim.x) {   // the last block out resets the counters
         for (int g = 0; g < ng; ++g) done[g] = 0u;
+        *ticket = 0u;
         a.sync[0] = 0u;
         __threadfence();
     }
