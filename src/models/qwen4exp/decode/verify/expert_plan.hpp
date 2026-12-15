@@ -90,6 +90,7 @@ struct DecMoe {
     int32_t* stage_k = nullptr;
     cudaStream_t st_s = nullptr;
     cudaEvent_t st_fork = nullptr, st_join = nullptr;
+    cudaEvent_t stage_copied = nullptr;   // the last address table copy (stage_host is rewritten after it)
     int64_t stage_stride = 0;
     int stage_blocks = 0;
     int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of

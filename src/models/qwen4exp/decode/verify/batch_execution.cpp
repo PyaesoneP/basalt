@@ -110,8 +110,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
 }
 
 // The staged share's RAM addresses (a mapped, 16-byte aligned copy or 0), read again when the source's places moved
-// since: between windows, on the window's stream ahead of it.  The last window synchronized its stream, so the host
-// copy is free to rewrite.
+// since: between windows, on the window's stream ahead of it.  The host table is rewritten once the last copy of it
+// has run (an earlier window, or a commit, may still be on the stream).
 bool Verifier::dm_stage_places(std::string& err) {
     DecMoe* d = dm_;
     if (d == nullptr || d->stage_src == nullptr) return true;
@@ -119,6 +119,10 @@ bool Verifier::dm_stage_places(std::string& err) {
     if (gen == d->stage_gen) return true;
     const ModelGeometry& g = *g_;
     const int64_t LE = g.n_layers * g.n_expert;
+    if (cudaEventSynchronize(d->stage_copied) != cudaSuccess) {
+        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     bool changed = false;
     for (int64_t i = 0; i < LE; ++i) {
         const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
@@ -127,7 +131,8 @@ bool Verifier::dm_stage_places(std::string& err) {
         d->stage_host[i] = v;
     }
     d->stage_gen = gen;
-    if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+    if (changed && (cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                    cudaEventRecord(d->stage_copied, cs_) != cudaSuccess)) {
         err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
