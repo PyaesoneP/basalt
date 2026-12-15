@@ -234,7 +234,7 @@ struct PersistArgs {
     const void* xq;   // the route's q8_1 rows
     float* h;
     float* out;
-    unsigned int* sync;
+    unsigned int* sync;   // [0] blocks out, [1] the next item, [2..] each group's gate/up items done: n_groups + 2 words
     size_t suh[3], svh[3], tr[3];
     int n_embd, n_ff;
 };

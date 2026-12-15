@@ -74,8 +74,8 @@ bool Verifier::dm_init(std::string& err) {
               mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
               mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
               cudaMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == cudaSuccess &&
-              cudaMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == cudaSuccess &&
-              cudaMemset(d->vsync, 0, (kDmCap + 1) * 4) == cudaSuccess &&
+              cudaMalloc((void**) &d->vsync, (kDmCap + 2) * 4) == cudaSuccess &&
+              cudaMemset(d->vsync, 0, (kDmCap + 2) * 4) == cudaSuccess &&
               cudaMalloc(&d->xq_pub, d->xq_stride) == cudaSuccess &&
               cudaMalloc((void**) &d->pub, (size_t) d->rings * 16) == cudaSuccess &&
               cudaMemset(d->pub, 0, (size_t) d->rings * 16) == cudaSuccess &&
