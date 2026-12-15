@@ -537,7 +537,7 @@ private:
     std::vector<int> ahead_slot_;   ///< per blob of the last batch: the cache slot a read-ahead is filling, or -1
     uint64_t ahead_issued_ = 0, ahead_used_ = 0, ahead_late_ = 0, ahead_cancelled_ = 0, ahead_unused_ = 0;
     static constexpr int kAheadReaders = 6;          ///< read-ahead threads: at most this many chunks in flight
-    static constexpr int kAheadBesideNeeded = 2;     ///< read-ahead chunks in flight while a needed read is
+    static constexpr int kAheadBesideNeeded = 4;     ///< read-ahead chunks in flight while a needed read is
     static constexpr uint64_t kAheadChunk = 512u << 10;   ///< a read-ahead chunk: a needed read waits behind no more
     /// Drops the queued read-aheads no batch can use any more: those of layers up to `layer` that the batch's
     /// `experts` do not name (a read already started is left to finish).
