@@ -136,7 +136,7 @@ public:
 
     /// The read-ahead's approximate pass (approx_pass.cpp): layers l + 1 and l + 2 run again from the state layer l's
     /// FFN read left, on scratch rows and a stream of their own, with each FFN its shared expert alone and each QSA
-    /// layer's attention left out, to give layer l + 2's router logits before that layer is reached.  It reads the
+    /// layer's attention without its appends, to give layer l + 2's router logits before that layer is reached.  It reads the
     /// window's buffers and states and writes none of them, so what is computed is unchanged.  After init; one card,
     /// no batch windows.  false (and `err`): the pack's layers are not the kind it runs.
     bool approx_open(std::string& err);
