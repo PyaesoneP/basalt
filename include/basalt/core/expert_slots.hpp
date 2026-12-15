@@ -65,7 +65,7 @@ struct AppCacheStats {
 class AppCache {
 public:
     static constexpr int kAheadReaders = 6;          ///< read-ahead threads: at most this many chunks in flight
-    static constexpr int kAheadBesideNeeded = 2;     ///< read-ahead chunks in flight while a needed read is
+    static constexpr int kAheadBesideNeeded = 4;     ///< read-ahead chunks in flight while a needed read is
 
     AppCache() = default;
     ~AppCache() { close(); }
