@@ -243,15 +243,9 @@ bool Verifier::dm_init(std::string& err) {
                    cudaEventCreateWithFlags(&d->stage_copied, cudaEventDisableTiming) == cudaSuccess;
         if (!sok) { err = "verify: the staged share's buffers"; return false; }
         std::memset(d->stage_host, 0, (size_t) LE * 8);
-        d->stage_gen = warm_src_->places_generation() + 1;   // read at the first batch window
+        d->stage_gen = warm_src_->places_generation() + 1;   // read at the first window
         d->stage_stride = stride;
         d->stage_blocks = 8;
-        d->stage_min = kDmCap;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            int m = 1;
-            while (m < kDmCap && kt[(size_t) (l * W + m)] == 0) ++m;
-            d->stage_min = std::min(d->stage_min, m);
-        }
         // the start-up line: what a layer of each size stages of 12 distinct CPU misses (a decode window's usual count)
         std::string per;
         for (int64_t l = 0; l < g.n_layers; ++l) {

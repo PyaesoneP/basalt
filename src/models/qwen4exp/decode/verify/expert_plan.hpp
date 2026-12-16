@@ -93,7 +93,6 @@ struct DecMoe {
     cudaEvent_t stage_copied = nullptr;   // the last address table copy (stage_host is rewritten after it)
     int64_t stage_stride = 0;
     int stage_blocks = 0;
-    int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
     // pinned staging of the residency uploads: the copies take their source from here, so the call does
     // not wait for the stream; a ring of slots, each reused only after the window's stream sync
     uint8_t* pin = nullptr;
