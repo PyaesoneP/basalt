@@ -236,6 +236,10 @@ int QfnRuntime::init_after_input() {
 }
 
 QfnRuntime::~QfnRuntime() {
+    // the read-ahead's thread runs the approximate pass on `ver`, and the Drive that owns it outlives this runtime:
+    // it ends here, its pass in flight first (a failed window can leave one running)
+    drive.d.ahead_worker.reset();
+    drive.d.ahead_pass = nullptr;
     if (ba_job) { ba_thr.join(); ba_job = false; }
     {
         const basalt::core::OnDevice on0(0);
