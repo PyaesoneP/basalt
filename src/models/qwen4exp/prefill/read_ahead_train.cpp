@@ -88,9 +88,12 @@ bool ReadAheadTrainer::init(int n_layers, int n_embd, int n_expert, int lead, in
               std::to_string(host_bytes(n_layers, n_embd, n_expert, lead, rows) >> 20) + " MiB)";
         return false;
     }
-    cudaMemset(part_, 0, B * 4);
     const std::vector<uint16_t> one((size_t) piece, 0x3F80);   // bf16 1.0
-    cudaMemcpy(ones_, one.data(), (size_t) piece * 2, cudaMemcpyHostToDevice);
+    if (cudaMemset(part_, 0, B * 4) != cudaSuccess ||
+        cudaMemcpy(ones_, one.data(), (size_t) piece * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = std::string("read-ahead-train: the sums' first values: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     n_.assign(src, 0);
     entries_.assign((size_t) lead, {});
     adder_ = std::thread([this] { add_loop(); });
@@ -127,35 +130,50 @@ void ReadAheadTrainer::add_loop() {
         const Job j = jobs_.front();
         jobs_.erase(jobs_.begin());
         lk.unlock();
-        cudaEventSynchronize((cudaEvent_t) ev_[j.stage]);
+        const cudaError_t ce = cudaEventSynchronize((cudaEvent_t) ev_[j.stage]);
+        if (ce != cudaSuccess) stop("a flushed partial's copy", (int) ce);   // its sums are left as they were
         float* dst = sums_.data() + (size_t) j.src * B;
         const float* from = stage_[j.stage];
-        for (size_t i = 0; i < B; ++i) dst[i] += from[i];
+        if (ce == cudaSuccess)
+            for (size_t i = 0; i < B; ++i) dst[i] += from[i];
         lk.lock();
         busy_[j.stage] = false;
         cv_.notify_all();
     }
 }
 
-void ReadAheadTrainer::flush(void* stream) {
-    if (cur_src_ < 0) return;
+void ReadAheadTrainer::stop(const char* what, int code) {
+    if (!failed_.exchange(true))
+        basalt::log::error("read-ahead-train", "%s failed (%s); learning stops and no predictor is saved", what,
+                           cudaGetErrorString((cudaError_t) code));
+}
+
+bool ReadAheadTrainer::flush(void* stream) {
+    if (cur_src_ < 0) return true;
     const size_t B = block_floats(n_embd_, n_expert_);
     const int i = next_stage_;
     next_stage_ = (next_stage_ + 1) % kStages;
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [&] { return !busy_[i]; });
     cudaStream_t cs = (cudaStream_t) stream;
-    cudaMemcpyAsync(stage_[i], part_, B * 4, cudaMemcpyDeviceToHost, cs);
-    cudaEventRecord((cudaEvent_t) ev_[i], cs);
-    cudaMemsetAsync(part_, 0, B * 4, cs);
-    busy_[i] = true;
-    jobs_.push_back(Job{i, cur_src_});
+    cudaError_t ce = cudaMemcpyAsync(stage_[i], part_, B * 4, cudaMemcpyDeviceToHost, cs);
+    if (ce == cudaSuccess) ce = cudaEventRecord((cudaEvent_t) ev_[i], cs);
+    if (ce == cudaSuccess) ce = cudaMemsetAsync(part_, 0, B * 4, cs);
+    const int src = cur_src_;
     cur_src_ = -1;
+    if (ce != cudaSuccess) {
+        lk.unlock();
+        stop("a partial's flush", (int) ce);
+        return false;
+    }
+    busy_[i] = true;
+    jobs_.push_back(Job{i, src});
     cv_.notify_all();
+    return true;
 }
 
 void ReadAheadTrainer::add(int l, int64_t p0, int64_t T, const uint16_t* x, const float* logits, void* stream) {
-    if (handle_ == nullptr || l < 0 || l >= n_layers_ || T < 1) return;
+    if (handle_ == nullptr || failed_ || l < 0 || l >= n_layers_ || T < 1) return;
     if (T > rows_) {
         if (!too_long_) basalt::log::warn("read-ahead-train", "a prompt chunk of %lld tokens is longer than the rows kept (%lld); left out",
                                           (long long) T, (long long) rows_);
@@ -165,7 +183,11 @@ void ReadAheadTrainer::add(int l, int64_t p0, int64_t T, const uint16_t* x, cons
     stream_ = stream;
     cudaStream_t cs = (cudaStream_t) stream;
     cublasHandle_t h = (cublasHandle_t) handle_;
-    cublasSetStream(h, cs);
+    if (const cublasStatus_t q = cublasSetStream(h, cs); q != CUBLAS_STATUS_SUCCESS) {
+        basalt::log::error("read-ahead-train", "the sums' stream was not set (cuBLAS status %d); learning stops", (int) q);
+        failed_ = true;
+        return;
+    }
     const int N = n_embd_, NE = n_expert_;
     const size_t b = (size_t) (l % lead_);   // the buffer of layer l, and of the layer `lead` before it
     std::vector<Entry>& es = entries_[b];
@@ -176,7 +198,7 @@ void ReadAheadTrainer::add(int l, int64_t p0, int64_t T, const uint16_t* x, cons
     if (l >= lead_ && e != nullptr && e->layer == l - lead_) {
         const int s = l - lead_;
         if (s != cur_src_) {   // the partial holds one source layer at a time
-            flush(stream);
+            if (!flush(stream)) return;
             cur_src_ = s;
         }
         // cuBLAS is column-major: a row-major [r][N] block is an N x r matrix with leading dimension N
@@ -187,7 +209,12 @@ void ReadAheadTrainer::add(int l, int64_t p0, int64_t T, const uint16_t* x, cons
         const float one = 1.0f;
         for (int64_t o = 0; o < T; o += piece_) {
             const int r = (int) std::min(piece_, T - o);
-            cudaMemcpyAsync(xd_, buf + (size_t) (e->off + o) * N, (size_t) r * N * 2, cudaMemcpyHostToDevice, cs);
+            if (const cudaError_t ce = cudaMemcpyAsync(xd_, buf + (size_t) (e->off + o) * N, (size_t) r * N * 2,
+                                                       cudaMemcpyHostToDevice, cs);
+                ce != cudaSuccess) {
+                stop("a piece's rows' copy", (int) ce);
+                return;
+            }
             to_bf16(logits + (size_t) o * NE, zb_, (int64_t) r * NE, stream);
             const cublasStatus_t st[4] = {
                 cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_T, N, N, r, &one, xd_, CUDA_R_16BF, N, xd_, CUDA_R_16BF, N, &one, A,
@@ -223,7 +250,9 @@ void ReadAheadTrainer::add(int l, int64_t p0, int64_t T, const uint16_t* x, cons
         e = &es.back();
     }
     e->layer = l;
-    cudaMemcpyAsync(buf + (size_t) e->off * N, x, (size_t) T * N * 2, cudaMemcpyDeviceToHost, cs);
+    if (const cudaError_t ce = cudaMemcpyAsync(buf + (size_t) e->off * N, x, (size_t) T * N * 2, cudaMemcpyDeviceToHost, cs);
+        ce != cudaSuccess)
+        stop("a source layer's rows' copy", (int) ce);
 }
 
 bool ReadAheadTrainer::save(const std::string& path, int k, uint64_t fingerprint, std::string& err) {
@@ -232,7 +261,7 @@ bool ReadAheadTrainer::save(const std::string& path, int k, uint64_t fingerprint
         return false;
     }
     cudaSetDevice(device_);
-    flush(stream_);
+    (void) flush(stream_);   // a failure here sets failed_, checked below once the adder is idle
     {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] {
@@ -240,6 +269,10 @@ bool ReadAheadTrainer::save(const std::string& path, int k, uint64_t fingerprint
             for (int i = 0; i < kStages; ++i) idle = idle && !busy_[i];
             return idle;
         });
+    }
+    if (failed_) {
+        err = "read-ahead-train: a copy feeding the sums failed, so they are incomplete";
+        return false;
     }
     const int N = n_embd_, NE = n_expert_, M = N + 1, src = n_layers_ - lead_;
     const size_t B = block_floats(N, NE);

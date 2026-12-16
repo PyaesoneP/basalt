@@ -170,7 +170,8 @@ bool load_read_ahead_predictor(const std::string& path, ReadAheadPredictor& p, s
     uint64_t meta[2] = {};
     bool ok = std::fread(hdr, 4, 8, f) == 8 && std::fread(meta, 8, 2, f) == 2 && hdr[0] == kMagic &&
               hdr[1] == kVersion && hdr[2] > 0 && hdr[2] <= 4096 && hdr[3] > 0 && hdr[3] % 32 == 0 &&
-              hdr[3] <= 65536 && hdr[4] > 0 && hdr[4] <= 512 && hdr[5] > 0 && hdr[5] <= hdr[4] && hdr[6] < hdr[2];
+              hdr[3] <= 65536 && hdr[4] > 0 && hdr[4] <= 512 && hdr[5] > 0 && hdr[5] <= hdr[4] && hdr[6] > 0 &&
+              hdr[6] < hdr[2];   // lead 0 would read nothing ahead
     if (ok) {
         p.resize((int) hdr[2], (int) hdr[3], (int) hdr[4], (int) hdr[5], (int) hdr[6]);
         p.tokens = meta[0];

@@ -1,6 +1,7 @@
 // include/basalt/models/qwen4exp/prefill/read_ahead_train.hpp - --read-ahead-train: the read-ahead predictor's sums.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -50,7 +51,8 @@ public:
 private:
     static constexpr int kStages = 2;
     static size_t block_floats(int n_embd, int n_expert);   ///< a source layer's sums: A, ax, C, cz
-    void flush(void* stream);
+    bool flush(void* stream);
+    void stop(const char* what, int code);   ///< a copy or event failed: learning stops, nothing is saved
     void add_loop();
     int n_layers_ = 0, n_embd_ = 0, n_expert_ = 0, lead_ = 2;
     int64_t rows_ = 0, piece_ = kPiece;
@@ -76,6 +78,7 @@ private:
     struct Entry { int layer; int64_t p0, T, off; };
     std::vector<std::vector<Entry>> entries_;   ///< what each buffer holds
     bool too_long_ = false;
+    std::atomic<bool> failed_{false};   ///< a copy feeding the sums failed (set by either thread)
 };
 
 }  // namespace basalt::prefill
