@@ -95,6 +95,8 @@ public:
     bool blob_ready(int i) override;
     void read_ahead(int64_t layer, const int32_t* experts, int n) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override { return ram_.resident_blob(layer, expert); }
+    /// The blob's bytes in the mapped pack (in place, read as touched), or null when it has none.
+    const uint8_t* mapped_blob(int64_t layer, int64_t expert) const { return map_.mapped_blob(layer, expert); }
     const uint8_t* warm_blob(int64_t layer, int64_t expert) override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override { return ram_.pinned(layer, expert); }

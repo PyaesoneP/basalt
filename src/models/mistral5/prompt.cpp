@@ -159,7 +159,14 @@ void PromptPath::stager_start(int l) {
     const uint64_t bb = kernels::cpu::expert_layout().blob_bytes(l);
     std::vector<prefill::Stager::Job> js;
     js.reserve((size_t) m_.geo().n_expert);
-    for (int e = 0; e < m_.geo().n_expert; ++e) js.push_back(prefill::make_job(src, l, e, src.blob(l, e), bb));
+    // the stager's readers read a file-backed blob themselves: its mapped bytes only name it (blob() would read it
+    // first, through the application cache when there is one); a blob held in RAM is copied from there
+    for (int e = 0; e < m_.geo().n_expert; ++e) {
+        int fd = -1;
+        uint64_t off = 0;
+        const uint8_t* b = src.file_extent(l, e, fd, off) ? src.mapped_blob(l, e) : src.blob(l, e);
+        js.push_back(prefill::make_job(src, l, e, b, bb));
+    }
     stager_->start(std::move(js));
 }
 
