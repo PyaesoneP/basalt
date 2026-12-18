@@ -56,7 +56,7 @@ PromptPath::~PromptPath() {
 uint64_t PromptPath::device_bytes(const Mistral5Model& m, int rows) {
     const Geometry& g = m.geo();
     return chunk_work_bytes(g, rows, m.context()) + 2ull * rows * kStreams * g.n_embd * 4 + (uint64_t) rows * xb_width(g) * 2 +
-           (uint64_t) g.n_expert * max_blob(m) + (256ull << 20);   // and cuBLAS, the group's io
+           (256ull << 20);   // and cuBLAS, the group's io
 }
 
 bool PromptPath::init(int rows, int64_t group, std::string& err) {
@@ -85,20 +85,11 @@ bool PromptPath::init(int rows, int64_t group, std::string& err) {
     const int ngroups = (g.n_expert + kGroup - 1) / kGroup;
     blk_ = (int32_t*) a((size_t) ngroups * (kGroup + 1) * 4);
     slot_bytes_ = max_blob(m_);
-    slots_ = (uint8_t*) a((size_t) g.n_expert * slot_bytes_);
     tab_ = (unsigned long long*) a((size_t) g.n_expert * 8);
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for prompt chunks of " + std::to_string(rows) + " rows and a layer of experts";
         return false;
-    }
-    {   // the slots' addresses, once: expert e of the pass is in slot e
-        std::vector<unsigned long long> t((size_t) g.n_expert);
-        for (int e = 0; e < g.n_expert; ++e) t[(size_t) e] = (unsigned long long) (slots_ + (size_t) e * slot_bytes_);
-        if (cudaMemcpy(tab_, t.data(), t.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "cannot write the expert slots' table";
-            return false;
-        }
     }
     if (cudaHostAlloc((void**) &gio_h_, (size_t) chunks * (2 * rows + 4) * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the prompt's staging";
@@ -140,6 +131,24 @@ bool PromptPath::init(int rows, int64_t group, std::string& err) {
         return false;
     }
     return true;
+}
+
+bool PromptPath::begin_read(cudaStream_t st, std::string& err) {
+    slots_ = m_.experts()->lend(st, err);
+    if (slots_.size() != (size_t) m_.geo().n_expert) {
+        if (err.empty()) err = "the VRAM tier lent no layer of slots";
+        return false;
+    }
+    layer_ = -1;
+    return cudaMemcpyAsync(tab_, slots_.data(), slots_.size() * 8, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+           cudaStreamSynchronize(st) == cudaSuccess;   // (slots_ is pageable)
+}
+
+bool PromptPath::end_read(cudaStream_t st, std::string& err) {
+    stager_start(-1);
+    cudaStreamWaitEvent(st, layer_done_, 0);
+    slots_.clear();
+    return m_.experts()->give_back(st, err);
 }
 
 void PromptPath::stager_start(int l) {
@@ -225,7 +234,7 @@ bool PromptPath::layer_begin(int l, int next, std::string& err) {
             const auto t0 = std::chrono::steady_clock::now();
             const uint8_t* hb = stager_->wait(a + i);
             wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (cudaMemcpyAsync(slots_ + (size_t) (a + i) * slot_bytes_, hb, bb, cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
+            if (cudaMemcpyAsync((void*) slots_[(size_t) (a + i)], hb, bb, cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
                 err = "an expert's copy into the card failed";
                 return false;
             }

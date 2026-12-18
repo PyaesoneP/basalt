@@ -22,6 +22,19 @@ constexpr int kLayersFrom = 256;
 // the conversation stands at pos0 + n.
 bool Session::read_layers(const int32_t* tokens, int n, int64_t pos0, const model::PrefillRequest& req, std::string& err) {
     PromptPath& pp = *prompt_;
+    if (!pp.begin_read(stream_, err)) return false;
+    // the loan goes back on every way out: the tier's experts are read into its slots again
+    const bool ok = read_lent(tokens, n, pos0, req, err);
+    std::string e2;
+    if (!pp.end_read(stream_, e2) && ok) {
+        err = e2;
+        return false;
+    }
+    return ok;
+}
+
+bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model::PrefillRequest& req, std::string& err) {
+    PromptPath& pp = *prompt_;
     Work& w = pp.work();
     const int E = g_.n_embd, R = pp.rows();
     const std::vector<BlockWeights>& blocks = m_.blocks();

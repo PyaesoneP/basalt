@@ -54,6 +54,7 @@ int run_model(program::CommonOptions& o, const model::ModelAdapter::PreTokenizer
     int64_t pos = n_prompt - 1;
     int produced = 0;
     auto t3 = t2;
+    Experts::Clock c0;
     for (; produced < o.max_new && pos < m.context(); ++produced) {
         int32_t next = 0;
         model::DecodeRequest dr;
@@ -65,7 +66,10 @@ int run_model(program::CommonOptions& o, const model::ModelAdapter::PreTokenizer
             basalt::log::error("basalt mistral5", "%s", r.message.c_str());
             return 2;
         }
-        if (produced == 0) t3 = clock::now();
+        if (produced == 0) {
+            t3 = clock::now();
+            c0 = m.experts()->clock();
+        }
         std::printf("%d ", next);
         std::fflush(stdout);
         tok = next;
@@ -84,7 +88,20 @@ int run_model(program::CommonOptions& o, const model::ModelAdapter::PreTokenizer
     basalt::log::info("basalt mistral5", "prompt %d tokens in %.2f s (%.1f tok/s); %d tokens drawn, %.2f tok/s after the first",
                       n_prompt, pp, (n_prompt - 1) / std::max(pp, 1e-9), produced,
                       produced > 1 ? (produced - 1) / std::max(dec, 1e-9) : 0.0);
-    basalt::log::info("basalt mistral5", "expert pairs: %lld on the CPU", (long long) m.experts()->cpu_pairs());
+    const Experts& ex = *m.experts();
+    if (produced > 1) {   // the CPU side per token after the first (one token a window without --spec)
+        const Experts::Clock c1 = ex.clock();
+        const double n = produced - 1;
+        basalt::log::info("basalt mistral5", "decode per token: %.1f ms = CPU read-wait %.1f + pool %.1f (+ the card's "
+                          "work beside); %.1f MB and %.1f blobs read from the pack, %.1f from the RAM tier",
+                          1000.0 * dec / n, (c1.read_ms - c0.read_ms) / n, (c1.pool_ms - c0.pool_ms) / n,
+                          (c1.file_mb - c0.file_mb) / n, (double) (c1.file_blobs - c0.file_blobs) / n,
+                          (double) (c1.ram_blobs - c0.ram_blobs) / n);
+    }
+    const int64_t card = ex.card_pairs(), cpu = ex.cpu_pairs();
+    basalt::log::info("basalt mistral5", "decode's expert pairs: %lld on the card, %lld on the CPU (%.1f%% on the card)",
+                      (long long) card, (long long) cpu, 100.0 * card / std::max<double>(1.0, (double) (card + cpu)));
+    m.experts()->save_profile("the run's end");
     return 0;
 }
 

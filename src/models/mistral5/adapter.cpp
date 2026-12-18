@@ -32,6 +32,8 @@ public:
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (name == "--spec") o.spec = std::atoi(args.next("--spec"));
         else if (name == "--prefill-chunk") static_cast<Options&>(o).prefill_chunk = std::atoi(args.next("--prefill-chunk"));
+        else if (name == "--expert-profile-save")
+            static_cast<Options&>(o).expert_profile_save = args.next("--expert-profile-save");
         else if (name == "--prefill-layer-major")
             static_cast<Options&>(o).prefill_layer_major = std::atoll(args.next("--prefill-layer-major"));
         else return false;

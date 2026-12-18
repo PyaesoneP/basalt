@@ -1,6 +1,7 @@
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows and session_bytes.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -268,30 +269,34 @@ bool Session::init(std::string& err) {
         err = "the session's setup failed";
         return false;
     }
-    // the prompt path: chunks as wide as --prefill-chunk, or the widest the card has room for beside a reserve
+    // The prompt path: chunks as wide as --prefill-chunk, else 512 rows (a layer-major read waits on the pack's reads,
+    // not on the chunk's width: the VRAM tier takes the rest). Its layer of experts is the VRAM tier's last n_expert
+    // slots, lent for each read.
     const Options& opt = static_cast<const Options&>(m_.options());
+    const uint64_t reserve = (uint64_t) std::max(opt.vram_reserve_mib, 0) << 20;   // the graphs, cuBLAS
+    const uint64_t layer = (uint64_t) g_.n_expert * ((kernels::cpu::expert_layout().blob_bytes(0) + 255) / 256 * 256);
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
     if (opt.prefill_chunk != 0) {
-        size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
-        const uint64_t keep = 400ull << 20;   // the graphs the windows capture later
-        int rows = opt.prefill_chunk > 0 ? (opt.prefill_chunk + 127) / 128 * 128 : 0;
-        if (opt.prefill_chunk < 0)
-            for (int r : {4096, 2048, 1024, 512})
-                if (PromptPath::device_bytes(m_, r) + keep <= free_b) {
-                    rows = r;
-                    break;
-                }
-        if (rows > 0) {
+        const int rows = opt.prefill_chunk > 0 ? (opt.prefill_chunk + 127) / 128 * 128 : 512;
+        if (PromptPath::device_bytes(m_, rows) + layer + reserve <= free_b) {
             prompt_ = std::make_unique<PromptPath>(m_);
             const int64_t group = opt.prefill_layer_major > 0 ? opt.prefill_layer_major : rows;
             if (!prompt_->init(rows, group, err)) return false;
-            basalt::log::info("basalt mistral5", "prompts: chunks of %d rows, layer by layer in groups of up to %lld rows "
-                              "(%.0f MiB on the card with a layer of experts)", rows, (long long) prompt_->group(),
-                              (double) PromptPath::device_bytes(m_, rows) / 1048576.0);
+            basalt::log::info("basalt mistral5", "prompts: chunks of %d rows (%.0f MiB), layer by layer in groups of up to "
+                              "%lld rows", rows, (double) PromptPath::device_bytes(m_, rows) / 1048576.0,
+                              (long long) prompt_->group());
         } else {
             basalt::log::warn("basalt mistral5", "no room on the card for prompt chunks and a layer of experts: prompts "
                               "read in windows");
         }
+        cudaMemGetInfo(&free_b, &total_b);
+    }
+    // the VRAM expert tier in what is left
+    if (!m_.experts()->open_card(free_b > reserve ? free_b - reserve : 0, err)) return false;
+    if (prompt_ && m_.experts()->card_slots() < g_.n_expert) {
+        prompt_.reset();
+        basalt::log::warn("basalt mistral5", "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
     return true;
 }

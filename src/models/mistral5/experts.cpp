@@ -1,7 +1,12 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/file_expert_source.hpp"
+#include "basalt/core/resident_copy.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/prefill/stager.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -9,6 +14,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/options.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,6 +31,12 @@ namespace cpu = kernels::cpu;
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
+// Without a profile the VRAM tier takes at most this many of the experts a window routed, read while the next runs.
+constexpr int kAdmitPerWindow = 16;
+
+struct Fill {
+    int32_t layer, expert, slot;
+};
 }  // namespace
 
 struct Experts::Impl {
@@ -65,6 +77,27 @@ struct Experts::Impl {
     mutable std::mutex err_mu;
     std::string error;
     std::atomic<int64_t> cpu_pairs{0};
+    // the doorbell thread's time: its blobs' reads (start and waits) and the pool, and its visits
+    std::atomic<int64_t> read_ns{0}, pool_ns{0}, visits{0};
+    int64_t card_pairs = 0;
+    // the VRAM tier: res[pair] the slot the tables publish (-1: off the card), the fills in flight and the loan
+    core::ExpertCache cache;
+    std::vector<int32_t> res;
+    std::vector<std::pair<int32_t, int32_t>> profile;   // ranked, empty without one
+    std::vector<double> heat;                            // the routing counted, for --expert-profile-save
+    std::string profile_save;
+    uint64_t blob_bytes = 0;
+    int64_t lend_from = -1;                              // the loan's first slot (-1: no loan)
+    std::vector<Fill> lent;                              // the experts the loan took out, read back by give_back
+    std::vector<Fill> filling;                           // fills in flight, published once landed
+    std::thread filler;
+    bool fill_ok = true;
+    std::unique_ptr<prefill::Stager> stager;
+    cudaStream_t fill_st = nullptr;
+    cudaEvent_t fill_ev = nullptr;
+    int device = 0;
+    int64_t want_slots = 0;
+    uint64_t ram_budget = 0;   // --resident-budget-gib
 
     ~Impl() {
         if (server.joinable()) {
@@ -76,6 +109,10 @@ struct Experts::Impl {
             }
             server.join();
         }
+        if (filler.joinable()) filler.join();
+        stager.reset();
+        if (fill_st) cudaStreamSynchronize(fill_st), cudaStreamDestroy(fill_st);
+        if (fill_ev) cudaEventDestroy(fill_ev);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
         if (d_log) cudaFree(d_log);
@@ -108,6 +145,8 @@ struct Experts::Impl {
             uniq[(size_t) nu++] = e;
         }
         if (nu == 0) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        visits.fetch_add(1, std::memory_order_relaxed);
         src.advise_cpu(layer, uniq.data(), nu);
         if (!src.layer_blobs_start(layer, uniq.data(), nu, blobs.data(), pending.get())) {
             fail("layer " + std::to_string(layer) + ": an expert's bytes could not be read");
@@ -115,12 +154,15 @@ struct Experts::Impl {
         }
         for (int i = 0; i < nu; ++i)
             if (pending[(size_t) i]) src.blob_wait(i);
+        const auto t1 = std::chrono::steady_clock::now();
+        read_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(), std::memory_order_relaxed);
         // a job per (expert, up to MAXT of its rows); job_of maps the expert to its blob's index, then to its open job
         std::vector<int>& open = job_of;   // reused: the expert's open job, -1 before its first
         std::vector<int> blob_of(uniq.begin(), uniq.begin() + nu);
         std::fill(open.begin(), open.end(), -1);
         bool quant[kRows] = {};
         int nj = 0;
+        int64_t off_pairs = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (e < 0 || e >= n_expert || on_card[base + e]) continue;
@@ -133,16 +175,19 @@ struct Experts::Impl {
                 jobs[(size_t) j].blob = blobs[(size_t) bi];
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
+            ++off_pairs;
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[r] = true;
         }
-        cpu_pairs.fetch_add(n, std::memory_order_relaxed);
+        cpu_pairs.fetch_add(off_pairs, std::memory_order_relaxed);
         const cpu::NativeFmt& f = cpu::expert_layout().fmt[(size_t) layer];
         for (int r = 0; r < rows; ++r)
             if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         pool->start_split_multi_native(f, jobs.data(), nj);
         pool->finish_split_multi_native();
+        pool_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count(),
+                          std::memory_order_relaxed);
     }
 
     void serve() {
@@ -185,11 +230,14 @@ struct Experts::Impl {
         }
     }
 
-    // The placement into the tables: every expert off the card for now.
+    // The placement into the tables: res's slots, the loan's left out.
     bool place(cudaStream_t stream, std::string& err) {
-        if (tables) return true;
-        std::memset(h_tab, 0, (size_t) n_layers * n_expert * sizeof(unsigned long long));
-        std::fill(on_card.begin(), on_card.end(), 0);
+        const size_t n = (size_t) n_layers * n_expert;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t s = res.empty() ? -1 : res[i];
+            on_card[i] = s >= 0;
+            h_tab[i] = s >= 0 ? (unsigned long long) cache.device_slot(s) : 0ull;
+        }
         tables = true;
         if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
                                                    cudaMemcpyHostToDevice, stream);
@@ -200,10 +248,97 @@ struct Experts::Impl {
         return true;
     }
 
-    // The pending window's choices counted.
+    // `list`'s blobs read through the stager into their slots on fill_st, fill_ev recorded after (any thread).
+    bool fill(const std::vector<Fill>& list) {
+        if (list.empty()) return true;
+        cudaSetDevice(device);
+        std::vector<prefill::Stager::Job> js;
+        js.reserve(list.size());
+        for (const Fill& f : list) js.push_back(prefill::make_job(src, f.layer, f.expert, src.blob(f.layer, f.expert), blob_bytes));
+        bool ok = true;
+        for (size_t at = 0; at < list.size() && ok; at += 0xffff) {   // (a start takes up to 16 bits of jobs)
+            const size_t n = std::min<size_t>(0xffff, list.size() - at);
+            stager->start(std::vector<prefill::Stager::Job>(js.begin() + (ptrdiff_t) at, js.begin() + (ptrdiff_t) (at + n)));
+            for (size_t j = 0; j < n; ++j) {
+                const uint8_t* hb = stager->wait((int) j);
+                if (cudaMemcpyAsync(cache.device_slot(list[at + j].slot), hb, blob_bytes, cudaMemcpyHostToDevice, fill_st) !=
+                    cudaSuccess) {
+                    ok = false;
+                    break;
+                }
+                stager->issued_one((int) j, fill_st);
+            }
+            stager->finish();
+        }
+        return cudaEventRecord(fill_ev, fill_st) == cudaSuccess && ok;
+    }
+
+    // The fills in flight landed: their experts into res.
+    bool land(std::string& err) {
+        if (filler.joinable()) filler.join();
+        if (!fill_ok) {
+            err = "mistral5: an expert's copy into the VRAM tier failed";
+            return false;
+        }
+        if (filling.empty()) return true;
+        if (cudaEventSynchronize(fill_ev) != cudaSuccess) {
+            err = "mistral5: an expert's copy into the VRAM tier failed";
+            return false;
+        }
+        for (const Fill& f : filling) res[(size_t) f.layer * n_expert + f.expert] = f.slot;
+        filling.clear();
+        return true;
+    }
+
+    // The pending window's choices counted: the routing's heat, the card's pairs; without a profile, the first
+    // experts routed take the free slots of their layer (kAdmitPerWindow a window), read while the window runs.
     bool learn(cudaStream_t stream, std::string& err) {
+        if (!land(err)) return false;
+        std::vector<Fill> admit;
+        const int n = log_rows * k;
+        for (int l = 0; l < n_layers && n > 0; ++l) {
+            const int32_t* ids = h_log + (size_t) l * kMoePairs;
+            for (int p = 0; p < n; ++p) {
+                const int e = ids[p];
+                if (e < 0 || e >= n_expert) continue;
+                const size_t i = (size_t) l * n_expert + e;
+                heat[i] += 1.0;
+                if (!res.empty() && res[i] >= 0) {
+                    ++card_pairs;
+                    continue;
+                }
+                if (!profile.empty() || !cache.valid() || (int) admit.size() >= kAdmitPerWindow) continue;
+                if (cache.slot_of(l, e) != core::kNotResident) continue;   // (in flight)
+                const int32_t s = cache.admit(l, e);
+                if (s != core::kNotResident) admit.push_back({(int32_t) l, (int32_t) e, s});
+            }
+        }
+        log_rows = 0;
         if (!place(stream, err)) return false;
-        log_rows = 0;   // (the log feeds the placement once the card holds experts)
+        if (!admit.empty()) {
+            filling = admit;
+            filler = std::thread([this] { fill_ok = fill(filling); });
+        }
+        return true;
+    }
+
+    // The tier's profile: --expert-profile-save's file when an earlier run wrote it, else --expert-profile.
+    bool load_profile(const Options& o, std::string& err) {
+        int64_t slots = 0;
+        uint64_t bytes = 0;
+        if (!o.expert_profile_save.empty() && platform::file_size(o.expert_profile_save, bytes) && bytes > 0) {
+            std::string perr;
+            if (core::read_expert_profile(core::FileRange(o.expert_profile_save), n_layers, n_expert, profile, slots, perr)) {
+                basalt::log::info("basalt mistral5", "expert profile %s (learned): %zu ranked pairs",
+                                  o.expert_profile_save.c_str(), profile.size());
+                return true;
+            }
+            basalt::log::warn("basalt mistral5", "%s not used (%s)", o.expert_profile_save.c_str(), perr.c_str());
+            profile.clear();
+        }
+        if (o.expert_profile.empty()) return true;
+        if (!core::read_expert_profile(core::FileRange(o.expert_profile), n_layers, n_expert, profile, slots, err)) return false;
+        basalt::log::info("basalt mistral5", "expert profile %s: %zu ranked pairs", o.expert_profile.c_str(), profile.size());
         return true;
     }
 };
@@ -259,10 +394,144 @@ std::unique_ptr<Experts> Experts::make(const Mistral5Model& m, float* rows, std:
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
+    p.heat.assign(tab_n, 0.0);
+    p.blob_bytes = cpu::expert_layout().blob_bytes(0);
+    for (int l = 1; l < n_layers; ++l)
+        if (cpu::expert_layout().blob_bytes(l) != p.blob_bytes) {
+            err = "mistral5: the expert layers' blobs differ in size";
+            return nullptr;
+        }
+    cudaGetDevice(&p.device);
+    p.stager = std::make_unique<prefill::Stager>();
+    if (!p.stager->init(p.blob_bytes, 8) || cudaStreamCreateWithFlags(&p.fill_st, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&p.fill_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "mistral5: cannot set up the VRAM tier's reads";
+        return nullptr;
+    }
+    const Options& mo = static_cast<const Options&>(o);
+    p.profile_save = mo.expert_profile_save;
+    p.want_slots = o.expert_cache;
+    p.ram_budget = o.resident_budget;
+    if (!p.load_profile(mo, err)) return nullptr;
     p.server = std::thread([&p] { p.serve(); });
     basalt::log::info("basalt mistral5", "experts: computed by the CPU pool (%d workers) from the pack%s", p.pool->workers(),
                       o.direct_cache_bytes > 0 ? " through the application cache" : " (mapped)");
     return out;
+}
+
+int64_t Experts::card_slots() const { return impl_->cache.valid() ? impl_->cache.slots() : 0; }
+
+bool Experts::open_card(uint64_t room, std::string& err) {
+    Impl& p = *impl_;
+    const uint64_t stride = (p.blob_bytes + 255) / 256 * 256;
+    int64_t slots = (int64_t) (room / stride);
+    if (p.want_slots > 0) slots = std::min<int64_t>(slots, p.want_slots);   // --expert-cache N
+    slots = std::min<int64_t>(slots, (int64_t) p.n_layers * p.n_expert);
+    if (slots <= 0) {
+        basalt::log::warn("basalt mistral5", "no room on the card for a VRAM expert tier: every expert on the CPU");
+        return true;
+    }
+    if (!p.cache.open_sized(std::vector<int64_t>((size_t) slots, (int64_t) p.blob_bytes), p.n_layers, p.n_expert, err)) {
+        err = "mistral5: the VRAM expert tier: " + err;
+        return false;
+    }
+    p.res.assign((size_t) p.n_layers * p.n_expert, -1);
+    p.lend_from = slots >= p.n_expert ? slots - p.n_expert : -1;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Fill> list;
+    if (!p.profile.empty()) {
+        for (const auto& [l, e] : p.profile) {
+            if ((int64_t) list.size() >= slots) break;
+            const int32_t s = p.cache.admit(l, e);
+            if (s == core::kNotResident) break;
+            list.push_back({l, e, s});
+        }
+    } else {
+        p.cache.set_per_layer_admission(true);   // the first routed of each layer take its share
+    }
+    if (!p.fill(list) || cudaEventSynchronize(p.fill_ev) != cudaSuccess) {
+        err = "mistral5: filling the VRAM expert tier failed";
+        return false;
+    }
+    for (const Fill& f : list) p.res[(size_t) f.layer * p.n_expert + f.expert] = f.slot;
+    if (!list.empty() && !p.cache.verify_slot(list[0].slot, p.src.blob(list[0].layer, list[0].expert), err, (int64_t) p.blob_bytes)) {
+        err = "mistral5: the VRAM tier's first slot: " + err;
+        return false;
+    }
+    p.cache.note_filled((int64_t) list.size());
+    if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) return false;
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // --resident-budget-gib: the hottest experts the card does not hold, by the profile, copied into page-locked RAM
+    // (core::ResidentCopy); the source serves them from there, the rest from the pack
+    if (p.ram_budget > 0 && !list.empty()) {
+        const auto r0 = std::chrono::steady_clock::now();
+        std::string e;
+        if (p.src.ram().pin_cache_complement(p.cache, e, true, {}, -1, platform::ram_reserve(), p.ram_budget, &p.profile))
+            basalt::log::info("basalt mistral5", "RAM expert tier: %.2f GiB of experts in page-locked RAM (%.1f%%), read in "
+                              "%.1f s", (double) p.src.ram().resident_bytes() / 1073741824.0,
+                              100.0 * (double) p.src.ram().resident_bytes() / (double) p.src.expert_bytes(),
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count());
+        else
+            basalt::log::warn("basalt mistral5", "no RAM expert tier (%s): the rest are read from the pack", e.c_str());
+    } else if (p.ram_budget > 0) {
+        basalt::log::warn("basalt mistral5", "--resident-budget-gib needs an expert profile (--expert-profile or "
+                          "--expert-profile-save's file): no RAM expert tier");
+    }
+    basalt::log::info("basalt mistral5", "VRAM expert tier: %lld slots (%.2f GiB, %.1f%% of the experts), %s; the last %d "
+                      "lent to long prompts", (long long) slots, (double) slots * stride / 1073741824.0,
+                      100.0 * slots / ((double) p.n_layers * p.n_expert),
+                      list.empty() ? "filled as the windows route (no profile)"
+                                   : ("filled from the profile in " + std::to_string((int) (s * 1000)) + " ms").c_str(),
+                      p.lend_from >= 0 ? p.n_expert : 0);
+    return true;
+}
+
+std::vector<unsigned long long> Experts::lend(cudaStream_t stream, std::string& err) {
+    Impl& p = *impl_;
+    std::vector<unsigned long long> out;
+    if (p.lend_from < 0 || !p.land(err)) return out;
+    for (size_t i = 0; i < p.res.size(); ++i)
+        if (p.res[i] >= p.lend_from) {
+            p.lent.push_back({(int32_t) (i / p.n_expert), (int32_t) (i % p.n_expert), p.res[i]});
+            p.res[i] = -1;
+        }
+    if (!p.place(stream, err)) return out;
+    for (int s = 0; s < p.n_expert; ++s) out.push_back((unsigned long long) p.cache.device_slot((int32_t) (p.lend_from + s)));
+    return out;
+}
+
+bool Experts::give_back(cudaStream_t stream, std::string& err) {
+    Impl& p = *impl_;
+    if (p.lent.empty()) return true;
+    cudaEvent_t through = nullptr;   // the loan's last reads are done before the slots are written
+    if (cudaEventCreateWithFlags(&through, cudaEventDisableTiming) != cudaSuccess) return false;
+    cudaEventRecord(through, stream);
+    cudaStreamWaitEvent(p.fill_st, through, 0);
+    cudaEventDestroy(through);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!p.fill(p.lent) || cudaEventSynchronize(p.fill_ev) != cudaSuccess) {
+        err = "mistral5: reading the lent experts back failed";
+        return false;
+    }
+    for (const Fill& f : p.lent) p.res[(size_t) f.layer * p.n_expert + f.expert] = f.slot;
+    basalt::log::info("basalt mistral5", "the prompt's loan: %zu experts read back in %.0f ms", p.lent.size(),
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    p.lent.clear();
+    return p.place(stream, err);
+}
+
+void Experts::save_profile(const char* why) {
+    Impl& p = *impl_;
+    if (p.profile_save.empty()) return;
+    std::vector<uint8_t> resident(p.heat.size(), 0);
+    for (size_t i = 0; i < p.res.size(); ++i) resident[i] = p.res[i] >= 0;
+    for (const Fill& f : p.lent) resident[(size_t) f.layer * p.n_expert + f.expert] = 1;
+    std::string e;
+    const auto ranked = core::rank_learned_profile(p.n_layers, p.n_expert, resident, p.heat, p.profile);
+    if (core::write_expert_profile(p.profile_save, p.n_layers, p.n_expert, ranked, e))
+        basalt::log::info("basalt mistral5", "expert profile saved to %s (%s)", p.profile_save.c_str(), why);
+    else
+        basalt::log::warn("basalt mistral5", "the expert profile was not saved: %s", e.c_str());
 }
 
 bool Experts::off_card() const { return impl_->off; }
@@ -306,7 +575,19 @@ bool Experts::failed(std::string& err) const {
 }
 
 int64_t Experts::lookups() const { return card_pairs() + cpu_pairs(); }
-int64_t Experts::card_pairs() const { return 0; }
+int64_t Experts::card_pairs() const { return impl_->card_pairs; }
+
+Experts::Clock Experts::clock() const {
+    const Impl& p = *impl_;
+    Clock c;
+    c.read_ms = (double) p.read_ns.load() / 1e6;
+    c.pool_ms = (double) p.pool_ns.load() / 1e6;
+    c.visits = p.visits.load();
+    c.file_mb = (double) p.src.file_read_bytes() / 1e6;
+    c.file_blobs = p.src.file_reads();
+    c.ram_blobs = p.src.ram_reads();
+    return c;
+}
 int64_t Experts::cpu_pairs() const { return impl_->cpu_pairs.load(std::memory_order_relaxed); }
 cpu::ExpertPool* Experts::pool() const { return impl_->pool.get(); }
 core::FileExpertSource& Experts::source() { return impl_->src; }

@@ -35,9 +35,12 @@ public:
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
-    /// The buffers for chunks of `rows` rows, groups of up to `group` rows, a layer of expert slots and the stager.
+    /// The buffers for chunks of `rows` rows, groups of up to `group` rows, and the stager.
     bool init(int rows, int64_t group, std::string& err);
-    /// The device bytes init takes for chunks of `rows` rows.
+    /// A read's layer of expert slots: the VRAM tier's loan (Experts::lend), returned by end_read.
+    bool begin_read(cudaStream_t st, std::string& err);
+    bool end_read(cudaStream_t st, std::string& err);
+    /// The device bytes init takes for chunks of `rows` rows (the experts' slots are the tier's).
     static uint64_t device_bytes(const Mistral5Model& m, int rows);
     int rows() const { return rows_; }
     int64_t group() const { return group_; }
@@ -96,9 +99,9 @@ private:
     std::vector<cudaEvent_t> copied_;   // [n_expert / kGroup]
     // the pass's experts
     int32_t* blk_ = nullptr;          // [n_expert / kGroup][kGroup + 1]
-    uint8_t* slots_ = nullptr;        // [n_expert] blobs
+    std::vector<unsigned long long> slots_;   // [n_expert] the loan's slots: expert e of the pass in slots_[e]
     uint64_t slot_bytes_ = 0;
-    unsigned long long* tab_ = nullptr;   // [n_expert] their addresses
+    unsigned long long* tab_ = nullptr;      // [n_expert] the same, on the card
     int layer_ = -1;
     int cur_ = 0;   // the current chunk
     double wait_s_ = 0;

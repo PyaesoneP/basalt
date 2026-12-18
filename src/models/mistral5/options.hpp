@@ -11,6 +11,9 @@ struct Options : program::CommonOptions {
     int prefill_chunk = -1;
     /// --prefill-layer-major N: a prompt read in groups of up to N rows, each block by block (prompt.hpp).
     int64_t prefill_layer_major = 32768;
+    /// --expert-profile-save FILE: the routing this run saw, ranked as a profile (core::rank_learned_profile) at the
+    /// end; a later start with it places from it when it exists (before --expert-profile).
+    std::string expert_profile_save;
 };
 
 }  // namespace basalt::models::mistral5

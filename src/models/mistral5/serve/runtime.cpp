@@ -69,7 +69,10 @@ public:
         return false;
     }
     void sleep_command(bool, std::string& e) override { e = "SLEEP: mistral5 keeps no expert slots on the card yet"; }
-    void between_requests(const std::string&) override {}
+    // --expert-profile-save at QUIT (the loan is back by then: requests return it before they end)
+    void between_requests(const std::string& line) override {
+        if (line == "QUIT") m_.experts()->save_profile("QUIT");
+    }
     Flow run_request() override;
     void enc_command(const std::string&) override {
         std::printf("ENC ERR mistral5's image encoder is not ported yet\n");
