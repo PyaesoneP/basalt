@@ -13,6 +13,7 @@
 #include "unicode_flags.hpp"
 
 namespace basalt::program::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
+#include "pretok_cased.hpp"
 
 using basalt::program::Tokenizer;
 
@@ -108,6 +109,34 @@ void synthetic() {
     CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    // ignore_merges: a piece that is an entry is that token (abc, which the merges build as a, bc); others still merge
+    Tokenizer whole;
+    whole.set_pretokenize(kQwen35);
+    whole.set_ignore_merges(true);
+    CHECK(whole.load(vocab, merges, types, err));
+    CHECK(whole.encode("abc", false, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{257}));
+    CHECK(whole.encode("abcx", false, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
+    CHECK(whole.encode("x<|ctl|>y", true, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
+
+    // Tekken's split (pretok_cased without contractions, digits in threes from the run's end), as the release's
+    // expression splits these under Python's regex
+    auto tek = [](std::string_view s) {
+        std::vector<size_t> ends;
+        basalt::program::tokenizer::pretok_cased(s.data(), s.size(), ends, {false, true});
+        std::vector<std::string> out;
+        size_t start = 0;
+        for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
+        return out;
+    };
+    CHECK((tek("HTTPServer it's 1234567 x") ==
+           std::vector<std::string>{"HTTPServer", " it", "'s", " ", "1", "234", "567", " x"}));
+    CHECK((tek("Hello  World\r\n\r\n  ok") == std::vector<std::string>{"Hello", " ", " World", "\r\n\r\n", " ", " ok"}));
+    CHECK((tek("caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87!!\n/x") ==
+           std::vector<std::string>{"caf\xC3\xA9", " \xE4\xB8\xAD\xE6\x96\x87", "!!\n/", "x"}));
+    CHECK((tek("aB12 ,,3") == std::vector<std::string>{"a", "B", "12", " ,,", "3"}));
 
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {

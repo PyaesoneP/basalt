@@ -140,6 +140,12 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         auto it = by_bytes.find(std::string_view(&c, 1));
         if (it != by_bytes.end()) byte_id_[b] = it->second;
     }
+    whole_.clear();
+    if (ignore_merges_) {   // the plain entries only: a special token's text is a literal, never a piece
+        whole_.reserve(by_bytes.size());
+        for (const auto& [bytes_of, id] : by_bytes)
+            if (!special_[(size_t) id]) whole_.emplace(bytes_of, id);
+    }
 
     // merges.txt -> open-addressed table; a repeated pair keeps its last rank
     size_t n_merges = 0;
@@ -353,6 +359,13 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 slot = (slot + 1) & (memo_.size() - 1);
             }
             if (hit) continue;
+        }
+        if (ignore_merges_) {
+            const auto w = whole_.find(std::string_view(p, n));
+            if (w != whole_.end()) {
+                out.push_back(w->second);
+                continue;
+            }
         }
         const size_t before = out.size();
         if (!merge_piece((const uint8_t*) p, n, out, err)) return false;
