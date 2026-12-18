@@ -143,6 +143,20 @@ __global__ void round_bf16_kernel(const float* __restrict__ x, float* __restrict
         y[i] = bf16_rn(x[i]);
 }
 
+__global__ void round_bf16_pack_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = (uint16_t) (__float_as_uint(bf16_rn(x[i])) >> 16);
+}
+
+__global__ void relu2_routed_range_kernel(float* __restrict__ x, int width, const int32_t* __restrict__ first,
+                                          const int32_t* __restrict__ end, float cap) {
+    const int64_t a = (int64_t) *first * width, n = (int64_t) (*end - *first) * width;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = fmaxf(bf16_rn(cap * tanhf(x[a + i] / cap)), 0.0f);
+        x[a + i] = v * v;
+    }
+}
+
 __global__ void mask_off_card_kernel(const int32_t* __restrict__ ids, int n, const unsigned long long* __restrict__ tab,
                                      int32_t* __restrict__ out) {
     for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) {
@@ -455,6 +469,19 @@ void round_bf16(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     round_bf16_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
     check("round_bf16");
+}
+
+void round_bf16_pack(const float* x, uint16_t* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    round_bf16_pack_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+    check("round_bf16_pack");
+}
+
+void relu2_routed_range(float* x, int width, const int32_t* first, const int32_t* end, int64_t max_rows, float cap,
+                        void* stream) {
+    if (max_rows <= 0) return;
+    relu2_routed_range_kernel<<<elems_grid(max_rows * width), 256, 0, (cudaStream_t) stream>>>(x, width, first, end, cap);
+    check("relu2_routed_range");
 }
 
 void mask_off_card(const int32_t* ids, int n, const unsigned long long* tab, int32_t* out, void* stream) {

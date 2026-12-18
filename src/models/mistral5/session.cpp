@@ -4,7 +4,10 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/options.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
 
@@ -32,12 +35,13 @@ int64_t wide_width(const Geometry& g) {
 
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, int64_t score_cap, A&& a) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
     w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
+    w.conv = f((int64_t) R * g.gdp.conv_cols()), w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n));
     w.proj = f(R * proj_width(g));
     w.go = f((int64_t) R * g.gdp.out_cols()), w.gn = f((int64_t) R * g.gdp.out_cols());
     w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
@@ -57,7 +61,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.ex_xq = a(mxp::act_bytes(R, LT)), w.ex_hq = a(mxp::act_bytes(P, F));
     w.ex_h = f(P * F);
     w.ex_rows = f(P * LT);
-    w.score_cap = (int64_t) R * context;
+    w.score_cap = score_cap;
     w.pass = R;
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
@@ -106,7 +110,7 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
 // The MTP chain's own scratch (one row).
 template <class A>
 void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
-    lay_work(d.w, g, 1, context, a);
+    lay_work(d.w, g, 1, context, context, a);
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
@@ -114,7 +118,25 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 
+// A chunk's attention scores take at most this many floats: its rows go in passes of that many keys' rows.
+constexpr int64_t kChunkScores = 32ll << 20;
+
 }  // namespace
+
+void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const std::function<void*(size_t)>& a) {
+    lay_work(w, g, R, context, std::min<int64_t>((int64_t) R * context, std::max<int64_t>(kChunkScores, context)), a);
+}
+
+uint64_t chunk_work_bytes(const Geometry& g, int R, int64_t context) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    Work w;
+    lay_chunk_work(w, g, R, context, [&](size_t bytes) -> void* {
+        sum += malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    });
+    return sum;
+}
 
 uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     uint64_t sum = 0;
@@ -124,7 +146,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         return mark;
     };
     Work w;
-    lay_work(w, g, kRows, context, count);
+    lay_work(w, g, kRows, context, kRows * context, count);
     Own o;
     lay_own(o, g, context, kv, mtp, count);
     if (mtp) {
@@ -134,8 +156,11 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     return sum + (128ull << 20);   // and the graphs
 }
 
+Session::Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    prompt_.reset();
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -157,7 +182,7 @@ void* Session::alloc(size_t bytes, bool& ok) {
 
 bool Session::work_init(Work& w, int R, std::string& err) {
     bool ok = true;
-    lay_work(w, g_, R, m_.context(), [&](size_t b) { return alloc(b, ok); });
+    lay_work(w, g_, R, m_.context(), (int64_t) R * m_.context(), [&](size_t b) { return alloc(b, ok); });
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";
@@ -242,6 +267,31 @@ bool Session::init(std::string& err) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;
+    }
+    // the prompt path: chunks as wide as --prefill-chunk, or the widest the card has room for beside a reserve
+    const Options& opt = static_cast<const Options&>(m_.options());
+    if (opt.prefill_chunk != 0) {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const uint64_t keep = 400ull << 20;   // the graphs the windows capture later
+        int rows = opt.prefill_chunk > 0 ? (opt.prefill_chunk + 127) / 128 * 128 : 0;
+        if (opt.prefill_chunk < 0)
+            for (int r : {4096, 2048, 1024, 512})
+                if (PromptPath::device_bytes(m_, r) + keep <= free_b) {
+                    rows = r;
+                    break;
+                }
+        if (rows > 0) {
+            prompt_ = std::make_unique<PromptPath>(m_);
+            const int64_t group = opt.prefill_layer_major > 0 ? opt.prefill_layer_major : rows;
+            if (!prompt_->init(rows, group, err)) return false;
+            basalt::log::info("basalt mistral5", "prompts: chunks of %d rows, layer by layer in groups of up to %lld rows "
+                              "(%.0f MiB on the card with a layer of experts)", rows, (long long) prompt_->group(),
+                              (double) PromptPath::device_bytes(m_, rows) / 1048576.0);
+        } else {
+            basalt::log::warn("basalt mistral5", "no room on the card for prompt chunks and a layer of experts: prompts "
+                              "read in windows");
+        }
     }
     return true;
 }

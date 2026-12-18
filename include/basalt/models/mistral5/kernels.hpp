@@ -51,6 +51,12 @@ void relu2_dense(const float* x, float* y, int64_t n, float cap, void* stream);
 void relu2_routed(const float* x, float* y, int64_t n, float cap, void* stream);
 /// y = bf16(x) over n values, kept as fp32: the rows a BF16 product reads, as the reference rounds its activations.
 void round_bf16(const float* x, float* y, int64_t n, void* stream);
+/// y = bf16(x) over n values as BF16 bits (round to nearest even): a cuBLAS product's input rows.
+void round_bf16_pack(const float* x, uint16_t* y, int64_t n, void* stream);
+/// relu2_routed over rows [*first, *end) of x (`width` values a row; first and end on the device, at most max_rows rows
+/// between them), in place: a staged group's experts' hidden rows.
+void relu2_routed_range(float* x, int width, const int32_t* first, const int32_t* end, int64_t max_rows, float cap,
+                        void* stream);
 /// out[p] = ids[p] where tab[ids[p]] != 0 (the expert is on the card), else -1, over n pairs: the card's share of a
 /// window's pairs for a sort that leaves negative ids out.
 void mask_off_card(const int32_t* ids, int n, const unsigned long long* tab, int32_t* out, void* stream);

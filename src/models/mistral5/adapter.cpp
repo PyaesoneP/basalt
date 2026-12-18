@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include "models/mistral5/meta.hpp"
+#include "models/mistral5/options.hpp"
 #include "models/mistral5/run.hpp"
 
 #include "pretok_cased.hpp"
@@ -27,11 +28,16 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     int run(program::CommonOptions& o, std::vector<program::GpuCard>&) const override { return run_model(o, pretokenizer()); }
     // --spec N: windows of up to N rows, the MTP block drafting N - 1 tokens after each (at most kMaxDrafts)
+    // --prefill-chunk N: a prompt chunk's rows (0: decode windows only)
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (name != "--spec") return false;
-        o.spec = std::atoi(args.next("--spec"));
+        if (name == "--spec") o.spec = std::atoi(args.next("--spec"));
+        else if (name == "--prefill-chunk") static_cast<Options&>(o).prefill_chunk = std::atoi(args.next("--prefill-chunk"));
+        else if (name == "--prefill-layer-major")
+            static_cast<Options&>(o).prefill_layer_major = std::atoll(args.next("--prefill-layer-major"));
+        else return false;
         return true;
     }
+    std::unique_ptr<program::CommonOptions> make_options() const override { return std::make_unique<Options>(); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {

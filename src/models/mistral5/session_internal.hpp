@@ -23,7 +23,9 @@
 
 #include <cuda_runtime.h>
 
+#include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -38,6 +40,7 @@ struct Work {
     float *streams = nullptr;                                   // [R][kStreams][E]
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
+    float *conv = nullptr, *ab = nullptr;                       // a chunk's DeltaProduct convolution and decay rows
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
@@ -77,9 +80,16 @@ struct Drafts {
     int pending = 0;
 };
 
+/// The scratch of a prompt chunk of `R` rows (the attention's scores in passes of a bounded size).
+void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const std::function<void*(size_t)>& a);
+/// The device bytes lay_chunk_work takes.
+uint64_t chunk_work_bytes(const Geometry& g, int R, int64_t context);
+
+class PromptPath;
+
 class Session final : public model::ModelSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m);
     ~Session() override;
     bool init(std::string& err);
 
@@ -129,7 +139,11 @@ private:
     /// y [rows][ld_y] = bf16(x) [rows][K] . w^T, w BF16 [n_out][K].
     void bf16(Work& w, const uint16_t* wt, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
-    void gdp(Work& w, const BlockWeights& b, int rows);
+    void block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window);
+    // session_prompt.cpp: a read of `n` rows at pos0 layer by layer, in groups (prompt.hpp)
+    bool read_layers(const int32_t* tokens, int n, int64_t pos0, const model::PrefillRequest& r, std::string& err);
+    friend class PromptPath;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
@@ -170,6 +184,7 @@ private:
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;
+    std::unique_ptr<PromptPath> prompt_;     // null: prompts read in windows
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;

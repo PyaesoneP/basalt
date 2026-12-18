@@ -309,5 +309,6 @@ int64_t Experts::lookups() const { return card_pairs() + cpu_pairs(); }
 int64_t Experts::card_pairs() const { return 0; }
 int64_t Experts::cpu_pairs() const { return impl_->cpu_pairs.load(std::memory_order_relaxed); }
 cpu::ExpertPool* Experts::pool() const { return impl_->pool.get(); }
+core::FileExpertSource& Experts::source() { return impl_->src; }
 
 }  // namespace basalt::models::mistral5

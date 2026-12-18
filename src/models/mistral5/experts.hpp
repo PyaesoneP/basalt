@@ -14,6 +14,9 @@
 namespace basalt::kernels::cpu {
 class ExpertPool;
 }
+namespace basalt::core {
+class FileExpertSource;
+}
 
 namespace basalt::models::mistral5 {
 
@@ -58,6 +61,8 @@ public:
     int64_t card_pairs() const;
     int64_t cpu_pairs() const;
     kernels::cpu::ExpertPool* pool() const;
+    /// The pack's experts (the prompt path's staging reads them).
+    core::FileExpertSource& source();
 
 private:
     struct Impl;
