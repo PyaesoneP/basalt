@@ -1,8 +1,9 @@
 // tests/kernels/cpu/mxfp4_mx8_test.cpp - mxfp4_mx8.hpp at Mistral 5 Nano's expert shapes (up [4096 x 768], down
 // [768 x 4096]):
-//   - mxfp8_round_rows bitwise against a scalar reference of the reference's rule (the block scale from amax / 448, the
-//     E4M3 code found on the exact grid, ties to even), over random rows with blocks spanning many binades, zeros, a
-//     block whose amax is exactly 448 x 2^k; a block at the 2^-127 scale (code x 2^-127 is no fp32 value) is left out;
+//   - mxfp8_round_rows bitwise against a scalar reference of the reference's rule (the block scale from
+//     amax * fl(1 / 448) rounded up, a subnormal ratio only above 2^-127, a zero scale giving zeros; the E4M3 code found
+//     on the exact grid, ties to even), over random rows with blocks spanning many binades, zeros, a block whose amax is
+//     exactly 448 x 2^k, and tiny blocks on both sides of the zero scale;
 //   - the same values as the GPU prompt path's MXFP8 planes (prefill::mxfp8::quantize_tokens), decoded;
 //   - mxfp4_f32_rows against an FP64 dot over the decoded E2M1 weights, and a token's result the same bits at every nt;
 //   - a microbench line: one thread, one expert's up and down rows, for 1 and 16 tokens.
@@ -54,22 +55,26 @@ double e4m3_round(double v) {
     return best;
 }
 
-// The reference rule, scalar: scale exponent ceil(log2(amax / 448)) taken from the float ratio's bits.
+// The reference rule, scalar, from its description: the UE8M0 scale s = 127 + ceil(log2(ratio)) for a normal
+// ratio = amax * fl(1 / 448) (at most 254), 1 for a subnormal ratio above 2^-127, 0 below (and for amax 0); 1 / scale
+// is 0 at s = 0, so the block becomes zeros.
 void ref_round(const float* x, float* y, int64_t n) {
     for (int64_t b = 0; b < n; b += 32) {
         float amax = 0;
         for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[b + i]));
-        int e = -127;
-        if (amax > 0) {
-            const float ratio = amax / 448.0f;
+        const float ratio = amax * (1.0f / 448.0f);
+        int s = 0;
+        if (ratio >= std::ldexp(1.0f, -126)) {
             int ex;
             const float fr = std::frexp(ratio, &ex);   // ratio = fr * 2^ex, fr in [0.5, 1)
-            e = fr == 0.5f ? ex - 1 : ex;               // ceil(log2(ratio))
-            e = std::max(-127, std::min(127, e));
+            s = std::min(254, 127 + (fr == 0.5f ? ex - 1 : ex));   // 127 + ceil(log2(ratio))
+        } else if (ratio > std::ldexp(1.0f, -127)) {
+            s = 1;
         }
         for (int i = 0; i < 32; ++i) {
-            const double v = std::min(448.0, std::max(-448.0, std::ldexp((double) x[b + i], -e)));
-            y[b + i] = std::copysign((float) std::ldexp(e4m3_round(v), e), x[b + i]);
+            if (s == 0) { y[b + i] = std::copysign(0.0f, x[b + i]); continue; }
+            const double v = std::min(448.0, std::max(-448.0, std::ldexp((double) x[b + i], 127 - s)));
+            y[b + i] = std::copysign((float) std::ldexp(e4m3_round(v), s - 127), x[b + i]);
         }
     }
 }
@@ -82,11 +87,18 @@ std::vector<float> random_rows(int rows, int cols, std::mt19937& rng) {
         const float s = std::ldexp(1.0f, binade(rng));
         for (int i = 0; i < 32; ++i) x[b + i] = nd(rng) * s * std::ldexp(1.0f, binade(rng) / 3);
     }
-    // edge blocks: zeros, amax exactly 448 x 2^k, a subnormal scale, a single value
+    // edge blocks: zeros, amax exactly 448 x 2^k, a single value, and tiny blocks: amax exactly 448 x 2^-127 (the
+    // ratio 2^-127 or a step from it: the zero scale or 1), 2^-118 (a subnormal ratio above 2^-127: scale 1), 2^-121
+    // (below: zeros), 448 x 2^-126 (the smallest normal ratio)
     for (int i = 0; i < 32; ++i) x[i] = 0.f;
     for (int i = 0; i < 32; ++i) x[32 + i] = (i == 5 ? 448.0f * 0.25f : nd(rng) * 0.01f);
-    for (int i = 0; i < 32; ++i) x[64 + i] = nd(rng) * 1e-38f;
-    for (int i = 0; i < 32; ++i) x[96 + i] = i == 31 ? -3.0f : 0.f;
+    for (int i = 0; i < 32; ++i) x[64 + i] = i == 31 ? -3.0f : 0.f;
+    const float tiny[4] = {std::ldexp(448.0f, -127), std::ldexp(1.0f, -118), std::ldexp(1.0f, -121), std::ldexp(448.0f, -126)};
+    for (int k = 0; k < 4; ++k) {
+        float* blk = x.data() + 96 + 32 * k;
+        for (int i = 0; i < 32; ++i) blk[i] = tiny[k] * std::max(-1.0f, std::min(1.0f, nd(rng) * 0.4f));
+        blk[7] = -tiny[k];
+    }
     return x;
 }
 
@@ -99,7 +111,7 @@ void test_round() {
     ref_round(x.data(), ref.data(), (int64_t) x.size());
     int64_t diff = 0;
     for (size_t i = 0; i < x.size(); ++i)
-        if (i / 32 != 2 && std::memcmp(&got[i], &ref[i], 4) != 0 && ++diff <= 8)   // block 2: the 2^-127 scale
+        if (std::memcmp(&got[i], &ref[i], 4) != 0 && ++diff <= 8)
             std::printf("  value %zu (block %zu): x %.9g got %.9g rule %.9g\n", i, i / 32, x[i], got[i], ref[i]);
     expect(diff == 0, "mxfp8_round_rows against the scalar rule");
 

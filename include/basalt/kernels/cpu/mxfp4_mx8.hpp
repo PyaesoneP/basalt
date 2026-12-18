@@ -8,9 +8,10 @@
 
 namespace basalt::kernels::cpu {
 
-/// y = x rounded to MXFP8 (n a multiple of 32): per 32 values the scale 2^e, e = ceil(log2(amax / 448)) clamped to
-/// [-127, 127] (amax 0: e = -127), each value x / 2^e rounded to the nearest E4M3 (ties to even, saturating at 448), times
-/// 2^e. y may be x. A block at e = -127 (amax below 448 x 2^-127) gives code x 2^-127 rounded to fp32.
+/// y = x rounded to MXFP8 (n a multiple of 32) by the reference's rule: per 32 values the UE8M0 scale s from
+/// ratio = amax * fl(1 / 448) rounded up to a power of two (a subnormal ratio only above 2^-127; s at most 254), each
+/// value times 1 / 2^(s - 127) rounded to the nearest E4M3 (ties to even, saturating at 448), times 2^(s - 127). A block
+/// at s = 0 (amax 0, or the ratio at most 2^-127) becomes zeros of x's signs. y may be x.
 void mxfp8_round_rows(const float* x, float* y, int64_t n);
 
 /// out[t][r] = w_r . a[t] for rows [r0, r1): rows of ggml block_mxfp4 (k / 32 blocks of 17 bytes, `row_bytes` apart) and

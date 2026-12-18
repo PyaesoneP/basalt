@@ -12,26 +12,22 @@ namespace {
 constexpr int kQK = 32;              // values a block
 constexpr size_t kBlock = 17;        // a block's bytes: the UE8M0 scale, then 16 bytes of E2M1 pairs
 
-inline float exp2i(int e) {          // 2^e for e in [-127, 127], as the float's bits
-    uint32_t b = e >= -126 ? (uint32_t) (e + 127) << 23 : 0x00400000u;   // 2^-127 is the subnormal 0x00400000
+inline float from_bits(uint32_t b) {
     float f;
     std::memcpy(&f, &b, 4);
     return f;
 }
 
-// The block's scale exponent from its largest magnitude: ceil(log2(amax / 448)), clamped.
-inline int block_exp(float amax) {
-    if (!(amax > 0.0f)) return -127;
-    const float ratio = amax / 448.0f;
+// The block's UE8M0 scale from its largest magnitude, the reference's rule (its fused quantizer in
+// mistral_large5/nvidia/wide_residual.py): ratio = amax * fl(1 / 448), rounded up to a power of two from its bits (a
+// subnormal ratio only above 2^-127), at most 254.
+inline uint32_t block_e8m0(float amax) {
     uint32_t bits;
+    const float ratio = amax * (1.0f / 448.0f);
     std::memcpy(&bits, &ratio, 4);
-    int e;
-    if ((bits >> 23) == 0) {   // subnormal ratio: below 2^-126
-        e = -126;
-    } else {
-        e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-    }
-    return e < -127 ? -127 : e > 127 ? 127 : e;
+    const uint32_t ex = (bits >> 23) & 0xFFu, man = bits & 0x7FFFFFu;
+    const uint32_t up = man != 0u && (ex != 0u || man > 0x400000u) ? 1u : 0u;
+    return ex + up < 254u ? ex + up : 254u;
 }
 
 // Eight values (already divided by the block scale, |v| <= 448) rounded to E4M3, ties to even: the step is 2^(E - 3)
@@ -128,9 +124,11 @@ void mxfp8_round_rows(const float* x, float* y, int64_t n) {
             v[i] = _mm256_loadu_ps(x + b + 8 * i);
             m = _mm256_max_ps(m, _mm256_and_ps(v[i], absmask));
         }
-        const int e = block_exp(hmax(m));
-        const __m256 inv = _mm256_set1_ps(exp2i(-e < 127 ? -e : 127)), scale = _mm256_set1_ps(exp2i(e));
-        // e = -127 (an all-zero or tiny block): 2^127 overflows nothing, the block's values are below 2^-118
+        const uint32_t e8 = block_e8m0(hmax(m));
+        // the reference's 1 / scale: 0 at e8m0 0 (the block goes to zeros, signs kept), the bits (254 - e8m0) << 23
+        // otherwise; the scale itself is a normal float for e8m0 >= 1
+        const __m256 inv = _mm256_set1_ps(e8 == 0u ? 0.0f : from_bits((254u - e8) << 23));
+        const __m256 scale = _mm256_set1_ps(from_bits((e8 == 0u ? 1u : e8) << 23));
         for (int i = 0; i < 4; ++i)
             _mm256_storeu_ps(y + b + 8 * i, _mm256_mul_ps(round_e4m3(_mm256_mul_ps(v[i], inv)), scale));
     }

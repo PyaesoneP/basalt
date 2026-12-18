@@ -119,17 +119,14 @@ __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols,
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
+    // the reference's rule (its fused quantizer, mistral_large5/nvidia/wide_residual.py): ratio = amax * fl(1 / 448)
+    // rounded up to a power of two from its bits, a subnormal ratio only above 2^-127, at most 254; 1 / scale is 0 at
+    // e8m0 0 (the block becomes zeros)
+    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+    const uint32_t ex = (bits >> 23) & 0xFFu, man = bits & 0x7FFFFFu;
+    const uint32_t e8 = min(ex + (man != 0u && (ex != 0u || man > 0x400000u) ? 1u : 0u), 254u);
+    const uint8_t sb = (uint8_t) e8;
+    const float inv = e8 == 0u ? 0.0f : __uint_as_float((254u - e8) << 23);
 
     const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
     const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
