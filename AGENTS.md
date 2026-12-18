@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Basalt is a local inference engine for the Qwen4 mixture-of-experts family (Qwen3.8-Flash-Next and Qwen4-35B-A3B), built for NVIDIA Blackwell (sm_120) on Linux x86-64. A model runs on one Blackwell GPU, optionally with more GPUs as peer expert tiers, and system RAM holding the experts that do not fit. The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
+Basalt is a local inference engine for mixture-of-experts models (Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano), built for NVIDIA Blackwell (sm_120) on Linux x86-64. A model runs on one Blackwell GPU, optionally with more GPUs as peer expert tiers, and system RAM holding the experts that do not fit. The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
 
 ## Rules
 
