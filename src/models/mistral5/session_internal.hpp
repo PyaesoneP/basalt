@@ -1,0 +1,176 @@
+// src/models/mistral5/session_internal.hpp - one conversation of Mistral 5: its caches (each sparse attention layer's rows
+// by position, the MTP block's), the DeltaProduct layers' states, and the forward of a decode window replayed from a CUDA
+// graph per window shape.
+//
+// A row's result does not depend on the other rows of its call: the products take a fixed reduction order per column, the
+// experts compute per (row, slot) entry, the recurrence runs the rows in order with the arithmetic of one row at a time,
+// the attention splits a row's keys by its own key count and the glue runs a block per row. A window does not write the
+// DeltaProduct states: it reads the kept state and leaves its own after its last row beside it, with its rows' inputs;
+// the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
+//
+// Precision, as the reference runs it: the qscale products (attention, indexer queries, shared experts, dense MLPs, the
+// MTP input) are MXFP8 weights against MXFP8 activations of the rows (block 32, the reference's scale rule); the routed
+// experts MXFP4 against MXFP8; the DeltaProduct projections, the head, the router, the latent projections and the decay
+// inputs BF16 against BF16-rounded rows.
+#pragma once
+
+#include "basalt/core/graph.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/model.hpp"
+
+#include <cuda_runtime.h>
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace basalt::models::mistral5 {
+
+constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+
+/// The forward's scratch for `R` rows (a decode window's).
+struct Work {
+    int R = 0;
+    float *streams = nullptr;                                   // [R][kStreams][E]
+    float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
+    float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
+    float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
+    float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
+    float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
+    float *att = nullptr, *ffh = nullptr;
+    float *xb = nullptr;                                        // [R][max K of a BF16 product]: its rows rounded to BF16
+    void* xq = nullptr;                                         // MXFP8 planes of the widest product input
+    float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
+    int32_t* ids = nullptr;
+    // the experts on the card: the pairs masked to them, sorted by expert, their latent and hidden planes
+    int32_t *ex_ids = nullptr, *ex_bounds = nullptr, *ex_tok = nullptr, *ex_dst = nullptr, *ex_exp = nullptr, *ex_blk = nullptr;
+    void* ex_sort = nullptr;
+    void *ex_xq = nullptr, *ex_hq = nullptr;
+    float* ex_h = nullptr;                                      // [R k][n_ff_exp]
+    unsigned long long *ex_up = nullptr, *ex_dn = nullptr;      // [n_moe + 1][n_expert] up and down addresses (0: off)
+    float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
+    int64_t score_cap = 0;
+    int pass = 0;                                               // rows an attention pass takes at most
+    int32_t* sel = nullptr;                                     // [pass][top_k]
+    void* attn_scr = nullptr;
+    int32_t* io = nullptr;                                      // tokens [R], positions [R]
+};
+
+/// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
+struct Drafts {
+    Work w;
+    float* hin = nullptr;       // [E] the hidden state the first step reads
+    float* cat = nullptr;       // [2E]
+    float* x = nullptr;         // [E] the block's input after the projection
+    float* res = nullptr;       // [E]
+    float* logits = nullptr;    // [V]
+    float *lp = nullptr, *lp_scr = nullptr;
+    int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
+    int32_t* io_h = nullptr;    // pinned
+    float* lp_h = nullptr;      // pinned
+    std::map<int, core::CapturedGraph> graphs;
+    std::set<int> direct;
+    int pending = 0;
+};
+
+class Session final : public model::ModelSession {
+public:
+    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    ~Session() override;
+    bool init(std::string& err);
+
+    // session_decode.cpp
+    model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
+    model::Result copy_logits(int row, float* out) override;
+    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    /// The request's logit bias (n_vocab floats; null: none) for the draws that follow.
+    model::Result set_logit_bias(const float* bias);
+
+    // session_mtp.cpp
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+
+    // session_prompt.cpp
+    model::Result prefill_chunk(const model::PrefillRequest& r) override;
+
+    Mistral5Model& model() const { return m_; }
+
+private:
+    static model::Result stale() {
+        return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
+    }
+    // session.cpp
+    void* alloc(size_t bytes, bool& ok);
+    bool work_init(Work& w, int R, std::string& err);
+    bool settle(int64_t pos, std::string& err);
+    int64_t keys_of(int64_t last) const;
+    // session_forward.cpp
+    void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
+    bool check(std::string& err);
+    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 block-scaled tensor cores, the rows rounded to MXFP8.
+    void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
+    /// y [rows][ld_y] = bf16(x) [rows][K] . w^T, w BF16 [n_out][K].
+    void bf16(Work& w, const uint16_t* wt, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    void body(Work& w, int rows, int head, int64_t keys, bool window);
+    void gdp(Work& w, const BlockWeights& b, int rows);
+    void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
+              float* out);
+    void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
+                   bool keys_only);
+    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, float* out);
+    void card_experts(Work& w, const MoeWeights& mw, int rows);
+    void dense_ffn(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* out);
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+    // session_mtp.cpp
+    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    void draft_chain(int n);
+
+    Mistral5Model& m_;
+    const Geometry& g_;
+    cudaStream_t stream_ = nullptr;
+    std::vector<void*> bufs_;
+    std::vector<void*> pinned_;
+    Work w_;                                  // a window's
+    std::vector<SdsaCache> caches_;           // [sparse attention layer]
+    SdsaCache mtp_cache_;
+    // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
+    // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
+    float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
+    float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
+    size_t gs_floats_ = 0;
+    // a dense MXFP8 product's row bounds {0, r} and 128-row block bounds {0, ceil(r / 128)}, by rows r (0..kRows)
+    int32_t *dense_bounds_ = nullptr, *dense_blk_ = nullptr;
+    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
+    std::set<uint64_t> direct_;
+    float* logits_ = nullptr;                // [kRows][V]
+    float* lp_ = nullptr;
+    float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
+    float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
+    int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
+    int win_rows_ = 0;
+    std::vector<int32_t> win_tok_;           // its tokens
+    int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
+    Drafts ds_;
+    int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    cudaEvent_t stage_ev_[kStage] = {};
+    uint64_t stage_n_ = 0;
+    bool stale_ = false;
+    float* d_bias_ = nullptr;                // the request's logit bias
+    float* d_redraw_bias_ = nullptr;         // one redraw's
+    bool bias_on_ = false;
+    int32_t* d_hist_ = nullptr;
+    size_t d_hist_len_ = 0;
+    int history_len_ = 0;
+    kernels::SamplerParams sampling_;
+    int head_rows_ = 0;
+};
+
+}  // namespace basalt::models::mistral5

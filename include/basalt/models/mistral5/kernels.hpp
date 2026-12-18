@@ -43,6 +43,17 @@ void write_streams(float* streams, const float* update, const float* write, cons
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
+/// The reference's dense ReLU^2 (its BF16 product output in, its BF16 activation out): y = bf16(relu(cap tanh(bf16(x) /
+/// cap))^2), squared in fp32, over n values.
+void relu2_dense(const float* x, float* y, int64_t n, float cap, void* stream);
+/// The reference's routed-expert ReLU^2 (MXFP4 x MXFP8 experts): y = max(bf16(cap tanh(x / cap)), 0)^2 in fp32 over n
+/// values, as the CPU's gateless expert computes it (kernels/cpu/native_expert.cpp).
+void relu2_routed(const float* x, float* y, int64_t n, float cap, void* stream);
+/// y = bf16(x) over n values, kept as fp32: the rows a BF16 product reads, as the reference rounds its activations.
+void round_bf16(const float* x, float* y, int64_t n, void* stream);
+/// out[p] = ids[p] where tab[ids[p]] != 0 (the expert is on the card), else -1, over n pairs: the card's share of a
+/// window's pairs for a sort that leaves negative ids out.
+void mask_off_card(const int32_t* ids, int n, const unsigned long long* tab, int32_t* out, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);

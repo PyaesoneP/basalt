@@ -117,6 +117,40 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
+__device__ __forceinline__ float bf16_rn(float v) {   // round to the nearest BF16, ties to even (NaN kept quiet)
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return __uint_as_float(u | 0x00400000u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return __uint_as_float(u & 0xffff0000u);
+}
+
+__global__ void relu2_dense_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = fmaxf(cap * tanhf(bf16_rn(x[i]) / cap), 0.0f);
+        y[i] = bf16_rn(v * v);
+    }
+}
+
+__global__ void relu2_routed_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = fmaxf(bf16_rn(cap * tanhf(x[i] / cap)), 0.0f);
+        y[i] = v * v;
+    }
+}
+
+__global__ void round_bf16_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = bf16_rn(x[i]);
+}
+
+__global__ void mask_off_card_kernel(const int32_t* __restrict__ ids, int n, const unsigned long long* __restrict__ tab,
+                                     int32_t* __restrict__ out) {
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) {
+        const int32_t e = ids[p];
+        out[p] = e >= 0 && tab[e] != 0 ? e : -1;
+    }
+}
+
 __global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = a[i] + b[i];
@@ -403,6 +437,30 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     relu2_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n, cap);
     check("relu2");
+}
+
+void relu2_dense(const float* x, float* y, int64_t n, float cap, void* stream) {
+    if (n <= 0) return;
+    relu2_dense_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n, cap);
+    check("relu2_dense");
+}
+
+void relu2_routed(const float* x, float* y, int64_t n, float cap, void* stream) {
+    if (n <= 0) return;
+    relu2_routed_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n, cap);
+    check("relu2_routed");
+}
+
+void round_bf16(const float* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    round_bf16_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+    check("round_bf16");
+}
+
+void mask_off_card(const int32_t* ids, int n, const unsigned long long* tab, int32_t* out, void* stream) {
+    if (n <= 0) return;
+    mask_off_card_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, n, tab, out);
+    check("mask_off_card");
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,

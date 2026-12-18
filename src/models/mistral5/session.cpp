@@ -1,0 +1,314 @@
+// src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows and session_bytes.
+#include "models/mistral5/session_internal.hpp"
+
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/experts.hpp"
+
+#include <algorithm>
+
+namespace basalt::models::mistral5 {
+namespace bk = basalt::kernels;
+namespace mxp = basalt::prefill::mxfp8;
+
+namespace {
+
+// What cudaMalloc takes for `bytes` (its granules).
+uint64_t malloc_bytes(uint64_t bytes) {
+    constexpr uint64_t kPage = 2ull << 20, kSmall = 512;
+    return bytes > (1ull << 20) ? (bytes + kPage - 1) / kPage * kPage : (bytes + kSmall - 1) / kSmall * kSmall;
+}
+
+int64_t proj_width(const Geometry& g) {
+    return std::max<int64_t>((int64_t) g.gdp.conv_cols() + g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim + 2 * g.head_dim);
+}
+
+// The widest input or output of an MXFP8 product or the ReLU^2 between two: the dense MLP's, the experts', the
+// attention's, the MTP's input.
+int64_t wide_width(const Geometry& g) {
+    return std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
+}
+
+// The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
+template <class A>
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
+    const int64_t E = g.n_embd, P = (int64_t) R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    w.R = R;
+    w.streams = f((int64_t) R * kStreams * E);
+    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
+    w.proj = f(R * proj_width(g));
+    w.go = f((int64_t) R * g.gdp.out_cols()), w.gn = f((int64_t) R * g.gdp.out_cols());
+    w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);
+    w.att = f((int64_t) R * g.n_head * g.head_dim);
+    const int64_t wide = wide_width(g);
+    w.ffh = f(R * wide);
+    w.xb = f(R * E);
+    w.xq = a(mxp::act_bytes(R, wide));
+    w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * LT), w.latn = f((int64_t) R * LT);
+    w.ids = (int32_t*) a((size_t) P * 4);
+    w.ex_ids = (int32_t*) a((size_t) P * 4);
+    w.ex_bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    w.ex_tok = (int32_t*) a((size_t) P * 4), w.ex_dst = (int32_t*) a((size_t) P * 4), w.ex_exp = (int32_t*) a((size_t) P * 4);
+    w.ex_blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    w.ex_sort = a(bk::moe_sort_scratch((int) P, g.n_expert));
+    w.ex_xq = a(mxp::act_bytes(R, LT)), w.ex_hq = a(mxp::act_bytes(P, F));
+    w.ex_h = f(P * F);
+    w.ex_rows = f(P * LT);
+    w.score_cap = (int64_t) R * context;
+    w.pass = R;
+    w.scores = f(w.score_cap);
+    w.sel = (int32_t*) a((size_t) w.pass * g.top_k * 4);
+    w.attn_scr = a(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context));
+    w.io = (int32_t*) a((size_t) 2 * R * 4);
+}
+
+// A session's own buffers beside its window scratch: the caches, the DeltaProduct states and records, the logits.
+struct Own {
+    std::vector<SdsaCache> caches;
+    SdsaCache mtp;
+    float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
+    float *logits = nullptr, *lp = nullptr, *tap = nullptr, *h_last = nullptr;
+    int32_t* pick = nullptr;
+    int32_t *bounds = nullptr, *blk = nullptr;
+    float *bias = nullptr, *redraw_bias = nullptr;
+};
+
+template <class A>
+void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a) {
+    const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+    const int ng = g.gdp_layers(), ns = g.sdsa_layers();
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    o.caches.assign((size_t) ns, SdsaCache{});
+    for (SdsaCache& c : o.caches) {
+        c.fmt = kv;
+        c.kv = (uint8_t*) a((size_t) context * kv_row_bytes(kv));
+        c.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
+    }
+    if (mtp) {
+        o.mtp.fmt = KvFmt::Bf16;
+        o.mtp.kv = (uint8_t*) a((size_t) context * kv_row_bytes(KvFmt::Bf16));
+        o.mtp.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
+    }
+    const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
+    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
+    o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
+    o.logits = f((int64_t) kRows * g.n_vocab);
+    o.lp = f((int64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (int64_t) kRows * bk::kLogprobStride);
+    o.tap = f(kRows * E), o.h_last = f(E);
+    o.pick = (int32_t*) a(4 * 64);   // the picks [0, 16), a redraw's at 24, the logprobs' picks [32, 48)
+    o.bounds = (int32_t*) a((size_t) 2 * (kRows + 1) * 4), o.blk = (int32_t*) a((size_t) 2 * (kRows + 1) * 4);
+    o.bias = f(g.n_vocab), o.redraw_bias = f(g.n_vocab);
+}
+
+// The MTP chain's own scratch (one row).
+template <class A>
+void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
+    lay_work(d.w, g, 1, context, a);
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    const int64_t E = g.n_embd;
+    d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
+    d.lp = f((int64_t) kMaxDrafts * bk::kLogprobStride), d.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+    d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+}
+
+}  // namespace
+
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, kRows, context, count);
+    Own o;
+    lay_own(o, g, context, kv, mtp, count);
+    if (mtp) {
+        Drafts d;
+        lay_drafts(d, g, context, count);
+    }
+    return sum + (128ull << 20);   // and the graphs
+}
+
+Session::~Session() {
+    if (stream_) cudaStreamSynchronize(stream_);
+    for (cudaEvent_t& e : stage_ev_)
+        if (e) cudaEventDestroy(e);
+    graphs_.clear();
+    ds_.graphs.clear();
+    for (void* p : bufs_) cudaFree(p);
+    for (void* p : pinned_) cudaFreeHost(p);
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
+void* Session::alloc(size_t bytes, bool& ok) {
+    void* p = nullptr;
+    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+        ok = false;
+        return nullptr;
+    }
+    bufs_.push_back(p);
+    return p;
+}
+
+bool Session::work_init(Work& w, int R, std::string& err) {
+    bool ok = true;
+    lay_work(w, g_, R, m_.context(), [&](size_t b) { return alloc(b, ok); });
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the forward's scratch";
+    }
+    return ok;
+}
+
+bool Session::init(std::string& err) {
+    // the MXFP8 products' widths fit the scratch
+    const int64_t wide = wide_width(g_);
+    for (const BlockWeights& b : m_.blocks())
+        if (b.moe.layer >= 0 && (b.moe.sh_up.rows > wide || b.moe.sh_up.rows % 128)) {
+            err = "the shared expert's width does not fit the scratch";
+            return false;
+        }
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "cannot create a stream";
+        return false;
+    }
+    for (cudaEvent_t& e : stage_ev_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create an event";
+            return false;
+        }
+    if (!work_init(w_, kRows, err)) return false;
+    bool ok = true;
+    const auto a = [&](size_t b) { return alloc(b, ok); };
+    Own o;
+    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a);
+    if (m_.mtp()) lay_drafts(ds_, g_, m_.context(), a);
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the session's caches";
+        return false;
+    }
+    caches_ = o.caches;
+    mtp_cache_ = o.mtp;
+    gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
+    gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
+    logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
+    dense_bounds_ = o.bounds, dense_blk_ = o.blk;
+    d_bias_ = o.bias, d_redraw_bias_ = o.redraw_bias;
+    {   // a dense product of r rows: one "expert" of rows [0, r), its 128-row blocks [0, ceil(r / 128))
+        std::vector<int32_t> b((size_t) 2 * (kRows + 1)), k((size_t) 2 * (kRows + 1));
+        for (int r = 0; r <= kRows; ++r) {
+            b[(size_t) 2 * r] = 0, b[(size_t) 2 * r + 1] = r;
+            k[(size_t) 2 * r] = 0, k[(size_t) 2 * r + 1] = (r + mxp::kBlockTokens - 1) / mxp::kBlockTokens;
+        }
+        cudaMemcpyAsync(dense_bounds_, b.data(), b.size() * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(dense_blk_, k.data(), k.size() * 4, cudaMemcpyHostToDevice, stream_);
+        cudaStreamSynchronize(stream_);
+    }
+    // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
+    // finite
+    for (const SdsaCache& c : caches_) {
+        cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream_);
+        cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
+    }
+    if (mtp_cache_.kv) {
+        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(KvFmt::Bf16), stream_);
+        cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
+    }
+    cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
+    cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 64 * 4, cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the staging";
+        return false;
+    }
+    pinned_.push_back(h);
+    io_h_ = (int32_t*) h;
+    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    if (m_.mtp()) {
+        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot pin the drafter's staging";
+            return false;
+        }
+        pinned_.push_back(h);
+        ds_.io_h = (int32_t*) h;
+        ds_.lp_h = (float*) h + 64;
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the session's setup failed";
+        return false;
+    }
+    return true;
+}
+
+int64_t Session::keys_of(int64_t last) const {
+    int64_t k = 1024;
+    while (k < last + 1) k <<= 1;
+    return std::min<int64_t>(k, m_.context());
+}
+
+// The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
+// block's caches of the positions whose next token is now known.
+bool Session::settle(int64_t pos, std::string& err) {
+    if (pos == 0) {   // a new conversation
+        win_rows_ = 0;
+        win_pos_ = 0;
+        mtp_next_ = 0;
+        cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
+        cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        return true;
+    }
+    if (win_rows_ == 0) {
+        if (pos != win_pos_) {
+            err = "position " + std::to_string((long long) pos) + " is not where the conversation stands (" +
+                  std::to_string((long long) win_pos_) + ")";
+            return false;
+        }
+        return true;
+    }
+    const int64_t kept = pos - win_pos_;
+    if (kept < 1 || kept > win_rows_) {
+        err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
+        return false;
+    }
+    const int n = (int) kept;
+    const GdpShape& gs = g_.gdp;
+    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
+    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+    if (n == win_rows_) {
+        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    } else {
+        for (const BlockWeights& b : m_.blocks())
+            if (b.b.kind == Kind::Gdp)
+                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
+                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+    }
+    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    if (m_.mtp()) {
+        // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
+        const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
+        if (from < to) {
+            std::vector<int32_t> next;
+            for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
+            const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
+            if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
+                if (!mtp_history(ds_.w, from, 1, next.data(), h_last_, err)) return false;
+                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
+            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                return false;
+            }
+        }
+        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+        mtp_next_ = to;
+    }
+    win_pos_ = pos;
+    win_rows_ = 0;
+    return true;
+}
+
+}  // namespace basalt::models::mistral5

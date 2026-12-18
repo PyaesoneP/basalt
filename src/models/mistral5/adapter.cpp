@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
+#include "models/mistral5/run.hpp"
 
 #include "pretok_cased.hpp"
 
@@ -21,10 +22,7 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    int run(program::CommonOptions&, std::vector<program::GpuCard>&) const override {
-        basalt::log::error("basalt mistral5", "this build cannot run the model yet: its runtime is still being ported");
-        return 2;
-    }
+    int run(program::CommonOptions& o, std::vector<program::GpuCard>&) const override { return run_model(o); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {
