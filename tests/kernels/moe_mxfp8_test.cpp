@@ -184,6 +184,67 @@ void mxfp4_bench() {
     }
     for (void* q : {(void*) dw, dax, dah, (void*) dout, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
 }
+
+// Decode widths: 1, 4 and 16 rows, each row's 10 experts distinct (10 x rows groups of one pair), the MXFP4 up and down
+// products at Mistral 5 Nano's shapes; and one MXFP8 matrix [4096 x 3072] (its attention's query projection) as a
+// single group. Microseconds per call and the weight bytes read per second.
+void decode_bench() {
+    const int L = 768, F = 4096;
+    const size_t up = (size_t) F * (L / 32) * 17, dn = (size_t) L * (F / 32) * 17, stride = (up + dn + 15) / 16 * 16;
+    cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+    auto time = [&](const mx::Product& p) {
+        for (int i = 0; i < 3; ++i) mx::run(p, nullptr);
+        cudaEventRecord(a);
+        for (int i = 0; i < 50; ++i) mx::run(p, nullptr);
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms; cudaEventElapsedTime(&ms, a, b);
+        return ms * 1e3 / 50;
+    };
+    for (int rows : {1, 4, 16}) {
+        const int pairs = rows * 10, n = pairs;   // one pair per group
+        uint8_t* dw; cudaMalloc(&dw, (size_t) n * stride + 64); cudaMemset(dw, 0x22, (size_t) n * stride);
+        void *dax, *dah; cudaMalloc(&dax, mx::act_bytes(rows, L)); cudaMalloc(&dah, mx::act_bytes(pairs, F));
+        cudaMemset(dax, 0x30, mx::act_bytes(rows, L)); cudaMemset(dah, 0x30, mx::act_bytes(pairs, F));
+        float* dout; cudaMalloc(&dout, (size_t) pairs * F * 4);
+        std::vector<int32_t> hb(n + 1), hids(pairs);
+        for (int j = 0; j <= n; ++j) hb[j] = j;
+        for (int i = 0; i < pairs; ++i) hids[i] = i / 10;
+        int32_t *db, *dids, *dblk;
+        cudaMalloc(&db, (n + 1) * 4); cudaMalloc(&dids, pairs * 4); cudaMalloc(&dblk, (n + 1) * 4);
+        cudaMemcpy(db, hb.data(), (n + 1) * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dids, hids.data(), pairs * 4, cudaMemcpyHostToDevice);
+        mx::plan_blocks(db, n, dblk, nullptr);
+        mx::Product u{};
+        u.base = dw; u.stride = stride; u.w_rows = F; u.w_cols = L; u.n = n; u.act = dax; u.act_rows = rows; u.bounds = db;
+        u.blk_off = dblk; u.blocks = mx::max_blocks(pairs, n); u.ids = dids; u.dst = dout; u.ld_dst = F; u.w_mxfp4 = true;
+        mx::Product d = u;
+        d.w_off = up; d.w_rows = L; d.w_cols = F; d.act = dah; d.act_rows = pairs; d.ids = nullptr; d.ld_dst = L;
+        const float tu = time(u), td = time(d);
+        std::printf("decode mxfp4 %2d row(s) x 10 experts: up %6.1f us (%4.0f GB/s), down %6.1f us (%4.0f GB/s)\n", rows, tu,
+                    (double) n * up / (tu * 1e3), td, (double) n * dn / (td * 1e3));
+        for (void* q : {(void*) dw, dax, dah, (void*) dout, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
+    }
+    {
+        const int R = 4096, K = 3072;
+        const size_t wb = (size_t) R * (K / 128) * sizeof(block_mxfp8);
+        uint8_t* dw; cudaMalloc(&dw, wb + 64); cudaMemset(dw, 0x38, wb);
+        void* dax; cudaMalloc(&dax, mx::act_bytes(16, K)); cudaMemset(dax, 0x30, mx::act_bytes(16, K));
+        float* dout; cudaMalloc(&dout, (size_t) 16 * R * 4);
+        int32_t *db, *dblk; cudaMalloc(&db, 8); cudaMalloc(&dblk, 8);
+        for (int rows : {1, 4, 16}) {
+            const int32_t hb[2] = {0, rows};
+            cudaMemcpy(db, hb, 8, cudaMemcpyHostToDevice);
+            mx::plan_blocks(db, 1, dblk, nullptr);
+            mx::Product p{};
+            p.base = dw; p.stride = wb; p.w_rows = R; p.w_cols = K; p.n = 1; p.act = dax; p.act_rows = rows; p.bounds = db;
+            p.blk_off = dblk; p.blocks = mx::max_blocks(rows, 1); p.dst = dout; p.ld_dst = R;
+            const float t = time(p);
+            std::printf("decode mxfp8 [4096 x 3072] %2d row(s): %6.1f us (%4.0f GB/s)\n", rows, t, (double) wb / (t * 1e3));
+        }
+        for (void* q : {(void*) dw, dax, (void*) dout, (void*) db, (void*) dblk}) cudaFree(q);
+    }
+    cudaEventDestroy(a); cudaEventDestroy(b);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -371,6 +432,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     mxfp4_bench();
+    decode_bench();
     std::printf("moe_mxfp8_test: PASS\n");
     return 0;
 }
