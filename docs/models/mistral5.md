@@ -21,7 +21,7 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | `--spec N` | 2 or more: windows of N rows, the MTP block drafting N - 1 tokens; off by default |
 | `--expert-cache N` | the VRAM tier's expert slots (default: what the card has left) |
 | `--expert-profile`, `--expert-profile-save` | the tier's routing profile: read at start, learned and saved at exit |
-| `--prefill-layer-major N` | prompts of N tokens or more are read one layer at a time (default 32,768) |
+| `--prefill-layer-major N` | the most prompt rows that share one copy of a layer's experts (default 32,768) |
 | `--prefill-chunk N` | the prompt chunk's rows (default 512) |
 | `--vision` | the in-engine image encoder (the server's `vision: dynamic`) |
 
@@ -47,8 +47,9 @@ The replies were byte-identical across the three arms.
 
 ## Prompts
 
-Prompts at or above `--prefill-layer-major` are read one layer at a time: each layer's 512 experts are copied to the card once per
-group of chunks, through the VRAM tier's slots, which get their experts back after. A 4,770-token prompt reads in 9.2 to 9.8 s
+Prompts of 256 tokens or more are read one layer at a time: each layer's 512 experts are copied to the card once per group of up
+to `--prefill-layer-major` rows, through the VRAM tier's slots, which get their experts back after. Shorter prompts are read in
+decode windows. A 4,770-token prompt reads in 9.2 to 9.8 s
 (about 500 tok/s); in decode windows the same prompt took four times as long.
 
 ## Images
