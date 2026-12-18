@@ -192,7 +192,11 @@ void test_rows(int rows, int k, const char* name) {
     std::printf("mxfp4_f32_rows %s: worst %.2e of FP64 (relative to sum |w a|), a token alone the same bits %s\n", name,
                 worst, same ? "ok" : "NO");
 
-    for (int nt : {1, 16}) {
+    // the bench on hidden-state-like rows: the edge blocks above make subnormal products, each a microcode assist
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (float& v : a) v = nd(rng);
+    cpu::mxfp8_round_rows(a.data(), a.data(), (int64_t) a.size());
+    for (int nt : {1, 4, 16}) {
         const int iters = nt == 1 ? 200 : 40;
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) cpu::mxfp4_f32_rows(w.data(), row_bytes, k, ap.data(), nt, op.data(), 0, rows);
