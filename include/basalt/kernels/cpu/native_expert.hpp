@@ -16,10 +16,12 @@ namespace basalt::kernels::cpu {
 /// Bytes of the largest quantized activation any native layer uses (5120 values as Q8_K: 20 x 292; an EXL3 layer
 /// keeps x itself, 5120 floats - the input rotation is per expert).
 inline constexpr size_t kNativeActBytes = 20480;
-/// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
-inline constexpr int kNativeMaxFF = 2304;
-/// Bytes of the largest quantized down activation (2304 values as Q8_K: 9 x 292, or Q8_0 72 x 34; EXL3: 2304 floats).
-inline constexpr size_t kNativeHBytes = 9216;
+/// The widest expert intermediate a native layer may have (the float buffers between gate/up and down; Mistral 5's
+/// experts are 4096 wide).
+inline constexpr int kNativeMaxFF = 4096;
+/// Bytes of the largest quantized down activation (4096 floats: Mistral 5's MXFP8-rounded intermediate; the ggml
+/// formats need at most 2304 values as Q8_K, 9 x 292).
+inline constexpr size_t kNativeHBytes = 16384;
 
 /// One layer's native expert geometry.  Gate and up usually share a type; a layer whose up rows have their own type
 /// (Unsloth's UD-IQ1_S mixes IQ2_S gate with IQ2_XXS up on one layer) keeps it in `up_type` / `up_row`.
@@ -49,12 +51,23 @@ struct NativeFmt {
     /// FP8 block-128 blob (fp8block.hpp, kExpertType): the codes sit at gu_row/up_off/down_off as in the other layouts
     /// (one byte per value), the FP32 scale grids follow down; the activations are float rows (act_bytes, h_bytes).
     bool fp8 = false;
+    /// MXFP4 rows (ggml block_mxfp4) against activations rounded to MXFP8 by the reference's rule and kept as floats
+    /// (kernels/cpu/mxfp4_mx8.hpp), Mistral 5's routed experts. The blob is gateless, [up rows | down rows]: gu_row is
+    /// 0 and up_off 0.
+    bool mx4a8 = false;
+    /// > 0: the gateless expert's capped squared ReLU, h = max(bf16(c tanh(u / c)), 0)^2 with c = relu2_cap (the
+    /// reference rounds the clamp to BF16 and squares in fp32).
+    float relu2_cap = 0.f;
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
 /// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit = 0.f, int up_type = -1);
+
+/// Fills `f` for a gateless MXFP4 layer against MXFP8 activations (`mx4a8`), with the capped squared ReLU at
+/// `relu2_cap`; false (with a reason) on a geometry the kernels or the pool's buffers cannot take.
+bool native_fmt_mxfp4_mx8(int64_t n_embd, int64_t n_ff, float relu2_cap, NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes).
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
@@ -65,7 +78,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 inline constexpr size_t kNvfp4Tail = 16;
 
 /// ff[t][r] = swiglu(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens, the layer's SwiGLU (swiglu.hpp;
-/// NVFP4: gate and up times s_gate and s_up first).
+/// NVFP4: gate and up times s_gate and s_up first; a gateless layer: its capped squared ReLU of up_r . a[t]).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).

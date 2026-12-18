@@ -610,6 +610,8 @@ set_tests_properties(nvfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "
 # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
 basalt_test(mxfp8_cpu_rows_test cpu SOURCES tests/kernels/cpu/mxfp8_cpu_rows_test.cpp LIBS kernels_cpu)
 set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+basalt_test(native_mx4a8_test cpu SOURCES tests/kernels/cpu/native_mx4a8_test.cpp LIBS kernels_cpu)
+set_tests_properties(native_mx4a8_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
 # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 
