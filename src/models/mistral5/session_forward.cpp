@@ -206,12 +206,23 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows)
     bk::router_bf16(w.xb, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
     bf16(w, mw.lat_down.w, LT, E, w.xb, rows, w.lat, LT);
     Experts& ex = *m_.experts();
-    if (ex.off_card()) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
+    if (ex.off_card()) {
+        // The copy first: it derives its split from the ids alone (the router is done), so it can run beside the
+        // plan, the ring and the card's own pairs below - every kernel of hiding time counts (the join is at the
+        // finish). The plan makes the same derivation on this stream and writes the live table the ring reads.
+        if (ex.staged()) ex.stage_copy(mw.layer, w.ids, rows, stream_);
+        if (ex.staged()) ex.stage_plan(mw.layer, w.ids, rows, stream_);
+        ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
+    }
     if (ex.card_slots() > 0) card_experts(w, mw, rows);
 }
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    if (rows > 1 && rows <= kRows && m_.experts()->staged()) {
+        m_.experts()->stage_join(stream_);   // the copies have landed (they ran beside the card's pairs, the mixer and the shared expert)
+        staged_experts(w, mw, rows);
+    }
     if (rows <= kRows && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
@@ -219,16 +230,32 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, float* out) {
 
 // A window's experts on the card: the pairs masked to them, sorted by expert, the W4A8 products on the FP8 block-scaled
 // tensor cores (the experts' MXFP4 widened to E4M3), the routed ReLU^2 between them. The pairs off the card keep the rows
-// the merge writes.
+// the merge writes. The staged share's pairs are masked by the plan's kinds (staged_experts, at the finish, once
+// their copies have landed); the card's own pairs mask by the VRAM table alone, so this product never waits on a copy.
 void Session::card_experts(Work& w, const MoeWeights& mw, int rows) {
+    const Experts& ex = *m_.experts();
+    mask_off_card(w.ids, rows * g_.n_used, ex.tab(mw.layer), w.ex_ids, stream_);
+    grouped_experts(w, mw, rows);
+}
+
+// The staged share's pairs: masked by the plan's kinds, computed from staging through the live table (the caller
+// waited for the copies first, stage_join).
+void Session::staged_experts(Work& w, const MoeWeights& mw, int rows) {
+    const Experts& ex = *m_.experts();
+    mask_staged(w.ids, ex.stage_kind(), rows * g_.n_used, w.ex_ids, stream_);
+    grouped_experts(w, mw, rows);
+}
+
+// The masked pairs in w.ex_ids, sorted by expert and computed by the W4A8 products (blobs from the live table:
+// VRAM slots for the card's pairs, staging for the staged ones).
+void Session::grouped_experts(Work& w, const MoeWeights& mw, int rows) {
     const int NE = g_.n_expert, k = g_.n_used, LT = g_.n_latent, F = g_.n_ff_exp, P = rows * k;
     const Experts& ex = *m_.experts();
-    mask_off_card(w.ids, P, ex.tab(mw.layer), w.ex_ids, stream_);
     bk::moe_sort(w.ex_ids, rows, k, NE, w.ex_sort, w.ex_bounds, w.ex_tok, w.ex_dst, w.ex_exp, stream_);
     mxp::plan_blocks(w.ex_bounds, NE, w.ex_blk, stream_);
     mxp::quantize_tokens(w.lat, rows, LT, LT, w.ex_xq, stream_);
     mxp::Product up;
-    up.blobs = ex.tab(mw.layer);
+    up.blobs = ex.live_tab(mw.layer);
     up.w_rows = F;
     up.w_cols = LT;
     up.n = NE;

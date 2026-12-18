@@ -48,6 +48,31 @@ public:
     bool off_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// The staged PCIe share (--resident-budget-gib's RAM copy): a window's last distinct CPU misses with a
+    /// host-RAM blob are copied into staging slots on the card and computed there (moe_stage, kernels.hpp), so
+    /// the table a window reads is `tab` with those experts pointed at staging. Without a RAM copy (or when
+    /// staging had no room) there is no share and the live table is `tab` itself.
+    bool staged() const;
+    /// VRAM the share's staging slots are planned to take (0: no share); the session's prompt-path room counts it,
+    /// so staging never takes the prompt layer's loan room.
+    uint64_t stage_bytes() const;
+    /// Layer l's live table for a window: `tab` rebuilt with the window's staged experts (eff_tab when staged,
+    /// `tab` itself otherwise). stage_plan must have run for the layer before a window reads it; ring and merge
+    /// take this table, so a staged pair is card-side there and only the remaining misses ring the doorbell. The
+    /// card-resident product reads `tab` itself; the staged product reads this table (its staged experts only).
+    const unsigned long long* live_tab(int l) const;
+    /// The pairs' tiers of the last stage_plan (0 on the card, 1 staged, -1 the CPU pool), device [kMoePairs]:
+    /// the staged product's mask source.
+    const int32_t* stage_kind() const;
+    /// The staged share of layer l's window, in three ordered pieces (the fork's pattern): stage_copy forks
+    /// `stream` (after the router) to the share's high-priority stream and copies the chosen blobs from host RAM
+    /// into staging there - it derives the split from the ids alone, so it need not wait for the plan; stage_plan
+    /// on `stream` makes the same derivation and writes the live table and the kinds (before the ring reads
+    /// them); stage_join makes `stream` wait for the copy. The plan, the ring, the card-resident product, the
+    /// mixer and the shared expert run on `stream` beside the copy; only the staged product waits for it.
+    void stage_plan(int l, const int32_t* ids, int rows, cudaStream_t stream);
+    void stage_copy(int l, const int32_t* ids, int rows, cudaStream_t stream);
+    void stage_join(cudaStream_t stream);
     /// The expert slots on the card (0: every expert is computed by the CPU).
     int64_t card_slots() const;
     /// The VRAM tier in `room` bytes of the card (the session's buffers are allocated), filled from the profile.
@@ -72,10 +97,12 @@ public:
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 
-    /// The pairs looked up so far, those the card computed and those the CPU did.
+    /// The pairs looked up so far, those the card computed and those the CPU did. `lookups` counts the staged
+    /// pairs with the card's (the card computed them, from staging); `stage_pairs` is their number alone.
     int64_t lookups() const;
     int64_t card_pairs() const;
     int64_t cpu_pairs() const;
+    int64_t stage_pairs() const;
     kernels::cpu::ExpertPool* pool() const;
     /// The CPU side's time and reads so far (differences of two give a stretch's).
     struct Clock {

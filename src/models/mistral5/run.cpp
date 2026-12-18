@@ -98,9 +98,10 @@ int run_model(program::CommonOptions& o, const model::ModelAdapter::PreTokenizer
                           (c1.file_mb - c0.file_mb) / n, (double) (c1.file_blobs - c0.file_blobs) / n,
                           (double) (c1.ram_blobs - c0.ram_blobs) / n);
     }
-    const int64_t card = ex.card_pairs(), cpu = ex.cpu_pairs();
-    basalt::log::info("basalt mistral5", "decode's expert pairs: %lld on the card, %lld on the CPU (%.1f%% on the card)",
-                      (long long) card, (long long) cpu, 100.0 * card / std::max<double>(1.0, (double) (card + cpu)));
+    const int64_t card = ex.card_pairs(), cpu = ex.cpu_pairs(), staged = ex.stage_pairs();
+    basalt::log::info("basalt mistral5", "decode's expert pairs: %lld on the card (%lld staged), %lld on the CPU "
+                      "(%.1f%% on the card)", (long long) (card + staged), (long long) staged, (long long) cpu,
+                      100.0 * (card + staged) / std::max<double>(1.0, (double) (card + staged + cpu)));
     m.experts()->save_profile("the run's end");
     return 0;
 }

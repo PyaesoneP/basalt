@@ -89,6 +89,32 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream);
 
+/// Staging slots a layer takes at most for the staged PCIe share (below), and the bytes one slot needs for a blob of
+/// `blob_bytes`: whole 128-byte lines from an address 16-byte aligned (the blob at its source's offset in the line).
+constexpr int kMoeStageMax = 16;
+constexpr int64_t moe_stage_stride(int64_t blob_bytes) { return (blob_bytes + 127 + 127) / 128 * 128; }
+
+/// The staged PCIe share of one layer (the fork's dec_moe_stage, on this model's universal MXFP4 product): the
+/// layer's distinct experts off the card (`tab[e] == 0`) whose first routed entry has a host-RAM address in
+/// `stage_src` (device [n_expert], 0: none) and no other entry of theirs in the same token - the last stage_k[m] of
+/// them in routing order (m: the distinct misses, `stage_k` device [kMoePairs + 1]). moe_stage_plan (one block, the
+/// window's stream) writes `eff` (device [n_expert]: `tab` with the staged experts pointed at their staging slots)
+/// and `kind` (device [rows * k]: 0 on the card, 1 staged, -1 the CPU pool), so moe_ring and moe_merge read `eff`
+/// and treat a staged expert as on the card; moe_stage_copy (forked onto a side stream after the plan, joined
+/// before the staged product) copies the staged blobs from host RAM into `staging` (slot q at q * stride, whole
+/// 128-byte lines, the blob at its source's offset in the first line), `blocks` blocks cooperatively - every block
+/// derives the same split as the plan did. The card-resident product, the mixer and the shared expert run on the
+/// main stream beside the copy; only the staged product waits for it.
+void moe_stage_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab,
+                    const unsigned long long* stage_src, const int32_t* stage_k, unsigned long long* eff,
+                    const uint8_t* staging, int64_t stride, int32_t* kind, void* stream);
+void moe_stage_copy(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab,
+                    const unsigned long long* stage_src, const int32_t* stage_k, uint8_t* staging, int64_t stride,
+                    int64_t blob_bytes, int blocks, void* stream);
+/// out[p] = ids[p] where kind[p] == 1 (the pair is staged), else -1, over n pairs: the staged share's mask for a
+/// sort that leaves negative ids out (mask_off_card's twin).
+void mask_staged(const int32_t* ids, const int32_t* kind, int n, int32_t* out, void* stream);
+
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
 /// The shapes of one DeltaProduct layer.

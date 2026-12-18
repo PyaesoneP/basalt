@@ -165,6 +165,12 @@ __global__ void mask_off_card_kernel(const int32_t* __restrict__ ids, int n, con
     }
 }
 
+__global__ void mask_staged_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ kind, int n,
+                                   int32_t* __restrict__ out) {
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x)
+        out[p] = kind[p] == 1 ? ids[p] : -1;
+}
+
 __global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = a[i] + b[i];
@@ -411,6 +417,171 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(host_rows + (size_t) p * width + c);
 }
 
+// The staged split (dm_stage_split of the fork's dec_moe.cuh, on this model's pairs): of the layer's distinct CPU
+// misses (an entry of kind -1 that is its expert's first such entry), the last stage_k[m] in routing order whose
+// blob has a host-RAM address and which no other entry of the same token shares go to kind 1 (every entry of
+// theirs). q is kMoePairs words of block scratch; every thread calls it.
+__device__ void moe_stage_split(const int32_t* s_ids, int32_t* s_kind, int n, int tid, int k_top, int n_expert,
+                                const unsigned long long* stage_src, const int32_t* stage_k, int32_t* q) {
+    if (stage_src == nullptr) return;
+    const bool in = tid < n;
+    const int32_t e = in ? s_ids[tid] : -1;
+    const bool miss = in && s_kind[tid] < 0 && e >= 0 && e < n_expert;
+    bool first = miss;
+    for (int j = 0; first && j < tid; ++j)
+        if (s_ids[j] == e && s_kind[j] < 0) first = false;
+    q[tid] = first ? 1 : 0;
+    __syncthreads();
+    int m = 0;
+    for (int j = 0; j < n; ++j) m += q[j];
+    const int sel = stage_k[m];
+    if (sel <= 0) {
+        __syncthreads();
+        return;
+    }
+    bool el = first && stage_src[e] != 0ull;
+    for (int j = 0; el && j < n; ++j)   // a group holds one entry per token
+        if (j != tid && s_ids[j] == e && j / k_top == tid / k_top) el = false;
+    __syncthreads();
+    q[tid] = el ? 1 : 0;
+    __syncthreads();
+    bool st = false;
+    if (el) {
+        int after = 0;
+        for (int j = tid + 1; j < n; ++j) after += q[j];
+        st = after < sel;
+    }
+    __syncthreads();
+    q[tid] = st ? 1 : 0;
+    __syncthreads();
+    bool staged = false;
+    for (int j = 0; miss && j < n; ++j)
+        if (q[j] && s_ids[j] == e) staged = true;
+    __syncthreads();
+    if (staged) s_kind[tid] = 1;
+    __syncthreads();
+}
+
+// Kind 1's groups in routing order (dm_group of the fork's dec_moe.cuh): s_first/s_cnt per entry, s_gidx/s_gstart
+// per first entry, s_pos per entry, *s_ng the group count.
+__device__ void moe_stage_group(const int32_t* s_ids, const int32_t* s_kind, int n, int tid, int32_t* s_first,
+                                int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx, int32_t* s_pos, int32_t* s_ng) {
+    int first = tid, rank = 0, cnt = 0;
+    const bool mine = tid < n && s_kind[tid] == 1;
+    if (mine) {
+        const int32_t e = s_ids[tid];
+        for (int j = 0; j < n; ++j)
+            if (s_ids[j] == e && s_kind[j] == 1) {
+                if (j < first) first = j;
+                if (j < tid) ++rank;
+                ++cnt;
+            }
+    }
+    s_first[tid] = mine && first == tid ? 1 : 0;
+    s_cnt[tid] = mine && first == tid ? cnt : 0;
+    __syncthreads();
+    if (mine && first == tid) {
+        int gi = 0, es = 0;
+        for (int j = 0; j < tid; ++j) {
+            gi += s_first[j];
+            es += s_cnt[j];
+        }
+        s_gidx[tid] = gi;
+        s_gstart[tid] = es;
+    }
+    __syncthreads();
+    s_pos[tid] = mine ? s_gstart[first] + rank : -1;
+    if (tid == 0) {
+        int ng = 0;
+        for (int j = 0; j < n; ++j) ng += s_first[j];
+        *s_ng = ng;
+    }
+    __syncthreads();
+}
+
+// One block's derivation of the split (the plan kernel once, the copy kernel in every block): kinds from tab, the
+// staged split, kind 1's groups in routing order and their sources in s_src; kind_out (the plan's only) also takes
+// the kinds. Returns the staged group count (capped at the staging slots).
+__device__ int moe_stage_derive(const int32_t* ids, int rows, int k, int n_expert,
+                                const unsigned long long* __restrict__ tab, const unsigned long long* __restrict__ stage_src,
+                                const int32_t* __restrict__ stage_k, int tid, int32_t* s_ids, int32_t* s_kind,
+                                int32_t* s_first, int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx, int32_t* s_pos,
+                                int32_t* s_ng, unsigned long long* s_src, int32_t* kind_out) {
+    const int n = rows * k;
+    if (tid < n) s_ids[tid] = __ldcg(ids + tid);
+    __syncthreads();
+    if (tid < n) {
+        const int32_t e = s_ids[tid];
+        s_kind[tid] = e >= 0 && e < n_expert && tab[e] != 0 ? 0 : -1;
+    }
+    __syncthreads();
+    moe_stage_split(s_ids, s_kind, n, tid, k, n_expert, stage_src, stage_k, s_first);
+    moe_stage_group(s_ids, s_kind, n, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, s_ng);
+    const int ng = min(*s_ng, kMoeStageMax);
+    if (tid < n && s_first[tid] && s_gidx[tid] < kMoeStageMax) s_src[s_gidx[tid]] = stage_src[s_ids[tid]];
+    __syncthreads();
+    if (kind_out != nullptr && tid < n) kind_out[tid] = s_kind[tid];
+    return ng;
+}
+
+// The plan (one block on the window's stream): eff is tab with the staged experts pointed at their staging slots,
+// kind the pairs' tiers. The copies land on the side stream afterwards; the staged product waits for them.
+__global__ void __launch_bounds__(kRingThreads) moe_stage_plan_kernel(const int32_t* __restrict__ ids, int rows, int k,
+                                                                      int n_expert,
+                                                                      const unsigned long long* __restrict__ tab,
+                                                                      const unsigned long long* __restrict__ stage_src,
+                                                                      const int32_t* __restrict__ stage_k,
+                                                                      unsigned long long* __restrict__ eff,
+                                                                      const uint8_t* staging, int64_t stride,
+                                                                      int32_t* kind_out) {
+    __shared__ int32_t s_ids[kMoePairs], s_kind[kMoePairs], s_first[kMoePairs], s_cnt[kMoePairs], s_gstart[kMoePairs];
+    __shared__ int32_t s_gidx[kMoePairs], s_pos[kMoePairs], s_ng;
+    __shared__ unsigned long long s_src[kMoeStageMax];
+    const int tid = threadIdx.x, n = rows * k;
+    const int ng = moe_stage_derive(ids, rows, k, n_expert, tab, stage_src, stage_k, tid, s_ids, s_kind, s_first, s_cnt,
+                                    s_gstart, s_gidx, s_pos, &s_ng, s_src, kind_out);
+    for (int e = tid; e < n_expert; e += kRingThreads) eff[e] = tab[e];
+    __syncthreads();   // the staged writes below must land after the copy that would zero them
+    if (tid < n && s_first[tid] && s_gidx[tid] < ng) {
+        const int g = s_gidx[tid];
+        eff[s_ids[tid]] = (unsigned long long) (staging + (int64_t) g * stride) + (s_src[g] & 127ull);
+    }
+}
+
+// The copy (every block on the side stream): its part of each staged blob from host RAM into its staging slot,
+// whole 128-byte lines (slot q's blob at its source's offset in its first line).
+constexpr int kStageUnroll = 4;
+__global__ void __launch_bounds__(kRingThreads) moe_stage_copy_kernel(const int32_t* __restrict__ ids, int rows, int k,
+                                                                      int n_expert,
+                                                                      const unsigned long long* __restrict__ tab,
+                                                                      const unsigned long long* __restrict__ stage_src,
+                                                                      const int32_t* __restrict__ stage_k,
+                                                                      uint8_t* staging, int64_t stride,
+                                                                      int64_t blob_bytes) {
+    __shared__ int32_t s_ids[kMoePairs], s_kind[kMoePairs], s_first[kMoePairs], s_cnt[kMoePairs], s_gstart[kMoePairs];
+    __shared__ int32_t s_gidx[kMoePairs], s_pos[kMoePairs], s_ng;
+    __shared__ unsigned long long s_src[kMoeStageMax];
+    const int tid = threadIdx.x;
+    const int ng = moe_stage_derive(ids, rows, k, n_expert, tab, stage_src, stage_k, tid, s_ids, s_kind, s_first, s_cnt,
+                                    s_gstart, s_gidx, s_pos, &s_ng, s_src, nullptr);
+    const int64_t step = (int64_t) gridDim.x * kRingThreads;
+    for (int g = 0; g < ng; ++g) {
+        const unsigned long long src = s_src[g];
+        const uint4* s = (const uint4*) (src & ~127ull);
+        uint4* d = (uint4*) (staging + (int64_t) g * stride);
+        const int64_t chunks = (int64_t) (((src + (unsigned long long) blob_bytes + 127ull) / 128ull - src / 128ull) * 8ull);
+        int64_t i = (int64_t) blockIdx.x * kRingThreads + tid;
+        for (; i + (kStageUnroll - 1) * step < chunks; i += kStageUnroll * step) {
+            uint4 v[kStageUnroll];
+#pragma unroll
+            for (int u = 0; u < kStageUnroll; ++u) v[u] = __ldcv(s + i + u * step);
+#pragma unroll
+            for (int u = 0; u < kStageUnroll; ++u) d[i + u * step] = v[u];
+        }
+        for (; i < chunks; i += step) d[i] = __ldcv(s + i);
+    }
+}
+
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
 
 }  // namespace
@@ -525,6 +696,34 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
     moe_merge_kernel<<<(unsigned) (rows * k), kRingThreads, 0, (cudaStream_t) stream>>>(ids, tab, host_rows, out, width, bell,
                                                                                         seq);
     check("moe_merge");
+}
+
+void moe_stage_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab,
+                    const unsigned long long* stage_src, const int32_t* stage_k, unsigned long long* eff,
+                    const uint8_t* staging, int64_t stride, int32_t* kind, void* stream) {
+    if (rows <= 0) return;
+    if (rows > kRows || rows * k > kMoePairs || n_expert <= 0 || n_expert > 512)
+        throw std::runtime_error("mistral5 moe_stage_plan: rows, pairs or experts");
+    moe_stage_plan_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(
+        ids, rows, k, n_expert, tab, stage_src, stage_k, eff, staging, stride, kind);
+    check("moe_stage_plan");
+}
+
+void moe_stage_copy(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* tab,
+                    const unsigned long long* stage_src, const int32_t* stage_k, uint8_t* staging, int64_t stride,
+                    int64_t blob_bytes, int blocks, void* stream) {
+    if (rows <= 0) return;
+    if (rows > kRows || rows * k > kMoePairs || n_expert <= 0 || n_expert > 512)
+        throw std::runtime_error("mistral5 moe_stage_copy: rows, pairs or experts");
+    moe_stage_copy_kernel<<<(unsigned) std::max(blocks, 1), kRingThreads, 0, (cudaStream_t) stream>>>(
+        ids, rows, k, n_expert, tab, stage_src, stage_k, staging, stride, blob_bytes);
+    check("moe_stage_copy");
+}
+
+void mask_staged(const int32_t* ids, const int32_t* kind, int n, int32_t* out, void* stream) {
+    if (n <= 0) return;
+    mask_staged_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, kind, n, out);
+    check("mask_staged");
 }
 
 void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s, float* out,

@@ -98,6 +98,28 @@ struct Experts::Impl {
     int device = 0;
     int64_t want_slots = 0;
     uint64_t ram_budget = 0;   // --resident-budget-gib
+    // the staged PCIe share: staging slots (reserved in open_card before the cache is sized), the host-RAM
+    // addresses per expert (device table + pinned host copy for the doorbell thread), the per-miss-count choice
+    // (host copy + device), the live tables, and the doorbell thread's staged marks
+    uint8_t* stage_buf = nullptr;
+    unsigned long long* d_stage_src = nullptr;
+    unsigned long long* h_stage_src = nullptr;
+    int32_t* d_stage_k = nullptr;
+    int32_t* d_stage_k0 = nullptr;   // the all-zero choice (one-row windows: nothing staged, see stage_plan)
+    unsigned long long* d_eff = nullptr;
+    int32_t* d_kind = nullptr;      // [kMoePairs] the last plan's tiers
+    cudaStream_t stage_st = nullptr;   // the copy's high-priority stream, forked from the window's
+    cudaEvent_t st_fork = nullptr, st_join = nullptr;
+    std::vector<int32_t> stage_k_host;   // [kMoePairs + 1]
+    int stage_slots = 0;                 // slots allocated (0: no share)
+    int stage_slots_want = 0;            // planned in make (the session's prompt room counts these)
+    int64_t stage_stride = 0;
+    uint64_t stage_gen = ~0ull;          // places_generation the pinned copy was read at
+    std::atomic<int64_t> staged_pairs{0};
+    std::vector<uint8_t> stage_mark;     // [n_expert], the doorbell thread's staged set of the layer it runs
+    std::vector<int32_t> stage_list;     // the marked experts, for the next call's clear
+
+    bool stage_on() const { return stage_buf != nullptr && d_stage_src != nullptr; }
 
     ~Impl() {
         if (server.joinable()) {
@@ -111,12 +133,21 @@ struct Experts::Impl {
         }
         if (filler.joinable()) filler.join();
         stager.reset();
+        if (stage_st) cudaStreamSynchronize(stage_st), cudaStreamDestroy(stage_st);
+        if (st_fork) cudaEventDestroy(st_fork);
+        if (st_join) cudaEventDestroy(st_join);
         if (fill_st) cudaStreamSynchronize(fill_st), cudaStreamDestroy(fill_st);
         if (fill_ev) cudaEventDestroy(fill_ev);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
         if (d_log) cudaFree(d_log);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
+        if (stage_buf) cudaFree(stage_buf);
+        if (d_stage_src) cudaFree(d_stage_src);
+        if (d_stage_k) cudaFree(d_stage_k);
+        if (d_stage_k0) cudaFree(d_stage_k0);
+        if (d_eff) cudaFree(d_eff);
+        if (d_kind) cudaFree(d_kind);
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log, (void*) h_stage_src})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
     }
@@ -130,20 +161,70 @@ struct Experts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
+    // The doorbell thread's copy of moe_stage's split for this layer's published pairs: the staged experts marked
+    // in stage_mark. The device kernel made the same choice from the same ids (the ring published them), the
+    // residency snapshot (on_card) and the pinned stage_src copy, before the ring - so the set computed here is
+    // the set the card staged, and a staged expert is skipped here exactly when the card computed it. The pinned
+    // stage_src copy is rewritten only between windows (begin_window, stage_places), when no ring is in flight.
+    void staged_set(int layer, const int32_t* ids, int n, int rows) {
+        for (int32_t e : stage_list) stage_mark[(size_t) e] = 0;
+        stage_list.clear();
+        if (!stage_on() || rows <= 1) return;   // one-row windows stage nothing (stage_plan's zero choice)
+        const size_t base = (size_t) layer * n_expert;
+        int32_t firsts[kMoePairs];
+        int fpos[kMoePairs];
+        int nf = 0;   // distinct misses and their first entries, in routing order
+        for (int p = 0; p < n; ++p) {
+            const int e = ids[p];
+            if (e < 0 || e >= n_expert || on_card[base + e]) continue;
+            bool seen = false;
+            for (int i = 0; i < nf; ++i) seen = seen || firsts[i] == e;
+            if (!seen) {
+                firsts[nf] = e;
+                fpos[nf] = p;
+                ++nf;
+            }
+        }
+        const int sel = stage_k_host[(size_t) nf];
+        if (sel <= 0) return;
+        int32_t elig[kMoePairs];
+        int ne = 0;   // the eligible firsts: a host-RAM blob, and no other entry of theirs in the same token
+        for (int i = 0; i < nf; ++i) {
+            const int e = firsts[i];
+            if (h_stage_src[base + e] == 0) continue;
+            bool dup = false;
+            for (int j = 0; j < n; ++j)
+                if (j != fpos[i] && ids[j] == e && j / k == fpos[i] / k) dup = true;
+            if (!dup) elig[ne++] = e;
+        }
+        for (int i = std::max(0, ne - sel); i < ne; ++i) {   // the last sel, in routing order
+            stage_mark[(size_t) elig[i]] = 1;
+            stage_list.push_back(elig[i]);
+        }
+    }
+
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs. The blobs come from the source: in place in the mapped pack (its
     // pages read as the pool touches them), or read into the application cache.
     void run(int layer, int rows) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        staged_set(layer, ids_m, n, rows);
         std::fill(job_of.begin(), job_of.end(), -1);
         int nu = 0;
+        int64_t staged_here = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p];
-            if (e < 0 || e >= n_expert || on_card[base + e] || job_of[(size_t) e] != -1) continue;
+            if (e < 0 || e >= n_expert || on_card[base + e]) continue;
+            if (stage_mark[(size_t) e]) {
+                ++staged_here;   // the card staged and computed this pair
+                continue;
+            }
+            if (job_of[(size_t) e] != -1) continue;
             job_of[(size_t) e] = nu;
             uniq[(size_t) nu++] = e;
         }
+        if (staged_here) staged_pairs.fetch_add(staged_here, std::memory_order_relaxed);
         if (nu == 0) return;
         const auto t0 = std::chrono::steady_clock::now();
         visits.fetch_add(1, std::memory_order_relaxed);
@@ -165,7 +246,7 @@ struct Experts::Impl {
         int64_t off_pairs = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
-            if (e < 0 || e >= n_expert || on_card[base + e]) continue;
+            if (e < 0 || e >= n_expert || on_card[base + e] || stage_mark[(size_t) e]) continue;
             int& j = open[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 int bi = 0;
@@ -228,6 +309,32 @@ struct Experts::Impl {
             std::lock_guard<std::mutex> lk(nap_mu);
             nap_cv.notify_one();
         }
+    }
+
+    // The staged share's host-RAM addresses (a mapped, 16-byte aligned copy or 0), read again when the RAM copy's
+    // places moved (places_generation): between windows, on the window's stream ahead of it, so the copy queues
+    // before the window's graph and a replay reads the table this read wrote. Only a generation change rewrites
+    // the pinned host copy the doorbell thread derives its split from, and no move runs mid-read here.
+    bool stage_places(cudaStream_t stream, std::string& err) {
+        if (!stage_on()) return true;
+        const uint64_t gen = src.places_generation();
+        if (gen == stage_gen) return true;
+        const size_t n = (size_t) n_layers * n_expert;
+        bool changed = false;
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned long long p =
+                (unsigned long long) src.device_alias((int64_t) (i / (size_t) n_expert), (int64_t) (i % (size_t) n_expert));
+            const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
+            changed = changed || h_stage_src[i] != v;
+            h_stage_src[i] = v;
+        }
+        stage_gen = gen;
+        if (changed && cudaMemcpyAsync(d_stage_src, h_stage_src, n * sizeof(unsigned long long), cudaMemcpyHostToDevice,
+                                       stream) != cudaSuccess) {
+            err = std::string("mistral5: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
     }
 
     // The placement into the tables: res's slots, the loan's left out.
@@ -366,6 +473,7 @@ std::unique_ptr<Experts> Experts::make(const Mistral5Model& m, float* rows, std:
     p.pool = std::make_unique<cpu::ExpertPool>(workers, o.pool_affinity);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
+    p.stage_mark.assign((size_t) g.n_expert, 0);
     p.jobs.resize((size_t) kMoePairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.uniq.assign((size_t) kMoePairs, 0);
@@ -413,6 +521,33 @@ std::unique_ptr<Experts> Experts::make(const Mistral5Model& m, float* rows, std:
     p.want_slots = o.expert_cache;
     p.ram_budget = o.resident_budget;
     if (!p.load_profile(mo, err)) return nullptr;
+    // The staged share's plan: staging slots in a 16-blob budget (whole 128-byte lines), only with a RAM copy to
+    // stage from (--resident-budget-gib and the profile that fills it, as the copy's own gate in open_card). Per
+    // distinct-miss count m, the staged count balances the pool's time for the rest against the copy's, both
+    // reading host memory at once (the fork's cost model). The pool constant is not the fork's: a staged pair
+    // saves the pool only its marginal latency on the layer's critical path, far below the blob's full
+    // read+compute time, and one-row windows stage nothing at all (stage_plan's zero choice), where the pool
+    // is latency-bound. Multi-row windows are throughput-bound and this table's balance applies.
+    p.stage_stride = moe_stage_stride((int64_t) p.blob_bytes);
+    const int planned_slots =
+        (int) std::min<int64_t>(kMoeStageMax, 16 * (int64_t) p.blob_bytes / p.stage_stride);
+    if (p.blob_bytes % 16 == 0 && planned_slots >= 1 && o.resident_budget > 0 && !p.profile.empty())
+        p.stage_slots_want = planned_slots;
+    p.stage_k_host.assign((size_t) kMoePairs + 1, 0);
+    if (p.stage_slots_want > 0) {
+        constexpr double kPoolBytesPerUs = 85e3, kLinkBytesPerUs = 18e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+        const double cpu_us = (double) p.blob_bytes / kPoolBytesPerUs, link_us = (double) p.blob_bytes / kLinkBytesPerUs;
+        for (int m = 1; m <= kMoePairs; ++m) {
+            double best = kPoolFixUs + m * cpu_us;
+            for (int s = 1; s <= std::min(m, p.stage_slots_want); ++s) {
+                const double t = std::max(kPoolFixUs + (m - s) * cpu_us, kStageFixUs + s * link_us);
+                if (t < best) {
+                    best = t;
+                    p.stage_k_host[(size_t) m] = s;
+                }
+            }
+        }
+    }
     p.server = std::thread([&p] { p.serve(); });
     basalt::log::info("basalt mistral5", "experts: computed by the CPU pool (%d workers) from the pack%s", p.pool->workers(),
                       o.direct_cache_bytes > 0 ? " through the application cache" : " (mapped)");
@@ -424,10 +559,31 @@ int64_t Experts::card_slots() const { return impl_->cache.valid() ? impl_->cache
 bool Experts::open_card(uint64_t room, std::string& err) {
     Impl& p = *impl_;
     const uint64_t stride = (p.blob_bytes + 255) / 256 * 256;
-    int64_t slots = (int64_t) (room / stride);
+    // The staged share's slots are reserved first (the session counted them in the prompt path's room, so the
+    // prompt layer's loan keeps its room with staging too); the cache is sized in what is left. Staging is its
+    // own allocation, never the cache's slots, so it cannot take a lent slot.
+    int alloc_stage = p.stage_slots_want;
+    uint64_t stage_bytes = (uint64_t) alloc_stage * (uint64_t) p.stage_stride;
+    if (alloc_stage > 0 && room <= stage_bytes + stride) {
+        alloc_stage = 0;
+        stage_bytes = 0;
+    }
+    if (alloc_stage > 0) {
+        if (cudaMalloc((void**) &p.stage_buf, (size_t) stage_bytes) == cudaSuccess) {
+            basalt::log::info("basalt mistral5", "staged PCIe share: %d staging slots reserved (%.1f MiB)",
+                              alloc_stage, (double) stage_bytes / 1048576.0);
+        } else {
+            cudaGetLastError();
+            basalt::log::warn("basalt mistral5", "no staged PCIe share (the staging slots could not be reserved)");
+            alloc_stage = 0;
+            stage_bytes = 0;
+        }
+    }
+    int64_t slots = (int64_t) ((room - stage_bytes) / stride);
     if (p.want_slots > 0) slots = std::min<int64_t>(slots, p.want_slots);   // --expert-cache N
     slots = std::min<int64_t>(slots, (int64_t) p.n_layers * p.n_expert);
     if (slots <= 0) {
+        if (p.stage_buf) cudaFree(p.stage_buf), p.stage_buf = nullptr;
         basalt::log::warn("basalt mistral5", "no room on the card for a VRAM expert tier: every expert on the CPU");
         return true;
     }
@@ -476,6 +632,48 @@ bool Experts::open_card(uint64_t room, std::string& err) {
     } else if (p.ram_budget > 0) {
         basalt::log::warn("basalt mistral5", "--resident-budget-gib needs an expert profile (--expert-profile or "
                           "--expert-profile-save's file): no RAM expert tier");
+    }
+    // The staged share's tables, once the RAM copy is in (its slots were reserved above): a window stages only
+    // experts the copy holds mapped (device_alias), read again in begin_window when the copy's places move.
+    if (p.stage_buf != nullptr) {
+        const size_t le = (size_t) p.n_layers * p.n_expert;
+        int st_least = 0, st_greatest = 0;
+        bool ok = p.src.pcie_layer(0) &&
+                  cudaMalloc((void**) &p.d_stage_src, le * sizeof(unsigned long long)) == cudaSuccess &&
+                  cudaMemset(p.d_stage_src, 0, le * sizeof(unsigned long long)) == cudaSuccess &&
+                  cudaMallocHost((void**) &p.h_stage_src, le * sizeof(unsigned long long)) == cudaSuccess &&
+                  cudaMalloc((void**) &p.d_eff, le * sizeof(unsigned long long)) == cudaSuccess &&
+                  cudaMalloc((void**) &p.d_stage_k, p.stage_k_host.size() * sizeof(int32_t)) == cudaSuccess &&
+                  cudaMemcpy(p.d_stage_k, p.stage_k_host.data(), p.stage_k_host.size() * sizeof(int32_t),
+                             cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMalloc((void**) &p.d_stage_k0, p.stage_k_host.size() * sizeof(int32_t)) == cudaSuccess &&
+                  cudaMemset(p.d_stage_k0, 0, p.stage_k_host.size() * sizeof(int32_t)) == cudaSuccess &&
+                  cudaMalloc((void**) &p.d_kind, (size_t) kMoePairs * sizeof(int32_t)) == cudaSuccess &&
+                  cudaDeviceGetStreamPriorityRange(&st_least, &st_greatest) == cudaSuccess &&
+                  cudaStreamCreateWithPriority(&p.stage_st, cudaStreamNonBlocking, st_greatest) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&p.st_fork, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&p.st_join, cudaEventDisableTiming) == cudaSuccess;
+        if (ok) {
+            std::memset(p.h_stage_src, 0, le * sizeof(unsigned long long));
+            p.stage_slots = alloc_stage;
+            p.stage_gen = ~0ull;   // read at the first window
+            basalt::log::info("basalt mistral5", "staged PCIe share: a window's last distinct RAM misses (at most "
+                              "%d a layer) are copied into staging and computed on the card", alloc_stage);
+        } else {
+            cudaGetLastError();
+            basalt::log::warn("basalt mistral5", "no staged PCIe share (the RAM copy is not mapped for the card)");
+            if (p.d_stage_src) cudaFree(p.d_stage_src), p.d_stage_src = nullptr;
+            if (p.h_stage_src) cudaFreeHost(p.h_stage_src), p.h_stage_src = nullptr;
+            if (p.d_eff) cudaFree(p.d_eff), p.d_eff = nullptr;
+            if (p.d_stage_k) cudaFree(p.d_stage_k), p.d_stage_k = nullptr;
+            if (p.d_stage_k0) cudaFree(p.d_stage_k0), p.d_stage_k0 = nullptr;
+            if (p.d_kind) cudaFree(p.d_kind), p.d_kind = nullptr;
+            if (p.stage_st) cudaStreamDestroy(p.stage_st), p.stage_st = nullptr;
+            if (p.st_fork) cudaEventDestroy(p.st_fork), p.st_fork = nullptr;
+            if (p.st_join) cudaEventDestroy(p.st_join), p.st_join = nullptr;
+            cudaFree(p.stage_buf), p.stage_buf = nullptr;
+            p.stage_slots = 0;
+        }
     }
     basalt::log::info("basalt mistral5", "VRAM expert tier: %lld slots (%.2f GiB, %.1f%% of the experts), %s; the last %d "
                       "lent to long prompts", (long long) slots, (double) slots * stride / 1073741824.0,
@@ -537,16 +735,56 @@ void Experts::save_profile(const char* why) {
 bool Experts::off_card() const { return impl_->off; }
 const unsigned long long* Experts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
+bool Experts::staged() const { return impl_->stage_on(); }
+uint64_t Experts::stage_bytes() const {
+    return (uint64_t) impl_->stage_slots_want * (uint64_t) impl_->stage_stride;
+}
+const unsigned long long* Experts::live_tab(int l) const {
+    Impl& p = *impl_;
+    return p.stage_on() ? p.d_eff + (size_t) l * p.n_expert : tab(l);
+}
+
+const int32_t* Experts::stage_kind() const { return impl_->d_kind; }
+
+void Experts::stage_plan(int l, const int32_t* ids, int rows, cudaStream_t stream) {
+    Impl& p = *impl_;
+    // One-row windows stage nothing: a layer's pool time there is its slowest job's latency, so removing jobs
+    // does not shorten it, and the copy (exposed past the mixer) only adds time. The plan still runs with the
+    // zero choice, so the live table is tab and the ring/pool see exactly the pre-share split. Multi-row
+    // windows (a prompt read in windows, a draft chain) are throughput-bound and stage by the cost table.
+    const int32_t* ktab = rows > 1 ? p.d_stage_k : p.d_stage_k0;
+    moe_stage_plan(ids, rows, p.k, p.n_expert, tab(l), p.d_stage_src + (size_t) l * p.n_expert, ktab,
+                   p.d_eff + (size_t) l * p.n_expert, p.stage_buf, p.stage_stride, p.d_kind, stream);
+}
+
+void Experts::stage_copy(int l, const int32_t* ids, int rows, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (rows <= 1) {   // nothing staged (stage_plan's zero choice): the join is already satisfied
+        cudaEventRecord(p.st_join, p.stage_st);
+        return;
+    }
+    cudaEventRecord(p.st_fork, stream);                    // the router has landed (the ids the split reads)
+    cudaStreamWaitEvent(p.stage_st, p.st_fork, 0);
+    moe_stage_copy(ids, rows, p.k, p.n_expert, tab(l), p.d_stage_src + (size_t) l * p.n_expert, p.d_stage_k,
+                   p.stage_buf, p.stage_stride, (int64_t) p.blob_bytes, 8, p.stage_st);
+    cudaEventRecord(p.st_join, p.stage_st);
+}
+
+void Experts::stage_join(cudaStream_t stream) {
+    cudaStreamWaitEvent(stream, impl_->st_join, 0);
+}
+
 bool Experts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
     p.wake();
+    if (!p.stage_places(stream, err)) return false;
     return p.learn(stream, err);
 }
 
 void Experts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
+    moe_ring(ids, rows, p.k, live_tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
     if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kMoePairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
@@ -555,7 +793,7 @@ void Experts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStre
 
 void Experts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
+    moe_merge(ids, rows, p.k, live_tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
 void Experts::end_window(int rows, cudaStream_t stream) {
@@ -574,7 +812,7 @@ bool Experts::failed(std::string& err) const {
     return true;
 }
 
-int64_t Experts::lookups() const { return card_pairs() + cpu_pairs(); }
+int64_t Experts::lookups() const { return card_pairs() + cpu_pairs() + stage_pairs(); }
 int64_t Experts::card_pairs() const { return impl_->card_pairs; }
 
 Experts::Clock Experts::clock() const {
@@ -589,6 +827,7 @@ Experts::Clock Experts::clock() const {
     return c;
 }
 int64_t Experts::cpu_pairs() const { return impl_->cpu_pairs.load(std::memory_order_relaxed); }
+int64_t Experts::stage_pairs() const { return impl_->staged_pairs.load(std::memory_order_relaxed); }
 cpu::ExpertPool* Experts::pool() const { return impl_->pool.get(); }
 core::FileExpertSource& Experts::source() { return impl_->src; }
 

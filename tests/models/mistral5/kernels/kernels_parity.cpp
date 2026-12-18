@@ -539,6 +539,175 @@ void test_vision() {
         cudaFree(x);
 }
 
+// ---- the staged PCIe share: moe_stage's split, effective table and whole-line copy -------------------------------
+// Routing (rows=2, k=4): token 0 routes 5 (on the card), 7 twice (a same-token duplicate: ineligible), 3 (no RAM
+// copy); token 1 routes 7 once more, 9 and 11 (RAM copies at offsets 16 and 80 in their 128-byte lines), 5. The
+// distinct misses are {7, 3, 9, 11} (m=4), the eligible firsts {9, 11} in routing order: stage_k[4] = 1 stages 11
+// alone in slot 0, = 2 stages 9 then 11, = 0 stages nothing. The copy carries whole lines from the source's line
+// start, the blob at its offset within the first line, and eff points at staging + that offset.
+void test_moe_stage() {
+    const int NE = 16, rows = 2, k = 4;
+    const int64_t blob = 300, stride = moe_stage_stride(blob);
+    std::vector<int32_t> ids{5, 7, 3, 7, 7, 9, 11, 5};
+    std::vector<unsigned long long> tab(NE, 0);
+    tab[5] = 0x1000000ull;
+    tab[1] = 0x2000000ull;
+    std::vector<uint8_t> pattern((size_t) NE * 1024);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = (uint8_t) (i * 31 + 7);
+    uint8_t* d_src = dev(pattern);
+    const unsigned long long base = reinterpret_cast<unsigned long long>(d_src);
+    const int off_of[3] = {32, 16, 80};   // experts 7, 9, 11
+    const int who[3] = {7, 9, 11};
+    std::vector<unsigned long long> src(NE, 0);
+    for (int i = 0; i < 3; ++i) src[(size_t) who[i]] = base + (unsigned long long) who[i] * 1024 + off_of[i];
+    int32_t* d_ids = dev(ids);
+    unsigned long long *d_tab = dev(tab), *d_src_tab = dev(src);
+    uint8_t* d_stage = zeros<uint8_t>((size_t) 4 * stride);   // four slots of room, two ever staged here
+    unsigned long long* d_eff = zeros<unsigned long long>(NE);
+    int32_t* d_kind = zeros<int32_t>(rows * k);
+    int32_t* d_masked = zeros<int32_t>(rows * k);
+    const unsigned long long stage_addr = reinterpret_cast<unsigned long long>(d_stage);
+    auto copied_bytes = [&](int e) {   // source pattern bytes the copy of expert e carries (whole lines)
+        const unsigned long long s = src[(size_t) e];
+        const size_t at = (size_t) ((s & ~127ull) - base);
+        const size_t nb = (size_t) (((s + (unsigned long long) blob + 127ull) / 128ull - s / 128ull) * 128ull);
+        return std::vector<uint8_t>(pattern.begin() + (ptrdiff_t) at, pattern.begin() + (ptrdiff_t) (at + nb));
+    };
+    auto run_case = [&](int64_t sel) {
+        std::vector<int32_t> stk((size_t) kMoePairs + 1, 0);
+        stk[4] = (int32_t) sel;   // m = 4 distinct misses
+        int32_t* d_stk = dev(stk);
+        cudaMemset(d_stage, 0xab, (size_t) 4 * stride);
+        cudaMemset(d_eff, 0, (size_t) NE * 8);
+        cudaMemset(d_kind, 0x5a, (size_t) rows * k * 4);
+        moe_stage_plan(d_ids, rows, k, NE, d_tab, d_src_tab, d_stk, d_eff, d_stage, stride, d_kind, nullptr);
+        moe_stage_copy(d_ids, rows, k, NE, d_tab, d_src_tab, d_stk, d_stage, stride, blob, 2, nullptr);
+        cudaDeviceSynchronize();
+        cudaFree(d_stk);
+        return host(d_eff, NE);
+    };
+    {   // sel = 1: 11 alone, slot 0, at its source's line offset
+        const auto eff = run_case(1);
+        bool ok = eff[5] == tab[5] && eff[1] == tab[1] && eff[9] == 0 && eff[7] == 0 && eff[3] == 0 &&
+                  eff[11] == stage_addr + (unsigned long long) off_of[2];
+        expect(ok, "moe_stage eff sel=1");
+        const auto want = copied_bytes(11);
+        const auto got = host(d_stage, (size_t) stride);
+        ok = std::memcmp(got.data(), want.data(), want.size()) == 0;
+        for (size_t i = want.size(); i < (size_t) stride; ++i) ok = ok && got[i] == 0xab;
+        expect(ok, "moe_stage copy sel=1 (whole lines, offset kept, slot 1 untouched)");
+        const std::vector<int32_t> want_kind{0, -1, -1, -1, -1, -1, 1, 0};
+        expect(host(d_kind, rows * k) == want_kind, "moe_stage kinds sel=1");
+        mask_staged(d_ids, d_kind, rows * k, d_masked, nullptr);
+        cudaDeviceSynchronize();
+        const std::vector<int32_t> want_mask{-1, -1, -1, -1, -1, -1, 11, -1};
+        expect(host(d_masked, rows * k) == want_mask, "mask_staged sel=1");
+    }
+    {   // sel = 2: 9 in slot 0, then 11, in routing order
+        const auto eff = run_case(2);
+        bool ok = eff[9] == stage_addr + (unsigned long long) off_of[1] &&
+                  eff[11] == stage_addr + (unsigned long long) stride + (unsigned long long) off_of[2];
+        expect(ok, "moe_stage eff sel=2");
+        for (int s = 0; s < 2; ++s) {
+            const auto want = copied_bytes(who[1 + s]);
+            const auto got = host(d_stage + (size_t) s * stride, (size_t) stride);
+            ok = std::memcmp(got.data(), want.data(), want.size()) == 0;
+        }
+        expect(ok, "moe_stage copy sel=2");
+    }
+    {   // sel = 0: eff is tab, staging untouched
+        const auto eff = run_case(0);
+        bool ok = eff == tab;
+        const auto got = host(d_stage, (size_t) stride);
+        for (uint8_t b : got) ok = ok && b == 0xab;
+        expect(ok, "moe_stage sel=0");
+    }
+    for (void* p : {(void*) d_src, (void*) d_ids, (void*) d_tab, (void*) d_src_tab, (void*) d_stage, (void*) d_eff,
+                    (void*) d_kind, (void*) d_masked})
+        cudaFree(p);
+}
+
+// The fork/join pattern in a captured graph (the engine's shape): plan and the staged mask on the main stream, the
+// copy forked onto a side stream between two events, the mask after the join. Captured once, replayed with a second
+// routing written into the same ids buffer: the copy must be in the graph and must follow the new ids at replay.
+void test_moe_stage_graph() {
+    const int NE = 16, rows = 2, k = 4;
+    const int64_t blob = 300, stride = moe_stage_stride(blob);
+    std::vector<unsigned long long> tab(NE, 0);
+    tab[5] = 0x1000000ull;
+    std::vector<uint8_t> pattern((size_t) NE * 1024);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = (uint8_t) (i * 31 + 7);
+    uint8_t* d_src = dev(pattern);
+    const unsigned long long base = reinterpret_cast<unsigned long long>(d_src);
+    std::vector<unsigned long long> src(NE, 0);
+    for (int e : {9, 11}) src[(size_t) e] = base + (unsigned long long) e * 1024 + 16;
+    std::vector<int32_t> stk((size_t) kMoePairs + 1, 0);
+    stk[2] = 1, stk[4] = 1;
+    uint8_t* d_stage = zeros<uint8_t>((size_t) 4 * stride);
+    unsigned long long *d_tab = dev(tab), *d_src_tab = dev(src), *d_eff = zeros<unsigned long long>(NE);
+    int32_t *d_stk = dev(stk), *d_kind = zeros<int32_t>(rows * k), *d_masked = zeros<int32_t>(rows * k);
+    int32_t* d_ids = zeros<int32_t>(rows * k);
+    cudaStream_t main_st = nullptr, side_st = nullptr;
+    cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+    expect(cudaStreamCreateWithFlags(&main_st, cudaStreamNonBlocking) == cudaSuccess &&
+               cudaStreamCreateWithFlags(&side_st, cudaStreamNonBlocking) == cudaSuccess &&
+               cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming) == cudaSuccess &&
+               cudaEventCreateWithFlags(&join_ev, cudaEventDisableTiming) == cudaSuccess,
+           "moe_stage graph streams");
+    auto body = [&] {
+        moe_stage_plan(d_ids, rows, k, NE, d_tab, d_src_tab, d_stk, d_eff, d_stage, stride, d_kind, main_st);
+        cudaEventRecord(fork_ev, main_st);
+        cudaStreamWaitEvent(side_st, fork_ev, 0);
+        moe_stage_copy(d_ids, rows, k, NE, d_tab, d_src_tab, d_stk, d_stage, stride, blob, 2, side_st);
+        cudaEventRecord(join_ev, side_st);
+        cudaStreamWaitEvent(main_st, join_ev, 0);
+        mask_staged(d_ids, d_kind, rows * k, d_masked, main_st);
+    };
+    // first routing: token0 {9,5,3,7} token1 {11,5,3,7}: distinct misses {9,3,7,11} (m=4), eligible {9,11}, sel=1 -> 11
+    std::vector<int32_t> ids_a{9, 5, 3, 7, 11, 5, 3, 7};
+    cudaMemcpy(d_ids, ids_a.data(), ids_a.size() * 4, cudaMemcpyHostToDevice);
+    cudaGraph_t graph = nullptr;
+    cudaStreamBeginCapture(main_st, cudaStreamCaptureModeThreadLocal);
+    body();
+    expect(cudaStreamEndCapture(main_st, &graph) == cudaSuccess && graph != nullptr, "moe_stage graph capture");
+    cudaGraphExec_t exec = nullptr;
+    expect(graph != nullptr && cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess,
+           "moe_stage graph instantiate");
+    expect(cudaGraphLaunch(exec, main_st) == cudaSuccess, "moe_stage graph launch 1");
+    cudaStreamSynchronize(main_st);
+    cudaStreamSynchronize(side_st);
+    const unsigned long long stage_addr = reinterpret_cast<unsigned long long>(d_stage);
+    auto eff = host(d_eff, NE);
+    expect(eff[11] == stage_addr + 16 && eff[9] == 0, "moe_stage graph eff replay 1");
+    // second routing in the same buffer: token0 {9,5,3,7} token1 {9,5,3,7}: distinct misses {9,3,7} (m=3), eligible
+    // {9} (11 not routed), so sel=1 stages 9: eff 9 at slot 0 offset 16, staging slot 0 holds 9's lines.
+    std::vector<int32_t> ids_b{9, 5, 3, 7, 9, 5, 3, 7};
+    stk[3] = 1;
+    cudaMemcpy(d_stk, stk.data(), stk.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids, ids_b.data(), ids_b.size() * 4, cudaMemcpyHostToDevice);
+    expect(cudaGraphLaunch(exec, main_st) == cudaSuccess, "moe_stage graph launch 2");
+    cudaStreamSynchronize(main_st);
+    cudaStreamSynchronize(side_st);
+    eff = host(d_eff, NE);
+    expect(eff[9] == stage_addr + 16 && eff[11] == 0, "moe_stage graph eff replay 2 (copy followed new ids)");
+    const std::vector<int32_t> want_kind{1, 0, -1, -1, 1, 0, -1, -1};
+    expect(host(d_kind, rows * k) == want_kind, "moe_stage graph kinds replay 2");
+    const auto got = host(d_stage, (size_t) stride);
+    const unsigned long long s9 = src[9];
+    const size_t at = (size_t) ((s9 & ~127ull) - base);
+    const size_t nb = (size_t) (((s9 + (unsigned long long) blob + 127ull) / 128ull - s9 / 128ull) * 128ull);
+    expect(std::memcmp(got.data(), pattern.data() + at, nb) == 0, "moe_stage graph copy replay 2");
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(main_st);
+    cudaStreamDestroy(side_st);
+    cudaEventDestroy(fork_ev);
+    cudaEventDestroy(join_ev);
+    for (void* p : {(void*) d_src, (void*) d_ids, (void*) d_tab, (void*) d_src_tab, (void*) d_eff, (void*) d_stk,
+                    (void*) d_kind, (void*) d_masked, (void*) d_stage})
+        cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -553,6 +722,8 @@ int main() {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_vision();
+        test_moe_stage();
+        test_moe_stage_graph();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

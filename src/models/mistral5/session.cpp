@@ -279,7 +279,9 @@ bool Session::init(std::string& err) {
     cudaMemGetInfo(&free_b, &total_b);
     if (opt.prefill_chunk != 0) {
         const int rows = opt.prefill_chunk > 0 ? (opt.prefill_chunk + 127) / 128 * 128 : 512;
-        if (PromptPath::device_bytes(m_, rows) + layer + reserve <= free_b) {
+        // (+ the staged share's slots: open_card reserves them from the same room, and the prompt layer's room
+        // is counted before either, so a prompt kept here keeps its loan with staging in place)
+        if (PromptPath::device_bytes(m_, rows) + layer + reserve + m_.experts()->stage_bytes() <= free_b) {
             prompt_ = std::make_unique<PromptPath>(m_);
             const int64_t group = opt.prefill_layer_major > 0 ? opt.prefill_layer_major : rows;
             if (!prompt_->init(rows, group, err)) return false;
