@@ -65,6 +65,9 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/route_tail_skip.cu
+                        src/kernels/cuda/router.cu
+                        src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/expert_plan.cu
                         src/ngram/ple_reader.cpp)
 # The EXL3 facade is always in the engine (native_mmvq's dispatch asks it): without BASALT_EXL3 its stubs report
 # enabled() false and every launch throws; the loaders refuse such packs first.

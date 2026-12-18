@@ -534,6 +534,12 @@ basalt_test(fp8block_parity gpu
             SOURCES tests/kernels/fp8block_parity.cu
             LIBS kernels kernels_cpu ${_gpu_runtime_target})
 basalt_test(fp8moe_parity gpu SOURCES tests/kernels/fp8moe_parity.cu LIBS kernels kernels_cpu ${_gpu_runtime_target})
+basalt_test(row_norm_parity gpu SOURCES tests/kernels/row_norm_parity.cpp INCLUDES ${_gpu_include_directories}
+            LIBS kernels ${_gpu_runtime_target})
+basalt_test(router_plan_parity gpu SKIP77 SOURCES tests/kernels/router_plan_parity.cpp
+            INCLUDES ${_gpu_include_directories} LIBS kernels ${_gpu_runtime_target})
+basalt_test(moe_mxfp8_test gpu SKIP77 TIMEOUT 300 SOURCES tests/kernels/moe_mxfp8_test.cpp
+            LIBS prefill_mxfp8 ${_gpu_runtime_target})
 add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
 target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
 target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
