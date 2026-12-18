@@ -42,6 +42,24 @@ QWEN35_PATTERN = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
+# `mistral5` (Tekken v15, tekken.json's own pattern): the GPT-4o letter classes, digits in right-aligned runs of three,
+# applied by tiktoken (a piece that is a vocabulary entry is that token). From upstream's tools/tokenizer.py.
+MISTRAL5_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+PRE_PATTERNS = {"qwen35": QWEN35_PATTERN, "mistral5": MISTRAL5_PATTERN}
+PRE_SOURCES = {"qwen35": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+               "mistral5": "the release's tekken.json (config.pattern)"}
+# pre-tokenizers whose tokenizer takes a piece that is a vocabulary entry whole (Hugging Face BPE's ignore_merges,
+# tiktoken's rule); the engine's side is the adapter's PreTokenizer::ignore_merges
+IGNORE_MERGES = {"mistral5"}
 
 
 class Tokenizer:
@@ -64,7 +82,8 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(QWEN35_PATTERN)
+        self._re = regex.compile(PRE_PATTERNS.get(pre, QWEN35_PATTERN))
+        self.ignore_merges = pre in IGNORE_MERGES
 
         # Literals matched directly instead of through BPE (GGUF token types):
         #   * type 4 (USER_DEFINED: `<think>`, `<tool_call>`, ...) always matches, with or without parse_special;
@@ -178,7 +197,10 @@ class Tokenizer:
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 got = []
-                for tok in self._bpe(mapped):
+                whole = self.ids.get(mapped) if self.ignore_merges else None
+                if whole is not None and mapped not in self.special_tokens:
+                    got.append(whole)
+                for tok in self._bpe(mapped) if not got else ():
                     i = self.ids.get(tok)
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
@@ -274,8 +296,9 @@ def extract_metadata(md: dict, out_dir) -> dict:
         "add_bos_token": False,
         # shipped rather than re-derived by readers, so a port cannot lose the `\p{M}` classes
     }
-    cfg["pre_pattern"] = QWEN35_PATTERN
-    cfg["pre_pattern_source"] = "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
+    pre = tk.pre if tk.pre in PRE_PATTERNS else "qwen35"
+    cfg["pre_pattern"] = PRE_PATTERNS[pre]
+    cfg["pre_pattern_source"] = PRE_SOURCES[pre]
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
                                               sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8",

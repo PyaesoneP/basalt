@@ -52,6 +52,10 @@ From an EXL3 (exllamav3) checkpoint (--sections-from with --checkpoint; tools/co
 From Qwen's Qwen4-MoE checkpoint (no --sections-from; tools/convert/checkpoint_qwen4moe.py)
   --checkpoint DIR   a checkpoint whose config.json says model_type qwen4_moe: the whole pack from DIR
 
+From Mistral's consolidated release (Mistral 5 Nano; tools/convert/checkpoint_mistral5.py)
+  --checkpoint DIR   a directory with params.json, tekken.json and consolidated-*.safetensors: the whole pack from DIR
+                     (--no-vision leaves the image encoder out)
+
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
@@ -769,9 +773,13 @@ def main():
         return
     if a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run:
-            ap.error("--checkpoint without --sections-from takes only --out, --name, --workers and --force")
+            ap.error("--checkpoint without --sections-from takes only --out, --name, --no-vision, --workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
+        if (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file():
+            import checkpoint_mistral5 as M5   # Mistral's consolidated release (Mistral 5 Nano)
+            M5.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) != "qwen4_moe":
             ap.error("--checkpoint without --sections-from takes a qwen4_moe checkpoint; an NVFP4 or EXL3 one takes "
                      "--sections-from BASE.basalt (its tokenizer, drafter and vision come from BASE)")
