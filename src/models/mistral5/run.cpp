@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/serve/runtime.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <chrono>
@@ -13,7 +14,7 @@
 
 namespace basalt::models::mistral5 {
 
-int run_model(program::CommonOptions& o) {
+int run_model(program::CommonOptions& o, const model::ModelAdapter::PreTokenizer& pre) {
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
     Mistral5Model m;
@@ -30,10 +31,7 @@ int run_model(program::CommonOptions& o) {
     }
     const auto t1 = clock::now();
     basalt::log::info("basalt mistral5", "started in %.1f s", std::chrono::duration<double>(t1 - t0).count());
-    if (o.serve) {
-        basalt::log::error("basalt mistral5", "--serve: the serving loop is not ported yet");
-        return 2;
-    }
+    if (o.serve) return serve(o, m, s, pre);
     if (o.tokens.empty()) {
         basalt::log::error("basalt mistral5", "no prompt: give --tokens or --tokens-file");
         return 2;

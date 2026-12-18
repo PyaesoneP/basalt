@@ -2,7 +2,10 @@
 // names the model's tokenizer split, tool-call and reply forms. The model runs itself (run()).
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
+
+#include <cstdlib>
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/run.hpp"
 
@@ -22,7 +25,13 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    int run(program::CommonOptions& o, std::vector<program::GpuCard>&) const override { return run_model(o); }
+    int run(program::CommonOptions& o, std::vector<program::GpuCard>&) const override { return run_model(o, pretokenizer()); }
+    // --spec N: windows of up to N rows, the MTP block drafting N - 1 tokens after each (at most kMaxDrafts)
+    bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (name != "--spec") return false;
+        o.spec = std::atoi(args.next("--spec"));
+        return true;
+    }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {

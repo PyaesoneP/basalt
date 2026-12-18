@@ -14,6 +14,7 @@
 // inputs BF16 against BF16-rounded rows.
 #pragma once
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -97,6 +98,16 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+
+    // session.cpp: the running state (what a position cannot be rewound to without it): the DeltaProduct layers' states
+    // and convolution histories, and the MTP block's last final state. The caches are by position and stay valid below.
+    model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
+    /// After the running state of `pos` was copied back in (running_state with save false): the session stands at `pos`.
+    model::Result running_restored(int64_t pos);
+    /// Bytes of the running state.
+    size_t running_bytes() const;
+    /// The session's stream (the serving loop's checkpoint copies order on it).
+    cudaStream_t stream() const { return stream_; }
 
     Mistral5Model& model() const { return m_; }
 

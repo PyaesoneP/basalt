@@ -64,7 +64,7 @@ struct Experts::Impl {
     std::condition_variable nap_cv;
     mutable std::mutex err_mu;
     std::string error;
-    std::atomic<int64_t> lookups{0}, cpu_pairs{0};
+    std::atomic<int64_t> cpu_pairs{0};
 
     ~Impl() {
         if (server.joinable()) {
@@ -203,9 +203,7 @@ struct Experts::Impl {
     // The pending window's choices counted.
     bool learn(cudaStream_t stream, std::string& err) {
         if (!place(stream, err)) return false;
-        if (log_rows <= 0) return true;
-        lookups.fetch_add((int64_t) log_rows * k * n_layers, std::memory_order_relaxed);
-        log_rows = 0;
+        log_rows = 0;   // (the log feeds the placement once the card holds experts)
         return true;
     }
 };
@@ -307,7 +305,7 @@ bool Experts::failed(std::string& err) const {
     return true;
 }
 
-int64_t Experts::lookups() const { return impl_->lookups.load(std::memory_order_relaxed); }
+int64_t Experts::lookups() const { return card_pairs() + cpu_pairs(); }
 int64_t Experts::card_pairs() const { return 0; }
 int64_t Experts::cpu_pairs() const { return impl_->cpu_pairs.load(std::memory_order_relaxed); }
 cpu::ExpertPool* Experts::pool() const { return impl_->pool.get(); }

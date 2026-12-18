@@ -311,4 +311,33 @@ bool Session::settle(int64_t pos, std::string& err) {
     return true;
 }
 
+size_t Session::running_bytes() const {
+    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
+    return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+}
+
+model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+    if (save) {
+        std::string err;
+        if (stale_) return stale();
+        if (!settle(pos, err)) return {model::Status::Error, "mistral5: a checkpoint: " + err};
+        if (pos > 0 && m_.mtp() && mtp_next_ != pos - 1)
+            return {model::Status::Error, "mistral5: a checkpoint: the drafter's state is not at the position"};
+    }
+    s = core::RunningState{};
+    s.stream = stream_;
+    s.regions.push_back({gs_, gs_floats_ * 4});
+    s.regions.push_back({gconv_, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
+    if (m_.mtp()) s.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+    return {};
+}
+
+model::Result Session::running_restored(int64_t pos) {
+    win_pos_ = pos;
+    win_rows_ = 0;
+    mtp_next_ = pos > 0 ? pos - 1 : 0;
+    stale_ = false;
+    return {};
+}
+
 }  // namespace basalt::models::mistral5
