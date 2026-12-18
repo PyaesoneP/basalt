@@ -166,8 +166,9 @@ bool Mistral5Model::load(const program::CommonOptions& o, std::string& err, bool
         refused = true;
         return false;
     }
-    if (o.vision) {
-        err = "mistral5: the image encoder is not ported yet (start without --vision)";
+    if (o.vision && (!pack_.geo.vision || !o.vision_in_engine)) {   // the tower runs in this process (--vision) or not at all
+        err = !pack_.geo.vision ? "mistral5: this pack holds no vision tower (start without --vision)"
+                                : "mistral5: --vision-external's encoder is another model's: use --vision";
         refused = true;
         return false;
     }

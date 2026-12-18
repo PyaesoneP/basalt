@@ -44,6 +44,35 @@ bool Session::check(std::string& err) {
     return true;
 }
 
+// The rows of [pos0, pos0 + rows) a picture fills: its encoder rows into each of the streams in place of the token's
+// embedding (on the stream, after the embedding), through w.upd. A run of positions whose rows lie one after another in
+// RAM is one copy. Whether any of the range is a picture's.
+bool Session::has_picture(int64_t pos0, int rows) const {
+    if (pictures_ == nullptr) return false;
+    for (int64_t i = pos0; i < pos0 + rows && i < (int64_t) pictures_->size(); ++i)
+        if ((*pictures_)[(size_t) i] != nullptr) return true;
+    return false;
+}
+
+void Session::overlay_pictures(Work& w, int64_t pos0, int rows) {
+    if (!has_picture(pos0, rows)) return;
+    const int E = g_.n_embd;
+    const std::vector<const float*>& pr = *pictures_;
+    const auto at = [&](int i) { return pos0 + i < (int64_t) pr.size() ? pr[(size_t) (pos0 + i)] : nullptr; };
+    for (int i = 0; i < rows;) {
+        const float* src = at(i);
+        if (src == nullptr) {
+            ++i;
+            continue;
+        }
+        int n = 1;
+        while (i + n < rows && at(i + n) == src + (size_t) n * E) ++n;
+        cudaMemcpyAsync(w.upd + (size_t) i * E, src, (size_t) n * E * 4, cudaMemcpyHostToDevice, stream_);
+        replicate_streams(w.upd + (size_t) i * E, n, E, w.streams + (size_t) i * kStreams * E, stream_);
+        i += n;
+    }
+}
+
 // A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     Experts* ex = m_.experts();
@@ -54,7 +83,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     try {
         const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
         auto it = graphs_.find(key);
-        if (it != graphs_.end()) {
+        if (has_picture(pos0, rows)) {   // a picture's rows: run direct, the embedding overlaid
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+            overlay_pictures(w_, pos0, rows);
+            body(w_, rows, head, keys, true);
+        } else if (it != graphs_.end()) {
             ok = it->second.launch(stream_, err);
         } else if (direct_.insert(key).second) {   // a shape's first window runs direct
             embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);

@@ -14,6 +14,8 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/vision.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -31,6 +33,7 @@ public:
 
     int init_before_input() override {
         policy.emplace(s_.max_window());
+        if (o.image_pad_id < 0) o.image_pad_id = m_.geo().v_img;   // a GENI prompt's picture rows: [IMG]
         conversations.emplace(0, 0);   // no RAM tier of other conversations: the session's own and its checkpoints
         if (o.grammar) {   // the token texts the grammar walks, read from the pack's tokenizer files
             std::vector<uint8_t> vj, tj;
@@ -51,6 +54,14 @@ public:
     }
     int init_after_input() override {
         if (!reserve_checkpoints()) return 1;
+        if (o.vision_in_engine) {   // --vision: the tower reads its weights from the pack per picture
+            std::string e;
+            vision_ = std::make_unique<VisionEncoder>(m_);
+            if (!vision_->init(e) || cudaStreamCreateWithFlags(&enc_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+                basalt::log::error("basalt serve", "--vision: %s", e.empty() ? "cannot create the encoder's stream" : e.c_str());
+                return 1;
+            }
+        }
         start_guard();
         std::printf("INFO kv=%s experts=cpu\n", m_.kv_fmt() == KvFmt::Fp8 ? "fp8" : "int8");
         std::printf("READY %lld stop\n", (long long) o.max_context);
@@ -74,10 +85,7 @@ public:
         if (line == "QUIT") m_.experts()->save_profile("QUIT");
     }
     Flow run_request() override;
-    void enc_command(const std::string&) override {
-        std::printf("ENC ERR mistral5's image encoder is not ported yet\n");
-        std::fflush(stdout);
-    }
+    void enc_command(const std::string& cmd) override;
     int64_t disk_min_tokens() const override { return INT64_MAX; }
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
@@ -143,6 +151,13 @@ public:
 
     Session& session() { return s_; }
     Mistral5Model& model() { return m_; }
+    /// A GENI request's picture rows: the records of `path` laid on the runs of the picture token in ids[0, n).
+    bool place_pictures(const std::string& path, const int64_t* ids, int64_t n, std::string& e);
+    void clear_pictures() {
+        pictures_.clear();
+        picture_rows_.clear();
+        s_.set_pictures(nullptr);
+    }
     /// The windows' policy (basalt/spec/draft_policy.hpp): learns this machine's round times and the drafter's acceptance.
     std::optional<basalt::spec::DraftPolicy> policy;
 
@@ -151,7 +166,166 @@ private:
     Session& s_;
     int64_t vocab_n_ = 0;
     std::optional<program::grammar::PackVocab> vocab_;
+    std::unique_ptr<VisionEncoder> vision_;
+    cudaStream_t enc_stream_ = nullptr;
+    std::vector<float> picture_rows_;         // a GENI request's records' rows
+    std::vector<const float*> pictures_;      // by position: its row, null for a token
 };
+
+// ---- ENC <image> <out> [<image> <out> ...] (--vision), between requests: the pictures are decoded on the host, the
+// tower borrows the VRAM tier's lent slots (their experts leave the tables for the time, as for a long prompt's read)
+// and encodes each picture there; the slots get their experts back after. A picture's record is its whole token block
+// as the release's tokenizer writes it - each merged row then [IMG_BREAK], the last [IMG_END] - the breaks' and the end's
+// rows their tokens' embeddings, so the server writes the block as that many [IMG] and the engine reads it whole. One
+// reply line per picture, `ENC OK <n> <nx> <ny> <ms>` (n = nx * ny, nx the row's tokens with its break), or one
+// `ENC ERR <message>`.
+void M5Runtime::enc_command(const std::string& cmd) {
+    const auto refuse = [](const std::string& m) {
+        basalt::log::warn("basalt serve", "image encoder: refused: %s", m.c_str());
+        std::printf("ENC ERR %s\n", m.c_str());
+        std::fflush(stdout);
+    };
+    if (!vision_) return refuse("this engine was started without --vision");
+    if (cmd.rfind("ENCV ", 0) == 0) return refuse("Mistral 5 reads no video");
+    std::vector<std::string> words;
+    {
+        size_t pos = 3;
+        for (;;) {
+            pos = cmd.find_first_not_of(' ', pos);
+            if (pos == std::string::npos) break;
+            const size_t end = cmd.find(' ', pos);
+            words.push_back(cmd.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
+            if (end == std::string::npos) break;
+            pos = end;
+        }
+    }
+    if (words.empty() || words.size() % 2 != 0) return refuse("expected: ENC <image> <output> [<image> <output> ...]");
+    std::vector<vision::Image> pics(words.size() / 2);
+    size_t need = 0;
+    for (size_t i = 0; i < pics.size(); ++i) {
+        std::vector<uint8_t> bytes;
+        std::string e;
+        std::FILE* f = platform::open_file_utf8(words[2 * i], "rb");
+        if (f) {
+            uint8_t buf[1 << 16];
+            for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) bytes.insert(bytes.end(), buf, buf + got);
+            std::fclose(f);
+        }
+        if (bytes.empty()) return refuse("cannot read " + words[2 * i]);
+        if (!decode_picture(bytes, pics[i], e)) return refuse(words[2 * i] + ": " + e);
+        int gx = 0, gy = 0;
+        vision_->grid(pics[i].w, pics[i].h, gx, gy);
+        need = std::max(need, vision_->arena_bytes(gx, gy));
+    }
+    Experts& ex = *m_.experts();
+    std::string e;
+    const std::vector<unsigned long long> lent = ex.lend(enc_stream_, e);
+    // the loan is one span: the tier's slots lie back to back
+    const size_t stride = lent.size() > 1 ? (size_t) (lent[1] - lent[0]) : 0;
+    bool span = lent.size() > 1;
+    for (size_t i = 1; span && i < lent.size(); ++i) span = lent[i] == lent[0] + i * stride;
+    const size_t bytes = span ? lent.size() * stride : 0;
+    std::vector<std::string> replies;
+    if (!span) e = e.empty() ? "the VRAM tier lent no span for the encoder" : e;
+    else if (need > bytes)
+        e = "a picture needs " + std::to_string(need >> 20) + " MiB of the card for its encode, the tier lends " +
+            std::to_string(bytes >> 20);
+    const Geometry& g = m_.geo();
+    const int E = g.n_embd;
+    std::vector<float> tok_row((size_t) E);
+    const auto token_row = [&](int id) {   // a token's embedding (BF16) as fp32
+        std::vector<uint16_t> b((size_t) E);
+        if (const uint16_t* h = m_.embedding_host()) std::memcpy(b.data(), h + (size_t) id * E, (size_t) E * 2);
+        else cudaMemcpy(b.data(), m_.embedding() + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost);
+        for (int c = 0; c < E; ++c) {
+            const uint32_t u = (uint32_t) b[(size_t) c] << 16;
+            std::memcpy(&tok_row[(size_t) c], &u, 4);
+        }
+        return tok_row;
+    };
+    for (size_t i = 0; e.empty() && i < pics.size(); ++i) {
+        VisionEncoder::Picture pic;
+        if (!vision_->encode(pics[i], (uint8_t*) lent[0], bytes, enc_stream_, pic, e)) break;
+        const std::vector<float> brk = token_row(g.v_break), fin = token_row(g.v_end);
+        const int32_t nx = pic.mx + 1, ny = pic.my, n = nx * ny;
+        const int32_t hdr[5] = {0x31455653, n, nx, ny, E};
+        std::FILE* f = platform::open_file_utf8(words[2 * i + 1], "wb");
+        bool ok = f && std::fwrite(hdr, 4, 5, f) == 5;
+        for (int y = 0; ok && y < pic.my; ++y) {
+            ok = std::fwrite(pic.rows.data() + (size_t) y * pic.mx * E, 4, (size_t) pic.mx * E, f) == (size_t) pic.mx * E;
+            const std::vector<float>& tail = y + 1 < pic.my ? brk : fin;
+            ok = ok && std::fwrite(tail.data(), 4, (size_t) E, f) == (size_t) E;
+        }
+        if (f) ok = std::fclose(f) == 0 && ok;
+        if (!ok) {
+            e = "cannot write " + words[2 * i + 1];
+            break;
+        }
+        char line[128];
+        std::snprintf(line, sizeof line, "ENC OK %d %d %d %.0f", n, nx, ny, pic.ms);
+        replies.push_back(line);
+        basalt::log::info("basalt serve", "image encoder: %dx%d picture, %dx%d tokens with its breaks, %.0f ms", pics[i].w,
+                          pics[i].h, nx, ny, pic.ms);
+    }
+    std::string back;
+    if (!ex.give_back(enc_stream_, back) && e.empty()) e = back;
+    if (!e.empty()) return refuse(e);
+    for (const std::string& r : replies) std::printf("%s\n", r.c_str());
+    std::fflush(stdout);
+}
+
+bool M5Runtime::place_pictures(const std::string& path, const int64_t* ids, int64_t n, std::string& e) {
+    clear_pictures();
+    const int E = m_.geo().n_embd;
+    struct Rec { int64_t n, nx, ny; size_t off; };
+    std::vector<Rec> recs;
+    std::FILE* f = platform::open_file_utf8(path, "rb");
+    if (!f) e = "cannot open " + path;
+    while (f && e.empty()) {
+        int32_t hdr[5];
+        const size_t got = std::fread(hdr, 4, 5, f);
+        if (got == 0) break;
+        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != E) {
+            e = "bad embeddings file (expected basalt-vision records of width " + std::to_string(E) + ")";
+            break;
+        }
+        const size_t off = picture_rows_.size(), cnt = (size_t) hdr[1] * E;
+        picture_rows_.resize(off + cnt);
+        if (std::fread(picture_rows_.data() + off, 4, cnt, f) != cnt) e = "short embeddings file";
+        recs.push_back({hdr[1], hdr[2], hdr[3], off});
+    }
+    if (f) std::fclose(f);
+    // each run of the picture token takes the next record, whole
+    pictures_.assign((size_t) n, nullptr);
+    size_t r = 0;
+    for (int64_t i = 0; e.empty() && i < n;) {
+        if (ids[i] != o.image_pad_id) {
+            ++i;
+            continue;
+        }
+        int64_t len = 0;
+        while (i + len < n && ids[i + len] == o.image_pad_id) ++len;
+        if (r >= recs.size() || recs[r].n != len) {
+            e = "the prompt's picture " + std::to_string(r + 1) + " has " + std::to_string(len) + " tokens, its record " +
+                (r < recs.size() ? std::to_string(recs[r].n) : std::string("none"));
+            break;
+        }
+        const int64_t grid[4] = {ids[i], recs[r].n, recs[r].nx, recs[r].ny};
+        uint64_t h = fnv1a(grid, sizeof grid);
+        h = fnv1a(picture_rows_.data() + recs[r].off, (size_t) recs[r].n * E * 4, h);
+        req_imgs.push_back({i, h});
+        for (int64_t j = 0; j < len; ++j) pictures_[(size_t) (i + j)] = picture_rows_.data() + recs[r].off + (size_t) j * E;
+        i += len;
+        ++r;
+    }
+    if (e.empty() && r != recs.size()) e = "the embeddings file holds more pictures than the prompt";
+    if (!e.empty()) {
+        clear_pictures();
+        return false;
+    }
+    s_.set_pictures(&pictures_);
+    return true;
+}
 
 class M5Request final : public Request {
 public:
@@ -279,8 +453,13 @@ private:
     Flow prepare_image() override {
         if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed)
             return flow;
-        if (geni) {
-            std::printf("ERR mistral5's image input is not ported yet\n");
+        if (!geni) {
+            rt_.clear_pictures();
+            return Flow::proceed;
+        }
+        std::string e;
+        if (!rt_.place_pictures(emb_path, ids.data(), (int64_t) n, e)) {
+            std::printf("ERR %s\n", e.c_str());
             std::fflush(stdout);
             return Flow::next;
         }

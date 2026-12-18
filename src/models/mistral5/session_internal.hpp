@@ -114,6 +114,9 @@ public:
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     /// After the running state of `pos` was copied back in (running_state with save false): the session stands at `pos`.
     model::Result running_restored(int64_t pos);
+    /// A request's picture rows by position (null: the token's embedding), read by the prompt's reads until set again;
+    /// null for none. The vector and the rows it points at outlive the reads.
+    void set_pictures(const std::vector<const float*>* rows) { pictures_ = rows; }
     /// Bytes of the running state.
     size_t running_bytes() const;
     /// The session's stream (the serving loop's checkpoint copies order on it).
@@ -140,6 +143,8 @@ private:
     void bf16(Work& w, const uint16_t* wt, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
     void block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window);
+    bool has_picture(int64_t pos0, int rows) const;
+    void overlay_pictures(Work& w, int64_t pos0, int rows);
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);
     // session_prompt.cpp: a read of `n` rows at pos0 layer by layer, in groups (prompt.hpp)
     bool read_layers(const int32_t* tokens, int n, int64_t pos0, const model::PrefillRequest& r, std::string& err);
@@ -188,6 +193,7 @@ private:
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;
     std::unique_ptr<PromptPath> prompt_;     // null: prompts read in windows
+    const std::vector<const float*>* pictures_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;

@@ -101,6 +101,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         g.v_image = (int) num("vision.image_size");
         g.v_merge = (int) num("vision.spatial_merge_size");
         g.v_theta = (float) num("vision.rope.freq_base");
+        g.v_img = (int) num("vision.image_token_id");
+        g.v_break = (int) num("vision.image_break_token_id");
+        g.v_end = (int) num("vision.image_end_token_id");
         g.img_token = (int) num("vision.image_token_id");
         g.img_break = (int) num("vision.image_break_token_id");
         g.img_end = (int) num("vision.image_end_token_id");

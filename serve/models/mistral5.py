@@ -297,8 +297,15 @@ class Mistral5(Dialect):
     def parser(self, thinking, tools, stream_tools=True):
         return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
+    # the template tokenizes each message's text on its own, control-token text in it as text: nothing to mark
     def literal_tags(self, controls):
-        return frontend.literal_tags(controls)
+        return {}
+
+    def mark_literals(self, messages, tools, tags):
+        return messages, tools, False
+
+    def unmark_literals(self, prompt, tags):
+        return prompt, []
 
     def forced_opening(self, name):
         return CALL + (f"{name}{ARGS}" if name else "")

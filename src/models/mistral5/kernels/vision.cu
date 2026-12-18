@@ -68,7 +68,7 @@ __global__ void rms_bf16_kernel(const float* x, const float* w, int n, float eps
 }
 
 // grid (rows, 3): y 0 q, 1 k, 2 v
-__global__ void qkv_rope_kernel(const float* qkv, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k,
+__global__ void qkv_rope_kernel(const float* qkv, int r0, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k,
                                 uint16_t* v) {
     const int r = blockIdx.x, part = blockIdx.y, W = heads * hd;
     const float* src = qkv + (size_t) r * 3 * W + (size_t) part * W;
@@ -77,7 +77,7 @@ __global__ void qkv_rope_kernel(const float* qkv, int gx, int heads, int hd, flo
         for (int i = threadIdx.x; i < W; i += blockDim.x) dst[i] = to_bf16(src[i]);
         return;
     }
-    const float y = (float) (r / gx), x = (float) (r % gx);
+    const float y = (float) ((r0 + r) / gx), x = (float) ((r0 + r) % gx);   // the patch's place in its picture
     const int half = hd / 2;
     for (int j = threadIdx.x; j < W / 2; j += blockDim.x) {
         const int i = j % half;   // the pair within its head
@@ -121,6 +121,11 @@ __global__ void unfold2_kernel(const uint16_t* x, int gx, int w, uint16_t* out) 
     }
 }
 
+__global__ void bf16_to_f32_kernel(const uint16_t* x, int64_t count, float* out) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = __uint_as_float((uint32_t) x[i] << 16);
+}
+
 __global__ void gelu_kernel(const float* x, int64_t count, uint16_t* out) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = x[i];
@@ -141,9 +146,9 @@ void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint
     check("v_rms_bf16");
 }
 
-void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
-                void* stream) {
-    qkv_rope_kernel<<<dim3(rows, 3), kThreads, 0, (cudaStream_t) stream>>>(qkv, gx, heads, hd, theta, q, k, v);
+void v_qkv_rope(const float* qkv, int rows, int r0, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k,
+                uint16_t* v, void* stream) {
+    qkv_rope_kernel<<<dim3(rows, 3), kThreads, 0, (cudaStream_t) stream>>>(qkv, r0, gx, heads, hd, theta, q, k, v);
     check("v_qkv_rope");
 }
 
@@ -160,6 +165,12 @@ void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream) {
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream) {
     unfold2_kernel<<<(gx / 2) * (gy / 2), kThreads, 0, (cudaStream_t) stream>>>(x, gx, w, out);
     check("v_unfold2");
+}
+
+void v_bf16_to_f32(const uint16_t* x, int64_t count, float* out, void* stream) {
+    bf16_to_f32_kernel<<<(unsigned) std::min<int64_t>((count + kThreads - 1) / kThreads, 4096), kThreads, 0,
+                         (cudaStream_t) stream>>>(x, count, out);
+    check("v_bf16_to_f32");
 }
 
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream) {

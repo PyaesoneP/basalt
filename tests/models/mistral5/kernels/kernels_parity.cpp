@@ -471,7 +471,7 @@ void test_vision() {
     float* d_qkv = dev(qkv);
     uint16_t *d_q = zeros<uint16_t>((size_t) rows * heads * hd), *d_k = zeros<uint16_t>((size_t) rows * heads * hd),
              *d_v = zeros<uint16_t>((size_t) rows * heads * hd);
-    v_qkv_rope(d_qkv, rows, gx, heads, hd, theta, d_q, d_k, d_v, nullptr);
+    v_qkv_rope(d_qkv, rows, 0, gx, heads, hd, theta, d_q, d_k, d_v, nullptr);
     const auto q = host(d_q, (size_t) rows * heads * hd), v = host(d_v, (size_t) rows * heads * hd);
     // pair i of a head: (2i, 2i + 1); the first half of the pairs turn by the row, the second by the column, frequency
     // theta^(-2m / hd) with m = 2i (first half) or 2(i - half) + 1 (second half)

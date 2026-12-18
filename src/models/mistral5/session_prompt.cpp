@@ -63,8 +63,12 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                     const int rows = (int) std::min<int64_t>(R, gn - (int64_t) c * R);
                     const int64_t c0 = at + (int64_t) c * R;
                     pp.chunk_begin(c, rows, stream_);
-                    if (bi == 0) embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
-                    else pp.rows_in(c, rows, stream_);
+                    if (bi == 0) {
+                        embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
+                        overlay_pictures(w, c0, rows);
+                    } else {
+                        pp.rows_in(c, rows, stream_);
+                    }
                     block(w, b, rows, keys_of(c0 + rows - 1), false);
                     if (!last) {
                         pp.rows_out(c, rows, stream_);
