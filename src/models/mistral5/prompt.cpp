@@ -163,15 +163,15 @@ void PromptPath::stager_start(int l) {
     stager_->start(std::move(js));
 }
 
-void PromptPath::group_begin(const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t st) {
+void PromptPath::group_begin(const int32_t* tokens, const std::vector<int>& lens, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(gio_ev_);   // the last group's io is on the card
-    const int chunks = (int) ((n + rows_ - 1) / rows_);
-    for (int c = 0; c < chunks; ++c) {
-        const int r = (int) std::min<int64_t>(rows_, n - (int64_t) c * rows_);
+    const int chunks = (int) lens.size();
+    for (int c = 0, off = 0; c < chunks; off += lens[(size_t) c], ++c) {
+        const int r = lens[(size_t) c];
         int32_t* io = gio_h_ + (size_t) c * 2 * rows_;
         for (int i = 0; i < r; ++i) {
-            io[i] = tokens[(size_t) c * rows_ + i];
-            io[rows_ + i] = (int32_t) (pos0 + (int64_t) c * rows_ + i);
+            io[i] = tokens[(size_t) off + i];
+            io[rows_ + i] = (int32_t) (pos0 + off + i);
         }
         int32_t* b = b_h_ + (size_t) c * 4;
         b[0] = 0, b[1] = r, b[2] = 0, b[3] = (r + mxp::kBlockTokens - 1) / mxp::kBlockTokens;

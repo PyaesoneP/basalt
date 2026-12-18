@@ -11,6 +11,7 @@ namespace bk = basalt::kernels;
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
+    for (Snap& s : snaps_) s.at = -1;   // the read's stops are behind: their checkpoints were taken
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     std::string err;

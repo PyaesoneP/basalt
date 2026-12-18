@@ -63,7 +63,8 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
-/// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
+/// The MTP block's chain: its scratch (one row), its inputs and its graphs by step. The steps run one at a time: each
+/// next one only while the window policy can still verify the draft before it.
 struct Drafts {
     Work w;
     float* hin = nullptr;       // [E] the hidden state the first step reads
@@ -75,9 +76,11 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
-    std::map<int, core::CapturedGraph> graphs;
-    std::set<int> direct;
-    int pending = 0;
+    std::map<int, core::CapturedGraph> graphs;   // by step
+    std::set<int> direct;                         // steps run once outside a graph
+    int pending = 0;   // the drafts asked for
+    int done = 0;      // the steps launched
+    long long steps = 0, skipped = 0;   // steps run and steps the policy made needless, over the session
 };
 
 /// The scratch of a prompt chunk of `R` rows (the attention's scores in passes of a bounded size).
@@ -117,6 +120,15 @@ public:
     /// A request's picture rows by position (null: the token's embedding), read by the prompt's reads until set again;
     /// null for none. The vector and the rows it points at outlive the reads.
     void set_pictures(const std::vector<const float*>* rows) { pictures_ = rows; }
+    /// The drafter's steps run and the steps its early stop left out, over the session.
+    long long draft_steps() const { return ds_.steps; }
+    /// Whether a read of `n` rows goes layer by layer (the prompt path, kLayersFrom rows or more).
+    bool layer_read(int64_t n) const;
+    /// The next read's stops: positions inside it whose running state a checkpoint takes after the read. A layer-major
+    /// read cuts its chunks there and copies each layer's state out as it passes; running_state(pos, true) then hands
+    /// out that copy. Used up by the next prefill_chunk.
+    void set_read_stops(std::vector<int64_t> stops) { stops_ = std::move(stops); }
+    long long draft_steps_skipped() const { return ds_.skipped; }
     /// Bytes of the running state.
     size_t running_bytes() const;
     /// The session's stream (the serving loop's checkpoint copies order on it).
@@ -164,7 +176,7 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
-    void draft_chain(int n);
+    bool draft_step(int j, std::string& err);
 
     Mistral5Model& m_;
     const Geometry& g_;
@@ -194,6 +206,14 @@ private:
     Drafts ds_;
     std::unique_ptr<PromptPath> prompt_;     // null: prompts read in windows
     const std::vector<const float*>* pictures_ = nullptr;
+    // the read's stops and their running states (pinned, laid out as running_state's regions); `at` -1: none held
+    struct Snap {
+        int64_t at = -1;
+        float* host = nullptr;
+    };
+    std::vector<int64_t> stops_;
+    std::vector<Snap> snaps_;
+    bool snap_prepare(int64_t pos0, int64_t n, std::vector<int64_t>& inside, std::string& err);
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;

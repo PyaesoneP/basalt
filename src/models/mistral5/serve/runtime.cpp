@@ -18,6 +18,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -343,11 +344,21 @@ public:
     void seed_tiers() {}
     void decode_state_begin() {
         draws_ = 0;
+        rounds_.fill(0);
+        accepted_.fill(0);
+        round_ms_.fill(0.0);
+        draft_ms_ = 0.0;
+        steps0_ = rt_.session().draft_steps();
+        skipped0_ = rt_.session().draft_steps_skipped();
         n_draft_ = 0;
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
     }
-    void decode_stats_begin() { counts0_ = rt_.lookup_counts(); }
+    void decode_stats_begin() {
+        counts0_ = rt_.lookup_counts();
+        clock0_ = rt_.model().experts()->clock();
+        tokens0_ = p;
+    }
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max(1, max_window()); }
     int draft_window() {
@@ -429,25 +440,58 @@ public:
             return false;
         }
         after_launch();
+        const Clock::time_point d0 = Clock::now();
         const auto need = [this](const float* c, int j, int m) { return rt_.policy->may_verify(c, j, m); };
         if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;
         }
+        draft_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
         return true;
     }
     bool draft_fatal() const { return false; }
     void window_timing(int, int, bool, Clock::time_point, Clock::time_point, Clock::time_point, Clock::time_point) {}
     void observe_policy(bool, int T, int a, int, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
-        rt_.policy->observe_window(window_conf_.data(), T, a,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        const size_t t = (size_t) std::clamp(T, 1, kMaxDrafts + 1);
+        ++rounds_[t];
+        accepted_[t] += a;
+        round_ms_[t] += ms;
     }
     void mark_after_window() {}
     void mark_loop_end() {}
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    // the windows by size: rounds, drafts accepted, the measured round and the policy's cost; the drafter's wait
+    void decode_end() {
+        // the expert source per token drawn: the pack's MB and blobs, the doorbell's read-wait and pool (the drive gauge:
+        // read-wait ms per MB read)
+        const Experts::Clock c = rt_.model().experts()->clock();
+        const double toks = std::max<double>(1.0, (double) (p - tokens0_));
+        const double mb = c.file_mb - clock0_.file_mb, rw = c.read_ms - clock0_.read_ms;
+        basalt::log::info("basalt serve", "decode experts per token: %.1f MB (%.1f blobs) from the pack, %.1f from the RAM "
+                          "tier; read-wait %.1f ms, pool %.1f ms; %.3f ms read-wait per MB", mb / toks,
+                          (double) (c.file_blobs - clock0_.file_blobs) / toks, (double) (c.ram_blobs - clock0_.ram_blobs) / toks,
+                          rw / toks, (c.pool_ms - clock0_.pool_ms) / toks, mb > 0 ? rw / mb : 0.0);
+        if (max_window() < 2) return;
+        std::string line;
+        for (int t = 1; t <= kMaxDrafts + 1; ++t) {
+            if (rounds_[(size_t) t] == 0) continue;
+            char b[160];
+            std::snprintf(b, sizeof b, "%sT%d %lld rounds %.0f%% drafts kept %.1f ms (policy %.1f)", line.empty() ? "" : ", ",
+                          t, rounds_[(size_t) t],
+                          t > 1 ? 100.0 * (double) accepted_[(size_t) t] / ((double) rounds_[(size_t) t] * (t - 1)) : 0.0,
+                          round_ms_[(size_t) t] / (double) rounds_[(size_t) t], rt_.policy->cost_ms(t));
+            line += b;
+        }
+        long long rounds = 0;
+        for (long long r : rounds_) rounds += r;
+        basalt::log::info("basalt serve", "MTP windows: %s; drafting %.1f ms a round, %lld steps run, %lld left out",
+                          line.c_str(), rounds > 0 ? draft_ms_ / (double) rounds : 0.0,
+                          rt_.session().draft_steps() - steps0_, rt_.session().draft_steps_skipped() - skipped0_);
+    }
 
 private:
     Flow prepare_image() override {
@@ -517,10 +561,17 @@ private:
     std::vector<int32_t> drafts_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
+    std::array<long long, kMaxDrafts + 2> rounds_{}, accepted_{};
+    std::array<double, kMaxDrafts + 2> round_ms_{};
+    double draft_ms_ = 0.0;
+    long long steps0_ = 0, skipped0_ = 0;
+    Experts::Clock clock0_;
+    int64_t tokens0_ = 0;
     LookupCounts counts0_;
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     double live_ms_ = -1e9;
+    int64_t checked_ = -1;   // the last part's end checked this request
 };
 
 Flow M5Runtime::run_request() {
@@ -528,12 +579,23 @@ Flow M5Runtime::run_request() {
     return request.execute();
 }
 
-// Positions at..to through the session's prompt windows, then the checkpoint of a turn or root part.
+// Positions at..to through the session's prompt windows, then the checkpoint of a turn or root part. A read that goes
+// layer by layer reads on to the prompt's end in one pass, each layer's experts copied to the card once: the parts'
+// ends after `to` are its stops, whose checkpoints the later calls take from the session's copies.
 Flow M5Request::read_to(int64_t to) {
     if (at < to) {
+        const int64_t last = n - 1;
+        int64_t end = to;
+        std::vector<int64_t> stops;
+        if (to < last && rt_.session().layer_read(last - at)) {
+            for (const int64_t s : {root_at, media_at, turn_at})
+                if (s > at && s < last) stops.push_back(s);
+            end = last;
+        }
+        rt_.session().set_read_stops(std::move(stops));
         basalt::model::PrefillRequest pr;
         pr.tokens = ids32.data() + at;
-        pr.n_tokens = (int) (to - at);
+        pr.n_tokens = (int) (end - at);
         pr.pos = at;
         pr.total_tokens = (int) (n - 1 - at);
         pr.rows_after = 0;
@@ -559,14 +621,20 @@ Flow M5Request::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
-        at = to;
+        at = end;
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
     }
-    if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
-        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
-        return Flow::error;
+    // this part's checkpoint, and those of the parts a single pass read past (the request's loop skips them)
+    for (const int64_t c : {root_at, media_at, turn_at, n - 1}) {
+        if (c < to || c > at || (c > to && c <= checked_)) continue;
+        if (part_checkpoint(c) &&
+            !rt_.checkpoint_at(c, c == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+            std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+        checked_ = std::max(checked_, c);
+        if (c == to && at == to) break;   // a part read to its own end: the later parts read and check themselves
     }
     return Flow::proceed;
 }

@@ -18,10 +18,10 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | --- | --- |
 | `--kv` | `fp8` (default) or `int8`: the sparse attention's KV rows |
 | `--max-context` | 1,024 up to the pack's context length; 131,072 runs on a 12 GB card |
-| `--spec N` | 2 or more: windows of N rows, the MTP block drafting N - 1 tokens; off by default |
+| `--spec N` | 2 or more: windows of N rows, the MTP block drafting up to N - 1 tokens (at most 3); off by default |
 | `--expert-cache N` | the VRAM tier's expert slots (default: what the card has left) |
 | `--expert-profile`, `--expert-profile-save` | the tier's routing profile: read at start, learned and saved at exit |
-| `--prefill-layer-major N` | the most prompt rows that share one copy of a layer's experts (default 32,768) |
+| `--prefill-layer-major N` | the most prompt rows that share one copy of a layer's experts (default 32,768; 65,536 holds 3 GiB of rows in pinned RAM) |
 | `--prefill-chunk N` | the prompt chunk's rows (default 512) |
 | `--vision` | the in-engine image encoder (the server's `vision: dynamic`) |
 
@@ -51,6 +51,19 @@ Prompts of 256 tokens or more are read one layer at a time: each layer's 512 exp
 to `--prefill-layer-major` rows, through the VRAM tier's slots, which get their experts back after. Shorter prompts are read in
 decode windows. A 4,770-token prompt reads in 9.2 to 9.8 s
 (about 500 tok/s); in decode windows the same prompt took four times as long.
+
+The server reads a prompt in one pass even where it keeps checkpoints inside it (a turn's start, a picture's end): the
+chunks are cut there, and each DeltaProduct layer's state is copied to pinned RAM as its pass leaves the position. A
+33,507-token Hermes prompt with a checkpoint at 23,241 read in 30.1 s with 64K groups (1,115 tok/s, 44.6 GiB of experts
+once) against 42.8 s in two passes; a conversation resumed from the inner checkpoint gives the same reply as a cold read.
+
+## Drafting
+
+`--spec 4` drafts up to three tokens with the MTP block. Each draft step runs only while the window policy can still verify
+the draft before it, so a round runs about two steps of three. On a replay-ab Hermes point (33,507-token context, seed 1000)
+in steady drive state: spec 0 17.3 to 17.6 tok/s, spec 2 19.3, spec 4 19.8 to 21.0. Drive slow phases swing every setting
+(9.4 to 19.3 tok/s for the same spec 2 run). At temperature 1.0 drafting changes the reply against spec 0, as a verify
+window's arithmetic differs from a single row's; the replies follow the model's distribution either way.
 
 ## Images
 

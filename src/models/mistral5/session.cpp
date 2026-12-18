@@ -162,6 +162,8 @@ Session::Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     prompt_.reset();
+    for (Snap& sn : snaps_)
+        if (sn.host) cudaFreeHost(sn.host);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -374,6 +376,24 @@ size_t Session::running_bytes() const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+    // a stop of the read just through: its copy, back on the card in the prompt path's idle scores (the checkpoint's
+    // saver copies device regions; checkpoint_at lets the save before land first)
+    if (save && !(win_rows_ == 0 && pos == win_pos_))
+        for (const Snap& sn : snaps_) {
+            if (sn.at != pos) continue;
+            const size_t bytes = running_bytes();
+            Work& pw = prompt_->work();
+            if ((size_t) pw.score_cap * 4 < bytes) return {model::Status::Error, "mistral5: no room to stage a checkpoint"};
+            float* d = pw.scores;
+            cudaMemcpyAsync(d, sn.host, bytes, cudaMemcpyHostToDevice, stream_);
+            const size_t gb = gs_floats_ * 4, cb = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
+            s = core::RunningState{};
+            s.stream = stream_;
+            s.regions.push_back({d, gb});
+            s.regions.push_back({(uint8_t*) d + gb, cb});
+            if (m_.mtp()) s.regions.push_back({(uint8_t*) d + gb + cb, (size_t) g_.n_embd * 4});
+            return {};
+        }
     if (save) {
         std::string err;
         if (stale_) return stale();
@@ -390,6 +410,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos) {
+    for (Snap& sn : snaps_) sn.at = -1;
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = pos > 0 ? pos - 1 : 0;

@@ -29,10 +29,12 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     return check(err);
 }
 
-// `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
-// model's at the anchor's row before for the first step, the block's own after), runs the block and draws its pick
-// greedily with its log probability.
-void Session::draft_chain(int n) {
+// Draft step j (launches only): at position io[j] it embeds token io[kMaxDrafts + j] beside the state (the model's at
+// the anchor's row before for the first step, the block's own after), runs the block and draws its pick greedily with
+// its log probability; the pick and its log probability are copied out behind it. Its graph by step, captured on its
+// second run.
+bool Session::draft_step(int j, std::string& err) {
+    const auto body = [&] {
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;
     const int E = g_.n_embd;
@@ -40,7 +42,7 @@ void Session::draft_chain(int n) {
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
-    for (int j = 0; j < n; ++j) {
+    {
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
@@ -61,6 +63,29 @@ void Session::draft_chain(int n) {
         bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
                          ds_.lp_scr, stream_);
     }
+    };
+    try {
+        auto it = ds_.graphs.find(j);
+        if (it != ds_.graphs.end()) {
+            if (!it->second.launch(stream_, err)) return false;
+        } else if (ds_.direct.insert(j).second) {
+            body();
+        } else {
+            core::CapturedGraph gr;
+            if (!gr.begin(stream_, err)) return false;
+            body();
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return false;
+            ds_.graphs.emplace(j, std::move(gr));
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1 + j, ds_.io + kMaxDrafts + 1 + j, 4, cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(ds_.lp_h + (size_t) j * bk::kLogprobStride, ds_.lp + (size_t) j * bk::kLogprobStride, 4,
+                    cudaMemcpyDeviceToHost, stream_);
+    ++ds_.steps;
+    return true;
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
@@ -75,42 +100,41 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.io_h[kMaxDrafts] = anchor;
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    try {
-        auto it = ds_.graphs.find(n);
-        if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
-            draft_chain(n);
-        } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
-        }
-    } catch (const std::exception& e) {
-        return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
-    }
-    cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    if (!m_.experts()->begin_window(stream_, err) || !draft_step(0, err))
+        return {model::Status::Error, "mistral5: the drafter: " + err};
     ds_.pending = n;
+    ds_.done = 1;
     return {};
 }
 
-model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+// Each draft as its step lands; the next step only while `need` says a window can still hold the draft just made (a
+// draft no window verifies makes every later one needless too).
+model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+    const int want = std::min(ds_.pending, max_n);
     std::string err;
-    if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    n = std::min(ds_.pending, max_n);
-    for (int i = 0; i < n; ++i) {
-        ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
-        conf[i] = std::exp(ds_.lp_h[(size_t) i * bk::kLogprobStride]);
+    for (int j = 0; j < want; ++j) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+        if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+        ids[j] = ds_.io_h[kMaxDrafts + 1 + j];
+        conf[j] = std::exp(ds_.lp_h[(size_t) j * bk::kLogprobStride]);
+        n = j + 1;
+        if (need && !need(conf, j, want)) {   // draft j goes unverified, and so would every later one
+            n = j;
+            ds_.skipped += want - 1 - j;
+            break;
+        }
+        if (j + 1 < want) {
+            if (j + 1 >= ds_.done) {
+                if (!draft_step(j + 1, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                ds_.done = j + 2;
+            }
+        }
     }
     ds_.pending = 0;
+    ds_.done = 0;
     return {};
 }
 

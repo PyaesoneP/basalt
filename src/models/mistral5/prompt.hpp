@@ -47,8 +47,9 @@ public:
     Work& work() { return *w_; }
 
     // ---- a group
-    /// The group's tokens and positions to the card ([chunk][tokens R | positions R]), its first MoE layer's reads.
-    void group_begin(const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t st);
+    /// The group's tokens and positions to the card ([chunk][tokens R | positions R]): chunk c holds lens[c] rows (at
+    /// most rows(), at most group() / rows() chunks), one after another from pos0.
+    void group_begin(const int32_t* tokens, const std::vector<int>& lens, int64_t pos0, cudaStream_t st);
     /// Chunk c of the group: the work's io at its tokens and positions, its streams buffer, the dense products' bounds.
     void chunk_begin(int c, int rows, cudaStream_t st);
     /// The current chunk's io set to `tokens` at positions pos0.. (`rows` of them): the MTP block's inputs.

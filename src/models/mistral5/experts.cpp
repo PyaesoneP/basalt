@@ -86,6 +86,7 @@ struct Experts::Impl {
     std::vector<std::pair<int32_t, int32_t>> profile;   // ranked, empty without one
     std::vector<double> heat;                            // the routing counted, for --expert-profile-save
     std::string profile_save;
+    bool save_foreign = false;   // --expert-profile-save names another model's profile: never written over
     uint64_t blob_bytes = 0;
     int64_t lend_from = -1;                              // the loan's first slot (-1: no loan)
     std::vector<Fill> lent;                              // the experts the loan took out, read back by give_back
@@ -440,7 +441,9 @@ struct Experts::Impl {
                                   o.expert_profile_save.c_str(), profile.size());
                 return true;
             }
-            basalt::log::warn("basalt mistral5", "%s not used (%s)", o.expert_profile_save.c_str(), perr.c_str());
+            basalt::log::warn("basalt mistral5", "%s not used and not written over (%s): give this model its own "
+                              "--expert-profile-save", o.expert_profile_save.c_str(), perr.c_str());
+            save_foreign = true;
             profile.clear();
         }
         if (o.expert_profile.empty()) return true;
@@ -720,7 +723,7 @@ bool Experts::give_back(cudaStream_t stream, std::string& err) {
 
 void Experts::save_profile(const char* why) {
     Impl& p = *impl_;
-    if (p.profile_save.empty()) return;
+    if (p.profile_save.empty() || p.save_foreign) return;
     std::vector<uint8_t> resident(p.heat.size(), 0);
     for (size_t i = 0; i < p.res.size(); ++i) resident[i] = p.res[i] >= 0;
     for (const Fill& f : p.lent) resident[(size_t) f.layer * p.n_expert + f.expert] = 1;

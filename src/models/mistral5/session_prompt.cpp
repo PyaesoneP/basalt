@@ -17,6 +17,29 @@ namespace {
 constexpr int kLayersFrom = 256;
 }  // namespace
 
+bool Session::layer_read(int64_t n) const { return prompt_ != nullptr && n >= kLayersFrom; }
+
+// The stops inside [pos0, pos0 + n) (the read's end is the live state), each with a pinned copy of the running state;
+// the held copies are dropped (a stop's copy holds only once the read is through).
+bool Session::snap_prepare(int64_t pos0, int64_t n, std::vector<int64_t>& inside, std::string& err) {
+    for (Snap& s : snaps_) s.at = -1;
+    inside.clear();
+    for (int64_t p : stops_)
+        if (p > pos0 && p < pos0 + n) inside.push_back(p);
+    std::sort(inside.begin(), inside.end());
+    inside.erase(std::unique(inside.begin(), inside.end()), inside.end());
+    while (snaps_.size() < inside.size()) {
+        Snap s;
+        if (cudaHostAlloc((void**) &s.host, running_bytes(), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot pin a checkpoint's running state for the read";
+            return false;
+        }
+        snaps_.push_back(s);
+    }
+    return true;
+}
+
 // `n` rows at pos0 in groups of the path's group rows, each block by block over its chunks: the DeltaProduct states and
 // the caches advance chunk after chunk in every layer, the MTP block's caches take the rows whose next token is known,
 // the conversation stands at pos0 + n.
@@ -44,12 +67,36 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
     const auto t0 = std::chrono::steady_clock::now();
     const double wait0 = pp.wait_s();
     const uint64_t in0 = pp.bytes_in();
+    // the stops: chunks end there, and each layer's state is copied out as its pass leaves one
+    std::vector<int64_t> stops;
+    if (!snap_prepare(pos0, n, stops, err)) return false;
+    const GdpShape& gsh = g_.gdp;
+    const size_t sf = (size_t) gsh.heads * kGdpV * kGdpK, cf = (size_t) (gsh.conv - 1) * gsh.conv_cols();
+    const size_t conv_at = gs_floats_, h_at = gs_floats_ + (size_t) g_.gdp_layers() * cf;
+    const auto stop_of = [&](int64_t p) {
+        const auto it = std::lower_bound(stops.begin(), stops.end(), p);
+        return it != stops.end() && *it == p ? (int) (it - stops.begin()) : -1;
+    };
+    const int max_chunks = (int) (pp.group() / R);
+    std::vector<int> lens;
+    std::vector<int64_t> offs;
     try {
         for (int64_t a = 0; a < n;) {
-            const int64_t gn = std::min<int64_t>(pp.group(), n - a);
-            const int chunks = (int) ((gn + R - 1) / R);
+            // the group's chunks: R rows each, cut at the stops, as many as its slots hold
+            lens.clear();
+            offs.clear();
+            int64_t gn = 0;
+            for (size_t k = std::lower_bound(stops.begin(), stops.end(), pos0 + a + 1) - stops.begin();
+                 (int) lens.size() < max_chunks && a + gn < n;) {
+                int64_t end = std::min<int64_t>(a + gn + R, n);
+                if (k < stops.size() && stops[k] - pos0 <= end) end = stops[k++] - pos0;
+                offs.push_back(gn);
+                lens.push_back((int) (end - a - gn));
+                gn = end - a;
+            }
+            const int chunks = (int) lens.size();
             const int64_t at = pos0 + a;
-            pp.group_begin(tokens + a, gn, at, stream_);
+            pp.group_begin(tokens + a, lens, at, stream_);
             for (size_t bi = 0; bi < blocks.size(); ++bi) {
                 const BlockWeights& b = blocks[bi];
                 const bool last = bi + 1 == blocks.size();
@@ -60,8 +107,9 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                     if (!pp.layer_begin(b.moe.layer, next, err)) return false;
                 }
                 for (int c = 0; c < chunks; ++c) {
-                    const int rows = (int) std::min<int64_t>(R, gn - (int64_t) c * R);
-                    const int64_t c0 = at + (int64_t) c * R;
+                    const int rows = lens[(size_t) c];
+                    const int64_t c0 = at + offs[(size_t) c];
+                    const int si = stops.empty() ? -1 : stop_of(c0 + rows);
                     pp.chunk_begin(c, rows, stream_);
                     if (bi == 0) {
                         embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
@@ -70,6 +118,13 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                         pp.rows_in(c, rows, stream_);
                     }
                     block(w, b, rows, keys_of(c0 + rows - 1), false);
+                    if (si >= 0 && b.b.kind == Kind::Gdp) {   // this layer's state at the stop
+                        float* h = snaps_[(size_t) si].host;
+                        cudaMemcpyAsync(h + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, sf * 4, cudaMemcpyDeviceToHost,
+                                        stream_);
+                        cudaMemcpyAsync(h + conv_at + (size_t) b.state * cf, gconv_ + (size_t) b.state * cf, cf * 4,
+                                        cudaMemcpyDeviceToHost, stream_);
+                    }
                     if (!last) {
                         pp.rows_out(c, rows, stream_);
                         continue;
@@ -83,6 +138,9 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                         if (rows > 1 && !mtp_history(w, c0, rows - 1, tk + 1, w.hn, err)) return false;
                         cudaMemcpyAsync(h_last_, w.hn + (size_t) (rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
                         mtp_next_ = c0 + rows - 1;
+                        if (si >= 0)
+                            cudaMemcpyAsync(snaps_[(size_t) si].host + h_at, h_last_, (size_t) E * 4, cudaMemcpyDeviceToHost,
+                                            stream_);
                     }
                     pp.rows_out(c, rows, stream_);   // (keeps the buffers' order for the next group)
                 }
@@ -105,6 +163,7 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
         return false;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !check(err)) return false;
+    for (size_t k = 0; k < stops.size(); ++k) snaps_[k].at = stops[k];   // the read is through: the copies hold
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt mistral5", "prompt: %d rows layer by layer in %.2f s (%.0f rows/s); %.1f GiB of experts into "
                       "the card, %.2f s waiting on the pack's reads", n, s, n / std::max(s, 1e-9),
@@ -118,6 +177,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     std::string err;
     stale_ = true;   // until the read is in
+    for (Snap& s : snaps_) s.at = -1;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     int t0 = 0;
     if (prompt_ && r.n_tokens >= kLayersFrom) {
@@ -142,6 +202,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the read failed"};
     if (r.progress) r.progress(r.n_tokens);
+    stops_.clear();
     stale_ = false;
     return {};
 }
