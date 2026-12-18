@@ -45,6 +45,22 @@ Measured on an RTX 5070 Ti Laptop (12 GB), 30 GB of RAM and an NVMe SSD, with a 
 
 The replies were byte-identical across the three arms.
 
+On the page cache, decode time goes to page faults, not to the CPU's arithmetic. The per-request log splits the pool's
+layer visits by whether a page of the pack had to come from the SSD during them. On a 44,679-token Hermes context with
+`--spec 4`, two thirds of the visits faulted (about 7 pages each) and took 3–4 ms, against 1.0 ms for a clean visit,
+which is 75–85% of the pool's time. Two read-aheads were measured against this and lost; neither is in the engine:
+
+| Same context, a prompt read then a warm rerun | Decode |
+| --- | --- |
+| page cache (default) | 19.3–21.0, warm 24.0–27.0 tok/s |
+| page cache, the layer two ahead predicted on the GPU and its missing pages hinted (`MADV_WILLNEED`) | 13.5–21.4, warm 23.6–26.1 tok/s |
+| `--direct-cache-gib 16` | 14.4, warm 14.9 tok/s |
+| `--direct-cache-gib 16`, the same prediction into Flash-Next's read-ahead | 16.8, warm 11.9 tok/s |
+
+The prediction covers about 60% of the experts a layer computes on the CPU. On the page cache, the wrong 40% read
+about 80 MB a token that nothing uses. The direct cache misses whole experts, about 155 MB a token from the SSD, where
+the page cache misses a few MB of pages. Its pool runs clean at 17 ms a token, but the reads cost 35–60 ms.
+
 ## Prompts
 
 Prompts of 256 tokens or more are read one layer at a time: each layer's 512 experts are copied to the card once per group of up

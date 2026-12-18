@@ -108,6 +108,9 @@ public:
     struct Clock {
         double read_ms = 0, pool_ms = 0, file_mb = 0;
         int64_t visits = 0, file_blobs = 0, ram_blobs = 0;
+        // the pool's visits with a major fault during them against those without: visits, wall ms, pairs, faults
+        int64_t fault_visits = 0, fault_pairs = 0, clean_pairs = 0, faults = 0;
+        double fault_ms = 0, clean_ms = 0;
     };
     Clock clock() const;
     /// The pack's experts (the prompt path's staging reads them).

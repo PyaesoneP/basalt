@@ -11,6 +11,7 @@
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -18,6 +19,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <sys/resource.h>
 #include <array>
 #include <cstring>
 
@@ -358,6 +360,7 @@ public:
         counts0_ = rt_.lookup_counts();
         clock0_ = rt_.model().experts()->clock();
         tokens0_ = p;
+        getrusage(RUSAGE_SELF, &ru0_);
     }
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max(1, max_window()); }
@@ -475,6 +478,32 @@ public:
                           "tier; read-wait %.1f ms, pool %.1f ms; %.3f ms read-wait per MB", mb / toks,
                           (double) (c.file_blobs - clock0_.file_blobs) / toks, (double) (c.ram_blobs - clock0_.ram_blobs) / toks,
                           rw / toks, (c.pool_ms - clock0_.pool_ms) / toks, mb > 0 ? rw / mb : 0.0);
+        // the pool's time split: the process's page faults and CPU time per token against the pool's wall time on its
+        // workers (CPU time well below it: the workers wait on the drive's reads behind their faults)
+        rusage ru{};
+        getrusage(RUSAGE_SELF, &ru);
+        const auto ms = [](const timeval& a, const timeval& b) {
+            return (double) (a.tv_sec - b.tv_sec) * 1e3 + (double) (a.tv_usec - b.tv_usec) / 1e3;
+        };
+        const double user = ms(ru.ru_utime, ru0_.ru_utime) / toks, sys = ms(ru.ru_stime, ru0_.ru_stime) / toks;
+        const double pool = (c.pool_ms - clock0_.pool_ms) / toks;
+        const int workers = rt_.model().experts()->pool() ? rt_.model().experts()->pool()->workers() : 1;
+        basalt::log::info("basalt serve", "decode per token: %.1f major faults (at least %.1f MB), %.0f minor; CPU %.1f ms user + "
+                          "%.1f ms system on all threads, %.0f%% of the pool's %d workers' wall time",
+                          (double) (ru.ru_majflt - ru0_.ru_majflt) / toks, (double) (ru.ru_majflt - ru0_.ru_majflt) / toks * 4096 / 1e6,
+                          (double) (ru.ru_minflt - ru0_.ru_minflt) / toks, user, sys,
+                          pool > 0 ? 100.0 * (user + sys) / (pool * workers) : 0.0, workers);
+        {   // the pool's layer visits with a major fault against those without: the drive's latency on the critical path
+            const int64_t fv = c.fault_visits - clock0_.fault_visits, v = c.visits - clock0_.visits, cv = v - fv;
+            const double fms = c.fault_ms - clock0_.fault_ms, cms = c.clean_ms - clock0_.clean_ms;
+            const int64_t fp = c.fault_pairs - clock0_.fault_pairs, cp = c.clean_pairs - clock0_.clean_pairs;
+            basalt::log::info("basalt serve", "pool visits: %lld with a major fault (%.2f faults each) %.0f us, %.1f us a pair; "
+                              "%lld without %.0f us, %.1f us a pair; %.1f of the pool's %.1f ms a token in the faulting ones",
+                              (long long) fv, fv ? (double) (c.faults - clock0_.faults) / (double) fv : 0.0,
+                              fv ? 1000.0 * fms / (double) fv : 0.0, fp ? 1000.0 * fms / (double) fp : 0.0, (long long) cv,
+                              cv ? 1000.0 * cms / (double) cv : 0.0, cp ? 1000.0 * cms / (double) cp : 0.0, fms / toks,
+                              (fms + cms) / toks);
+        }
         if (max_window() < 2) return;
         std::string line;
         for (int t = 1; t <= kMaxDrafts + 1; ++t) {
@@ -566,6 +595,7 @@ private:
     double draft_ms_ = 0.0;
     long long steps0_ = 0, skipped0_ = 0;
     Experts::Clock clock0_;
+    rusage ru0_{};
     int64_t tokens0_ = 0;
     LookupCounts counts0_;
     std::string error_;

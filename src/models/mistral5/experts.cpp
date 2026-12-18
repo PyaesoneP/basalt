@@ -17,6 +17,7 @@
 #include "models/mistral5/options.hpp"
 
 #include <algorithm>
+#include <sys/resource.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -79,6 +80,9 @@ struct Experts::Impl {
     std::atomic<int64_t> cpu_pairs{0};
     // the doorbell thread's time: its blobs' reads (start and waits) and the pool, and its visits
     std::atomic<int64_t> read_ns{0}, pool_ns{0}, visits{0};
+    // the pool's visits split by whether the process took a major fault during them (a page of the pack read from the
+    // drive): visits, wall ns and pairs of each kind, and the faults
+    std::atomic<int64_t> fault_visits{0}, fault_ns{0}, fault_pairs{0}, clean_ns{0}, clean_pairs{0}, faults{0};
     int64_t card_pairs = 0;
     // the VRAM tier: res[pair] the slot the tables publish (-1: off the card), the fills in flight and the loan
     core::ExpertCache cache;
@@ -266,10 +270,23 @@ struct Experts::Impl {
         const cpu::NativeFmt& f = cpu::expert_layout().fmt[(size_t) layer];
         for (int r = 0; r < rows; ++r)
             if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+        rusage ru0{}, ru1{};
+        getrusage(RUSAGE_SELF, &ru0);
         pool->start_split_multi_native(f, jobs.data(), nj);
         pool->finish_split_multi_native();
-        pool_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count(),
-                          std::memory_order_relaxed);
+        getrusage(RUSAGE_SELF, &ru1);
+        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count();
+        pool_ns.fetch_add(ns, std::memory_order_relaxed);
+        const int64_t mf = (int64_t) (ru1.ru_majflt - ru0.ru_majflt);
+        if (mf > 0) {
+            fault_visits.fetch_add(1, std::memory_order_relaxed);
+            fault_ns.fetch_add(ns, std::memory_order_relaxed);
+            fault_pairs.fetch_add(off_pairs, std::memory_order_relaxed);
+            faults.fetch_add(mf, std::memory_order_relaxed);
+        } else {
+            clean_ns.fetch_add(ns, std::memory_order_relaxed);
+            clean_pairs.fetch_add(off_pairs, std::memory_order_relaxed);
+        }
     }
 
     void serve() {
@@ -824,6 +841,12 @@ Experts::Clock Experts::clock() const {
     c.read_ms = (double) p.read_ns.load() / 1e6;
     c.pool_ms = (double) p.pool_ns.load() / 1e6;
     c.visits = p.visits.load();
+    c.fault_visits = p.fault_visits.load();
+    c.fault_ms = (double) p.fault_ns.load() / 1e6;
+    c.clean_ms = (double) p.clean_ns.load() / 1e6;
+    c.fault_pairs = p.fault_pairs.load();
+    c.clean_pairs = p.clean_pairs.load();
+    c.faults = p.faults.load();
     c.file_mb = (double) p.src.file_read_bytes() / 1e6;
     c.file_blobs = p.src.file_reads();
     c.ram_blobs = p.src.ram_reads();
