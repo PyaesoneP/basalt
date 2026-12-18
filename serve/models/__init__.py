@@ -71,6 +71,9 @@ class Dialect:
 
 def dialect_for(arch: str | None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch in ("qwen4exp", "qwen4moe", None):
         from serve.models.qwen import Qwen
         return Qwen()
