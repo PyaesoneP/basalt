@@ -115,6 +115,20 @@ void refusals() {
           "a missing layer is refused");
     check(!load(layout(5, blob + 8, ""), 2, 512, err), "a blob size that does not match the formats is refused");
     check(!load("# experts v5: x\n0 12 seven 0 1\n", 1, 512, err), "a malformed line is refused");
+    // gateless MXFP4 experts (Mistral 5): [up | down] of 768 x 4096, read only with a ReLU^2 cap
+    const int64_t mx_blob = 4096 * (768 / 32) * 17 + 768 * (4096 / 32) * 17;
+    const std::string mx = layout(6, mx_blob, "", 2, "39 39");
+    const auto load_mx = [&](const std::string& t, float cap) {
+        err.clear();
+        return basalt::kernels::cpu::expert_layout_load_text(t, 2, 512, err, 768, 4096, 0.f, cap);
+    };
+    const bool mx_ok = load_mx(mx, 16.f);
+    check(mx_ok && basalt::kernels::cpu::expert_layout().fmt[1].mx4a8 &&
+              basalt::kernels::cpu::expert_layout().fmt[1].relu2_cap == 16.f &&
+              (int64_t) basalt::kernels::cpu::expert_layout().fmt[0].bytes == mx_blob,
+          "a gateless MXFP4 layout loads with its cap: 3,342,336 B blobs" + (err.empty() ? "" : ": " + err));
+    check(!load_mx(layout(6, mx_blob, "", 2, "12 7"), 16.f), "a gateless layout of other types is refused");
+    check(!load_mx(layout(6, mx_blob + 17, "", 2, "39 39"), 16.f), "a gateless blob of the wrong size is refused");
 }
 
 // ---- 3. v7: gate and up of their own types
