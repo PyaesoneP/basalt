@@ -73,6 +73,21 @@ chunks are cut there, and each DeltaProduct layer's state is copied to pinned RA
 33,507-token Hermes prompt with a checkpoint at 23,241 read in 30.1 s with 64K groups (1,115 tok/s, 44.6 GiB of experts
 once) against 42.8 s in two passes; a conversation resumed from the inner checkpoint gives the same reply as a cold read.
 
+A pass copies all 44.6 GiB of experts whatever the prompt's length, so a short follow-up costs about as much as the copy.
+The stager reads an expert from the drive unbuffered unless the OS file cache holds half of it or more. Then it asks the
+drive for the missing pages alone, all of a layer's at once, and copies the expert from RAM. After a decode the file
+cache holds about 22 GiB of the pack, mostly as partial experts: about 6,900 of a pass's 14,848 experts come from RAM,
+with 1–2 GiB of their pages read in. On a 44,679-token Hermes conversation, after its decode:
+
+| Follow-up | Copied from the drive only | Half-cached experts from RAM |
+| --- | --- | --- |
+| 3,036 new tokens | 17.4, 17.5 s | 9.7, 10.0 s |
+| 5,436 new tokens | 17.4, 20.0 s | 9.7, 10.5 s |
+| 29,983 new tokens | 27.8, 28.2 s | 25.2, 25.6 s |
+| 32,549 new tokens | 31.4, 30.3 s | 27.4, 27.3 s |
+
+A fresh engine's first prompt finds little of the pack cached: the engine's pinned RAM pushes it out.
+
 ## Drafting
 
 `--spec 4` drafts up to three tokens with the MTP block. Each draft step runs only while the window policy can still verify

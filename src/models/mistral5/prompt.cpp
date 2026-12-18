@@ -10,6 +10,8 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include <sys/mman.h>
+
 #include <cublas_v2.h>
 
 #include <algorithm>
@@ -159,13 +161,39 @@ void PromptPath::stager_start(int l) {
     const uint64_t bb = kernels::cpu::expert_layout().blob_bytes(l);
     std::vector<prefill::Stager::Job> js;
     js.reserve((size_t) m_.geo().n_expert);
-    // the stager's readers read a file-backed blob themselves: its mapped bytes only name it (blob() would read it
-    // first, through the application cache when there is one); a blob held in RAM is copied from there
+    // the stager's readers read a file-backed blob themselves (blob() would read it first, through the application
+    // cache when there is one), unbuffered from the drive - unless the OS file cache holds half of it or more: then
+    // its missing pages are asked of the drive at once (their runs alone, all the layer's together) and the stager
+    // copies it from the mapping, waiting only on those; a blob held in RAM is copied from there too. The OS file
+    // cache holds pages, not experts: most of its experts are partly there.
+    const size_t pg = 4096;
     for (int e = 0; e < m_.geo().n_expert; ++e) {
         int fd = -1;
         uint64_t off = 0;
-        const uint8_t* b = src.file_extent(l, e, fd, off) ? src.mapped_blob(l, e) : src.blob(l, e);
-        js.push_back(prefill::make_job(src, l, e, b, bb));
+        const bool file = src.file_extent(l, e, fd, off);
+        const uint8_t* b = file ? src.mapped_blob(l, e) : src.blob(l, e);
+        prefill::Stager::Job j = prefill::make_job(src, l, e, b, bb);
+        if (file && b != nullptr) {
+            const uintptr_t a0 = (uintptr_t) b & ~(pg - 1);
+            const size_t np = ((uintptr_t) b + bb - a0 + pg - 1) / pg;
+            resident_.resize(np);
+            size_t have = 0;
+            if (mincore((void*) a0, np * pg, resident_.data()) == 0)
+                for (size_t i = 0; i < np; ++i) have += resident_[i] & 1u;
+            if (have * 2 >= np) {
+                for (size_t i = 0; i < np && have < np;) {
+                    if (resident_[i] & 1u) { ++i; continue; }
+                    size_t k = i;
+                    while (k < np && !(resident_[k] & 1u)) ++k;
+                    (void) madvise((void*) (a0 + i * pg), (k - i) * pg, MADV_WILLNEED);
+                    missing_ += (int64_t) (k - i);
+                    i = k;
+                }
+                j.fd = -1, j.off = 0;   // the mapping's bytes, from RAM
+                ++cached_;
+            }
+        }
+        js.push_back(j);
     }
     stager_->start(std::move(js));
 }

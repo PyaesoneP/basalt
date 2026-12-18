@@ -75,6 +75,8 @@ public:
 
     double wait_s() const { return wait_s_; }        ///< the launching thread's waits on the pack's reads
     uint64_t bytes_in() const { return bytes_in_; }  ///< expert bytes copied into the card
+    int64_t cached() const { return cached_; }       ///< experts the stager copied from the OS file cache, not the drive
+    int64_t missing() const { return missing_; }     ///< their pages that had to be read in first
 
 private:
     void stager_start(int l);
@@ -97,7 +99,9 @@ private:
     bool rows_lent_ = false;
     cudaStream_t in_ = nullptr, out_ = nullptr, copy_ = nullptr;
     cudaEvent_t in_done_[2] = {}, out_done_[2] = {}, computed_[2] = {}, gio_ev_ = nullptr, layer_done_ = nullptr;
-    std::vector<cudaEvent_t> copied_;   // [n_expert / kGroup]
+    std::vector<cudaEvent_t> copied_;
+    std::vector<unsigned char> resident_;   // a blob's pages in the OS file cache (mincore)
+    int64_t cached_ = 0, missing_ = 0;   // [n_expert / kGroup]
     // the pass's experts
     int32_t* blk_ = nullptr;          // [n_expert / kGroup][kGroup + 1]
     std::vector<unsigned long long> slots_;   // [n_expert] the loan's slots: expert e of the pass in slots_[e]

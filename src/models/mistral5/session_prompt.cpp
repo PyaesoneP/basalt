@@ -67,6 +67,7 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
     const auto t0 = std::chrono::steady_clock::now();
     const double wait0 = pp.wait_s();
     const uint64_t in0 = pp.bytes_in();
+    const int64_t cached0 = pp.cached(), missing0 = pp.missing();
     // the stops: chunks end there, and each layer's state is copied out as its pass leaves one
     std::vector<int64_t> stops;
     if (!snap_prepare(pos0, n, stops, err)) return false;
@@ -166,8 +167,10 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
     for (size_t k = 0; k < stops.size(); ++k) snaps_[k].at = stops[k];   // the read is through: the copies hold
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt mistral5", "prompt: %d rows layer by layer in %.2f s (%.0f rows/s); %.1f GiB of experts into "
-                      "the card, %.2f s waiting on the pack's reads", n, s, n / std::max(s, 1e-9),
-                      (double) (pp.bytes_in() - in0) / 1073741824.0, pp.wait_s() - wait0);
+                      "the card (%lld experts from the OS file cache, %.1f GiB of their pages read in first), %.2f s waiting on "
+                      "the pack's reads", n, s, n / std::max(s, 1e-9), (double) (pp.bytes_in() - in0) / 1073741824.0,
+                      (long long) (pp.cached() - cached0), (double) (pp.missing() - missing0) * 4096 / 1073741824.0,
+                      pp.wait_s() - wait0);
     return !m_.experts()->failed(err);
 }
 
