@@ -18,6 +18,7 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | --- | --- |
 | `--kv` | `fp8` (default) or `int8`: the sparse attention's KV rows |
 | `--max-context` | 1,024 up to the pack's context length; 131,072 runs on a 12 GB card |
+| `--kv-resident N` | the attention rows of the first N positions on the card, the others in page-locked RAM (default 0: all on the card) |
 | `--spec N` | 2 or more: windows of N rows, the MTP block drafting up to N - 1 tokens (at most 3); off by default |
 | `--expert-cache N` | the VRAM tier's expert slots (default: what the card has left) |
 | `--expert-profile`, `--expert-profile-save` | the tier's routing profile: read at start, learned and saved at exit |
@@ -26,6 +27,26 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | `--vision` | the in-engine image encoder (the server's `vision: dynamic`) |
 
 Reasoning effort is `low`, `high` or `max`, in the release's instruct format; tools use `[TOOL_CALLS]NAME[ARGS]{...}`.
+
+### Long contexts
+
+A position takes 6.3 KiB of caches on the card with `--spec` (5.2 KiB without), and what they leave goes to the VRAM expert
+tier, which needs 512 slots for layer-by-layer prompt reads. With `--kv-resident` only the indexer's keys (1.2 KiB a position)
+grow with the context. Decode reads a query's 2,048 chosen rows over the bus; a layer-by-layer read holds one layer's rows
+on the card at a time. At the same expert placement the output is the same with and without it. On a 12 GB card, with
+`--spec 4` and vision:
+
+| `--max-context` | `--kv-resident` | Expert slots | Long prompts |
+| --- | --- | --- | --- |
+| 131,072 | 0 | 664 | layer by layer |
+| 131,072 | 20,480 | 813 | layer by layer |
+| 262,144 | 0 | 590 | in decode windows (41 tok/s) |
+| 262,144 | 20,480 | 743 | layer by layer |
+| 524,288 | 0 | 83 | in decode windows |
+| 524,288 | 20,480 | 606 | layer by layer |
+
+At 262,144 with it, a 171,418-token prompt read in 155 s. At 524,288 a 345,708-token prompt did not finish: the server
+stopped the engine for reporting no progress for 60 s.
 
 ## Experts
 

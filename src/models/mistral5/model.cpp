@@ -161,6 +161,11 @@ bool Mistral5Model::load(const program::CommonOptions& o, std::string& err, bool
         return false;
     }
     kv_ = o.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    if (o.kv_resident < 0) {
+        err = "--kv-resident must be >= 0";
+        refused = true;
+        return false;
+    }
     if (o.gpus.cards.size() > 1) {
         err = "mistral5 runs on one card";
         refused = true;
@@ -288,11 +293,12 @@ bool Mistral5Model::load(const program::CommonOptions& o, std::string& err, bool
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : kReserveMib;
-    const uint64_t need = session_bytes(g, want, kv_, mtp_);
+    kv_card_ = o.kv_resident > 0 ? std::min<int64_t>(o.kv_resident, want) : want;
+    const uint64_t need = session_bytes(g, want, kv_card_, kv_, mtp_);
     if (need + (uint64_t) reserve_mib * kMiB > free_b) {
         err = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights, " +
               std::to_string(free_b >> 20) + " MiB free with a " + std::to_string(reserve_mib) +
-              " MiB reserve; lower --max-context or use --kv int8";
+              " MiB reserve; lower --max-context or keep fewer positions' rows on the card (--kv-resident)";
         refused = true;
         return false;
     }
@@ -313,10 +319,12 @@ bool Mistral5Model::load(const program::CommonOptions& o, std::string& err, bool
     }
     if (!(experts_ = Experts::make(*this, expert_rows_, err))) return false;
     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card (DeltaProduct and head BF16), experts (MXFP4) %.2f GiB "
-                      "from the pack, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                      "from the pack, embedding %.2f GiB in %s; context %lld, %s KV%s%s",
                       (double) weight_bytes_ / (double) kGiB, (double) kernels::cpu::expert_layout().total / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_ == KvFmt::Fp8 ? "fp8" : "int8",
+                      kv_card_ < ctx_ ? (" (" + std::to_string(kv_card_) + " positions on the card, the rest in RAM)").c_str() : "",
+                      mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return true;
 }
 

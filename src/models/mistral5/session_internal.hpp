@@ -160,6 +160,7 @@ private:
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);
     // session_prompt.cpp: a read of `n` rows at pos0 layer by layer, in groups (prompt.hpp)
     bool read_layers(const int32_t* tokens, int n, int64_t pos0, const model::PrefillRequest& r, std::string& err);
+    void kv_copy(const SdsaCache& c, uint8_t* stage, int64_t from, int64_t to, bool in);
     bool read_lent(const int32_t* tokens, int n, int64_t pos0, const model::PrefillRequest& r, std::string& err);
     friend class PromptPath;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,

@@ -70,16 +70,23 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
     return s;
 }
 
+// Position p's cache row: on the card below card_rows, in mapped RAM from there on.
+template <class T>
+__device__ __forceinline__ T* kv_row(T* card, T* host, int64_t card_rows, int64_t p, size_t row_bytes) {
+    return p < card_rows ? card + (size_t) p * row_bytes : host + (size_t) (p - card_rows) * row_bytes;
+}
+
 // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int fmt) {
+                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, uint8_t* __restrict__ cache_h,
+                                int64_t card_rows, int fmt) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
     float x[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
     const KvFmt f = (KvFmt) fmt;
-    uint8_t* row = cache + (size_t) pos[r] * kv_row_bytes(f);
+    uint8_t* row = kv_row(cache, cache_h, card_rows, pos[r], kv_row_bytes(f));
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
@@ -377,7 +384,8 @@ struct AttnSmem {
 __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __restrict__ q, int64_t ld_q,
                                                               const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
                                                               int heads, int top_k, float scale,
-                                                              const uint8_t* __restrict__ cache, int fmt, int chunks,
+                                                              const uint8_t* __restrict__ cache,
+                                                              const uint8_t* __restrict__ cache_h, int64_t card_rows, int fmt, int chunks,
                                                               Part* __restrict__ parts, float* __restrict__ outs, int r0) {
     const int r = r0 + blockIdx.y, c = blockIdx.x, rs = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1;
@@ -417,7 +425,7 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             uint2 w = make_uint2(0u, 0u);
             if (kk < nt) {
                 const int64_t key = n > top_k ? (int64_t) sel[(size_t) r * top_k + t0 + kk] : t0 + kk;
-                w = kv_bf16x4(cache + (size_t) key * rb, part, e, f);
+                w = kv_bf16x4(kv_row(cache, cache_h, card_rows, key, rb), part, e, f);
             }
             *reinterpret_cast<uint2*>(part ? &sm.v[kk][e] : &sm.k[kk][e]) = w;
         }
@@ -426,7 +434,8 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             float sc = 0.f;
             if (kk < nt) {
                 const int64_t key = n > top_k ? (int64_t) sel[(size_t) r * top_k + t0 + kk] : t0 + kk;
-                sc = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[j];
+                sc = f == KvFmt::Bf16 ? 1.f
+                                      : reinterpret_cast<const float*>(kv_row(cache, cache_h, card_rows, key, rb) + 2 * kSdsaHeadDim)[j];
             }
             (j < 2 ? sm.ks[j] : sm.vs[j - 2])[kk] = sc;
         }
@@ -541,7 +550,7 @@ int attn_chunks(int top_k, int64_t max_keys) {
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt);
+    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, c.kv_host, c.card_rows, (int) c.fmt);
     check("kv_store");
 }
 
@@ -591,7 +600,7 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         attend_kernel<<<dim3((unsigned) chunks, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, (int) c.fmt, chunks, parts, outs,
+                                                                                      c.kv, c.kv_host, c.card_rows, (int) c.fmt, chunks, parts, outs,
                                                                                       r0);
         merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, r0);
     }

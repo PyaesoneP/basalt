@@ -55,10 +55,16 @@ PromptPath::~PromptPath() {
     }
 }
 
+namespace {
+uint64_t kv_stage_bytes(const Mistral5Model& m) {
+    return m.kv_card_rows() < m.context() ? (uint64_t) m.context() * kv_row_bytes(m.kv_fmt()) : 0;
+}
+}  // namespace
+
 uint64_t PromptPath::device_bytes(const Mistral5Model& m, int rows) {
     const Geometry& g = m.geo();
     return chunk_work_bytes(g, rows, m.context()) + 2ull * rows * kStreams * g.n_embd * 4 + (uint64_t) rows * xb_width(g) * 2 +
-           (256ull << 20);   // and cuBLAS, the group's io
+           kv_stage_bytes(m) + (256ull << 20);   // and cuBLAS, the group's io
 }
 
 bool PromptPath::init(int rows, int64_t group, std::string& err) {
@@ -87,6 +93,7 @@ bool PromptPath::init(int rows, int64_t group, std::string& err) {
     const int ngroups = (g.n_expert + kGroup - 1) / kGroup;
     blk_ = (int32_t*) a((size_t) ngroups * (kGroup + 1) * 4);
     slot_bytes_ = max_blob(m_);
+    if (const uint64_t kb = kv_stage_bytes(m_)) kv_stage_ = (uint8_t*) a(kb);
     tab_ = (unsigned long long*) a((size_t) g.n_expert * 8);
     if (!ok) {
         cudaGetLastError();

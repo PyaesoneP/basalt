@@ -378,6 +378,22 @@ void test_sdsa(KvFmt fmt) {
         same = same && std::equal(one.begin(), one.end(), o.begin() + (size_t) r * heads * D);
     }
     expect(same, "sdsa_attend row alone is bitwise the window");
+    {   // the rows from position 100 on in mapped RAM (--kv-resident): the same rows, the same bits
+        const size_t rb = kv_row_bytes(fmt);
+        SdsaCache h = c;
+        h.card_rows = 100;
+        h.kv = zeros<uint8_t>(100 * rb);
+        cudaHostAlloc((void**) &h.kv_host, (size_t) (P - 100) * rb, cudaHostAllocMapped);
+        kv_store(d_kv, d_kv + D, ld, d_pos, P, h, nullptr);
+        sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, h, P, scr, d_o, nullptr);
+        const auto split = host(d_o, (size_t) R * heads * D);
+        const auto card = host(h.kv, 100 * rb);
+        expect(std::equal(card.begin(), card.end(), rows.begin()) && std::equal(h.kv_host, h.kv_host + (size_t) (P - 100) * rb, rows.begin() + 100 * rb),
+               "kv_store split between the card and RAM");
+        expect(split == o, "sdsa_attend over split rows is bitwise the card's");
+        cudaFree(h.kv);
+        cudaFreeHost(h.kv_host);
+    }
 
     // the indexer: keys and queries prepared, scores against FP64 over the stored codes, the top-k of those scores
     if (fmt == KvFmt::Fp8) {

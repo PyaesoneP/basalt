@@ -30,9 +30,11 @@ public:
     // --spec N: windows of up to N rows, the MTP block drafting N - 1 tokens after each (at most kMaxDrafts)
     // --prefill-chunk N: a prompt chunk's rows (0: decode windows only)
     // --kv fp8|int8: the sparse attention's KV rows
+    // --kv-resident N: those of the first N positions on the card, the others in page-locked RAM (0: all on the card)
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (name == "--spec") o.spec = std::atoi(args.next("--spec"));
         else if (name == "--kv") o.kv = args.next("--kv");   // fp8 (the default) or int8
+        else if (name == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
         else if (name == "--prefill-chunk") static_cast<Options&>(o).prefill_chunk = std::atoi(args.next("--prefill-chunk"));
         else if (name == "--expert-profile-save")
             static_cast<Options&>(o).expert_profile_save = args.next("--expert-profile-save");

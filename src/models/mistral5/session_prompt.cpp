@@ -15,7 +15,30 @@ namespace {
 // A read goes through the prompt path from this many rows: each MoE pass copies a whole layer of experts into the card
 // (1.7 GB, some 70 ms from RAM), the time of a few windows' worth of rows read in windows.
 constexpr int kLayersFrom = 256;
+
+// A layer's cache back as it was once its pass is launched, on every way out.
+struct Restore {
+    SdsaCache* c;
+    SdsaCache home;
+    ~Restore() {
+        if (c) *c = home;
+    }
+};
 }  // namespace
+
+// The attention rows of positions [from, to) between where `c` keeps them and `stage` (rows by position), on the stream.
+void Session::kv_copy(const SdsaCache& c, uint8_t* stage, int64_t from, int64_t to, bool in) {
+    const size_t rb = kv_row_bytes(c.fmt);
+    const auto part = [&](int64_t a, int64_t b, uint8_t* at, cudaMemcpyKind kind) {
+        if (a >= b) return;
+        uint8_t* s = stage + (size_t) a * rb;
+        cudaMemcpyAsync(in ? s : at, in ? at : s, (size_t) (b - a) * rb, kind, stream_);
+    };
+    const int64_t mid = std::clamp(c.card_rows, from, to);
+    part(from, mid, c.kv + (size_t) from * rb, cudaMemcpyDeviceToDevice);
+    if (mid < to)
+        part(mid, to, c.kv_host + (size_t) (mid - c.card_rows) * rb, in ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost);
+}
 
 bool Session::layer_read(int64_t n) const { return prompt_ != nullptr && n >= kLayersFrom; }
 
@@ -107,6 +130,15 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                     if (next < 0 && a + gn < n) next = moe_after[0];
                     if (!pp.layer_begin(b.moe.layer, next, err)) return false;
                 }
+                // --kv-resident: the pass reads the layer's rows on the card, from a whole copy (its chunks choose the same
+                // rows thousands of times over), and the group's new rows go back where they are kept
+                SdsaCache* const kept = b.b.kind == Kind::Sdsa && pp.kv_stage() ? &caches_[(size_t) b.state] : nullptr;
+                const SdsaCache home = kept ? *kept : SdsaCache{};
+                if (kept) {
+                    kv_copy(home, pp.kv_stage(), 0, at, true);
+                    kept->kv = pp.kv_stage(), kept->kv_host = nullptr, kept->card_rows = INT64_MAX;
+                }
+                const Restore restore{kept, home};
                 for (int c = 0; c < chunks; ++c) {
                     const int rows = lens[(size_t) c];
                     const int64_t c0 = at + offs[(size_t) c];
@@ -145,6 +177,7 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                     }
                     pp.rows_out(c, rows, stream_);   // (keeps the buffers' order for the next group)
                 }
+                if (kept) kv_copy(home, pp.kv_stage(), at, at + gn, false);
                 if (b.moe.layer >= 0) pp.layer_end(stream_);
             }
             a += gn;

@@ -45,6 +45,9 @@ public:
     int rows() const { return rows_; }
     int64_t group() const { return group_; }
     Work& work() { return *w_; }
+    /// With --kv-resident: the card's room for one attention layer's rows, every position's, through its pass (null
+    /// without it).
+    uint8_t* kv_stage() const { return kv_stage_; }
 
     // ---- a group
     /// The group's tokens and positions to the card ([chunk][tokens R | positions R]): chunk c holds lens[c] rows (at
@@ -85,6 +88,7 @@ private:
     std::unique_ptr<Work> w_;
     std::unique_ptr<prefill::Stager> stager_;
     std::vector<void*> bufs_;
+    uint8_t* kv_stage_ = nullptr;   // [context][kv_row_bytes]
     int rows_ = 0;
     int64_t group_ = 0;
     int stager_layer_ = -1;         // the MoE layer the stager reads

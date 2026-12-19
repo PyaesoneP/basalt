@@ -101,6 +101,9 @@ public:
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
     int64_t context() const { return ctx_; }
+    /// The positions whose attention rows are on the card (--kv-resident; the whole context without it): the others'
+    /// are in page-locked RAM.
+    int64_t kv_card_rows() const { return kv_card_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     Experts* experts() const { return experts_.get(); }
     uint64_t weight_bytes() const { return weight_bytes_; }
@@ -130,11 +133,13 @@ private:
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int64_t kv_card_ = kDefaultContext;
     std::unique_ptr<Experts> experts_;
     float* expert_rows_ = nullptr;   // mapped [kMoePairs][n_latent]: the CPU's pairs
 };
 
-/// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+/// The device bytes a session takes for `context` positions beside the weights: its caches (the attention rows of the
+/// first `card_rows` positions), its states and its scratch.
+uint64_t session_bytes(const Geometry& g, int64_t context, int64_t card_rows, KvFmt kv, bool mtp);
 
 }  // namespace basalt::models::mistral5
