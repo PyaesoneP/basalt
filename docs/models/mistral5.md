@@ -45,8 +45,8 @@ on the card at a time. At the same expert placement the output is the same with 
 | 524,288 | 0 | 83 | in decode windows |
 | 524,288 | 20,480 | 606 | layer by layer |
 
-At 262,144 with it, a 171,418-token prompt read in 155 s. At 524,288 a 345,708-token prompt did not finish: the server
-stopped the engine for reporting no progress for 60 s.
+With it, a 171,418-token prompt read in 155 s at 262,144 (1,107 tok/s), and a 345,708-token one in 324 s at 524,288
+(1,067 tok/s), then decoded at 13.8 tok/s, 15.5 on a warm rerun.
 
 ## Experts
 

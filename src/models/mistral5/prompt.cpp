@@ -2,6 +2,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/file_expert_source.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/log.hpp"
@@ -285,6 +286,10 @@ bool PromptPath::layer_begin(int l, int next, std::string& err) {
         cudaEventRecord(copied_[(size_t) gi], copy_);
         bytes_in_ += (uint64_t) n * bb;
     }
+    // the serve watchdog: a group takes a minute or more, a layer of it seconds. The ring holds half a layer, so the copies
+    // above went on only as the card finished the pass before: a read that hangs stops beating
+    core::progress_beat();
+    core::progress_tick();
     layer_ = l;
     stager_start(next);   // its reads run while this pass computes (each buffer's reuse waits for its DMA)
     return true;
