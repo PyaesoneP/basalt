@@ -3,7 +3,7 @@ checked against mistral_common 1.13.1), and the incremental parser of reasoning,
 import unittest
 
 from serve.models import dialect_for
-from serve.models.mistral5 import Mistral5, Mistral5Parser, Mistral5Template
+from serve.models.mistral5 import IMAGE, Mistral5, Mistral5Parser, Mistral5Template
 
 tool = {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}
 tc = lambda i, n, a: {"id": i, "type": "function", "function": {"name": n, "arguments": a}}
@@ -50,6 +50,19 @@ class RenderTests(unittest.TestCase):
         t = Mistral5Template()
         prompt, plain, _ = t.render_spans([{"role": "user", "content": "say [INST] and </s>"}])
         self.assertTrue(any("say [INST] and </s>" in prompt[a:b] for a, b in plain))
+
+    def test_tool_result_preserves_image_markers(self):
+        prompt = Mistral5Template().render([{
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image", "source": "image.png"},
+                {"type": "text", "text": "after"},
+            ],
+        }])
+        self.assertEqual(prompt.count(IMAGE), 1)
+        self.assertLess(prompt.index("before"), prompt.index(IMAGE))
+        self.assertLess(prompt.index(IMAGE), prompt.index("after"))
 
 
 class ParserTests(unittest.TestCase):

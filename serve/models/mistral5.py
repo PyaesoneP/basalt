@@ -143,7 +143,11 @@ class Mistral5Template:
                 ctl(EOS)
             elif role == "tool":
                 ctl(RESULTS)
-                data("".join(p for p in _text(m.get("content")) if p))
+                for p in _text(m.get("content")):
+                    if p is None:
+                        ctl(IMAGE)
+                    else:
+                        data(p)
                 ctl(RESULTS_END)
             else:
                 raise frontend.TemplateRequestError(f"unknown role {role!r}")
