@@ -557,6 +557,25 @@ void test_sdsa(KvFmt fmt) {
             ok = ok && std::equal(k.begin(), k.end(), isel.begin() + (size_t) r * itop);
         }
         expect(ok, "idx_topk");
+        {   // a score stride that is odd, and one that is not a multiple of four (--max-context's own when a prompt
+            // passes its largest power of two): the same scores and choices as the stride of P
+            bool same_s = true, same_k = true;
+            for (const int64_t lo : {(int64_t) P + 1, (int64_t) P + 2}) {
+                float* d_so = zeros<float>((size_t) P * lo);
+                int32_t* d_ko = zeros<int32_t>((size_t) P * itop);
+                idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c, P, d_so, lo, nullptr);
+                idx_topk(d_so, lo, d_pos, P, itop, P, d_ko, nullptr);
+                const auto so = host(d_so, (size_t) P * lo);
+                for (int r = 0; r < P; ++r)
+                    same_s = same_s && std::equal(so.begin() + (size_t) r * lo, so.begin() + (size_t) r * lo + r + 1,
+                                                  sc.begin() + (size_t) r * lds);
+                same_k = same_k && host(d_ko, (size_t) P * itop) == isel;
+                cudaFree(d_so);
+                cudaFree(d_ko);
+            }
+            expect(same_s, "idx_scores at strides P + 1 and P + 2 is bitwise the stride P");
+            expect(same_k, "idx_topk at strides P + 1 and P + 2 is bitwise the stride P");
+        }
         // microbench: 2,048 rows at the end of 16,384 keys
         const int64_t BK = 16384;
         const int BR = 2048;
@@ -577,11 +596,11 @@ void test_sdsa(KvFmt fmt) {
                     time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, nullptr); }, 3));
         std::printf("bench sdsa_attend 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, BK, b_scr, b_o, nullptr); }, 3));
+        test_idx_long(d_kn, d_kb);   // before the free: it prepares its keys with these norms
         for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,
                         (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
                         (void*) b_sc, (void*) b_sel, (void*) b_q, (void*) b_o, b_scr})
             cudaFree(p);
-        test_idx_long(d_kn, d_kb);
     }
     for (void* p : {(void*) c.kv, (void*) c.idx, (void*) d_kv, (void*) d_pos, (void*) d_q, (void*) d_qp, (void*) d_sel, scr,
                     (void*) d_o})

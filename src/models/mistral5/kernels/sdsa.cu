@@ -280,10 +280,11 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
                 }
                 const int kk = (jbase + j) * 8 + 2 * t;
                 const int64_t key = key0 + kk;
-                if (key + 1 < rn[half] && !(ld & 1)) {
+                if (key + 1 < rn[half] && !(ld & 1)) {   // a pair 8-byte aligned: the stride even
                     *reinterpret_cast<float2*>(scores + base + key) = make_float2(o[0] * sks[kk], o[1] * sks[kk + 1]);
-                } else if (key < rn[half]) {
-                    scores[base + key] = o[0] * sks[kk];
+                } else {
+                    if (key < rn[half]) scores[base + key] = o[0] * sks[kk];
+                    if (key + 1 < rn[half]) scores[base + key + 1] = o[1] * sks[kk + 1];
                 }
             }
         }
@@ -329,10 +330,12 @@ __device__ __forceinline__ uint32_t topk_scan(uint32_t v, uint32_t* warp_sums, u
     return before + inc - v;
 }
 
-// The keys of [i, i + 4) of the segment [lo, hi): 16-byte loads from a 16-byte-aligned row, the tail masked. The scores
-// are read as integers, so a NaN's bits reach its key as they are.
-__device__ __forceinline__ void topk_keys(const float* __restrict__ s, int64_t i, int64_t hi, uint32_t (&k)[4], bool (&live)[4]) {
-    if (i + 4 <= hi) {
+// The keys of [i, i + 4) of the segment [lo, hi): a 16-byte load where the row is 16-byte aligned (`vec`; i is a
+// multiple of 4), four loads otherwise and at the tail. The scores are read as integers, so a NaN's bits reach its key
+// as they are.
+__device__ __forceinline__ void topk_keys(const float* __restrict__ s, bool vec, int64_t i, int64_t hi, uint32_t (&k)[4],
+                                          bool (&live)[4]) {
+    if (vec && i + 4 <= hi) {
         const uint4 v = __ldg(reinterpret_cast<const uint4*>(s + i));   // the bits as they are
         k[0] = order_bits(v.x), k[1] = order_bits(v.y), k[2] = order_bits(v.z), k[3] = order_bits(v.w);
 #pragma unroll
@@ -357,6 +360,7 @@ __device__ __forceinline__ void topk_row(const float* __restrict__ s, int64_t n,
     __shared__ uint32_t warp_sums[kTopThreads / 32];
     const int tid = threadIdx.x;
     const int64_t per = ((n + ctas - 1) / ctas + 3) / 4 * 4;   // segments start 16 bytes apart
+    const bool vec = (reinterpret_cast<uintptr_t>(s) & 15) == 0;   // the row's stride need not be a multiple of four
     const int64_t lo = (int64_t) rank * per < n ? (int64_t) rank * per : n, hi = lo + per < n ? lo + per : n;
     uint32_t pre = 0, mask = 0, want = (uint32_t) top_k, above = 0, ties = 0;
     bool cached = false;   // the last pass reads cand
@@ -383,7 +387,7 @@ __device__ __forceinline__ void topk_row(const float* __restrict__ s, int64_t n,
             for (int64_t i = lo + 4 * tid; i < hi; i += 4 * kTopThreads) {
                 uint32_t k[4];
                 bool live[4];
-                topk_keys(s, i, hi, k, live);
+                topk_keys(s, vec, i, hi, k, live);
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                     if (live[j] && (k[j] & mask) == pre) {
@@ -455,7 +459,7 @@ __device__ __forceinline__ void topk_row(const float* __restrict__ s, int64_t n,
         const int64_t i = c0 + 4 * tid;
         uint32_t k[4] = {};
         bool live[4] = {};
-        if (i < hi) topk_keys(s, i, hi, k, live);
+        if (i < hi) topk_keys(s, vec, i, hi, k, live);
         uint32_t nup = 0, ntie = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
