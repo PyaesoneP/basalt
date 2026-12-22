@@ -76,7 +76,7 @@ class Tokenizer:
         # merges as (left, right) -> rank; a non-total order or an unknown token would silently change ids, so check
         self.ranks: dict[tuple[str, str], int] = {}
         for i, m in enumerate(merges):
-            parts = m.split(" ")
+            parts = m.removesuffix("\r").split(" ")   # a CRLF file's lines
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
             if parts[0] not in self.ids or parts[1] not in self.ids:
