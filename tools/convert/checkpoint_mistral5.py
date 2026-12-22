@@ -139,9 +139,12 @@ def mxfp8_scaled(x: np.ndarray, scales: np.ndarray) -> bytes:
     b = np.ascontiguousarray(x, dtype=np.float32).reshape(rows, K // 32, 32)
     s = np.ascontiguousarray(scales, dtype=np.float32).reshape(rows, K // 32)
     bits = s.view(np.uint32)
-    if ((bits & np.uint32(0x807FFFFF)) != 0).any():
-        raise S.ConvertError("an MXFP8 scale is not a positive power of two")
-    e = (bits >> np.uint32(23)).astype(np.int32) - 127
+    exp = bits >> np.uint32(23)                  # (the sign bit is checked with the mantissa)
+    if ((bits & np.uint32(0x807FFFFF)) != 0).any() or (exp == 255).any():
+        raise S.ConvertError("an MXFP8 scale is not a finite positive power of two")
+    if not np.isfinite(b).all():
+        raise S.ConvertError("an MXFP8 matrix holds a value that is not finite")
+    e = exp.astype(np.int32) - 127
     work = np.ldexp(b, -e[:, :, None]).astype(np.float32)
     np.clip(work, -448.0, 448.0, out=work)
     flat = work.reshape(-1)
