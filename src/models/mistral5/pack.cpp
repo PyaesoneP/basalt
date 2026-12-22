@@ -115,10 +115,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     int n_moe = 0;
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
     g.n_moe = n_moe;
-    if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
-        g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
-        g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
-        g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
+    const auto pos = [](double v) { return v > 0; };   // (false for NaN)
+    if (!pos(g.n_embd) || g.n_embd % 256 || g.n_vocab <= 0 || !pos(g.n_ff) || g.n_ff % 256 || streams != kStreams ||
+        gk != kGdpK || gv != kGdpV || !pos(g.gdp.heads) || g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.gdp.conv < 2 ||
+        g.gdp.conv > 9 || g.head_dim != kSdsaHeadDim || !pos(g.n_head) || g.n_head > kSdsaMaxHeads ||
+        g.idx_dim != kIdxDim || !pos(g.idx_heads) || g.idx_heads > kIdxMaxHeads || !pos(g.n_expert) ||
+        g.n_expert % 32 || g.n_expert > 512 || !pos(g.n_used) || g.n_used > 16 || g.n_used > g.n_expert ||
+        !pos(g.n_latent) || g.n_latent % 256 || !pos(g.n_ff_exp) || g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128 ||
+        g.context_length < 0 || !pos(g.rms_eps) || !pos(g.idx_eps) || g.mtp_layers < 0 || g.mtp_depth < 0) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
