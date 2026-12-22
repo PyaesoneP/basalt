@@ -180,7 +180,7 @@ private:
     void moe_finish(Work& w, const MoeWeights& mw, int rows, float* out);
     void card_experts(Work& w, const MoeWeights& mw, int rows);
     void staged_experts(Work& w, const MoeWeights& mw, int rows);
-    void grouped_experts(Work& w, const MoeWeights& mw, int rows);   // ex_ids masked already
+    void grouped_experts(Work& w, int rows, const unsigned long long* blobs);   // ex_ids masked already
     void dense_ffn(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* out);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp

@@ -285,7 +285,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, float* out) {
 void Session::card_experts(Work& w, const MoeWeights& mw, int rows) {
     const Experts& ex = *m_.experts();
     mask_off_card(w.ids, rows * g_.n_used, ex.tab(mw.layer), w.ex_ids, stream_);
-    grouped_experts(w, mw, rows);
+    grouped_experts(w, rows, ex.tab(mw.layer));
 }
 
 // The staged share's pairs: masked by the plan's kinds, computed from staging through the live table (the caller
@@ -293,19 +293,18 @@ void Session::card_experts(Work& w, const MoeWeights& mw, int rows) {
 void Session::staged_experts(Work& w, const MoeWeights& mw, int rows) {
     const Experts& ex = *m_.experts();
     mask_staged(w.ids, ex.stage_kind(), rows * g_.n_used, w.ex_ids, stream_);
-    grouped_experts(w, mw, rows);
+    grouped_experts(w, rows, ex.live_tab(mw.layer));
 }
 
-// The masked pairs in w.ex_ids, sorted by expert and computed by the W4A8 products (blobs from the live table:
-// VRAM slots for the card's pairs, staging for the staged ones).
-void Session::grouped_experts(Work& w, const MoeWeights& mw, int rows) {
+// The masked pairs in w.ex_ids, sorted by expert and computed by the W4A8 products, their blobs from `blobs`: the VRAM
+// table for the card's pairs, the live table (written by this window's stage_plan) for the staged ones.
+void Session::grouped_experts(Work& w, int rows, const unsigned long long* blobs) {
     const int NE = g_.n_expert, k = g_.n_used, LT = g_.n_latent, F = g_.n_ff_exp, P = rows * k;
-    const Experts& ex = *m_.experts();
     bk::moe_sort(w.ex_ids, rows, k, NE, w.ex_sort, w.ex_bounds, w.ex_tok, w.ex_dst, w.ex_exp, stream_);
     mxp::plan_blocks(w.ex_bounds, NE, w.ex_blk, stream_);
     mxp::quantize_tokens(w.lat, rows, LT, LT, w.ex_xq, stream_);
     mxp::Product up;
-    up.blobs = ex.live_tab(mw.layer);
+    up.blobs = blobs;
     up.w_rows = F;
     up.w_cols = LT;
     up.n = NE;
