@@ -35,10 +35,11 @@ int64_t wide_width(const Geometry& g) {
     return std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
 }
 
-// The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
+// The forward's scratch of `R` rows through `a` (bytes -> pointer), its routed experts' of `moe_R` rows. `context`: the
+// keys an attention row reads at most.
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, int64_t score_cap, A&& a) {
-    const int64_t E = g.n_embd, P = (int64_t) R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
+void lay_work(Work& w, const Geometry& g, int R, int moe_R, int64_t context, int64_t score_cap, A&& a) {
+    const int64_t E = g.n_embd, P = (int64_t) moe_R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
@@ -60,7 +61,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, int64_t score_
     w.ex_tok = (int32_t*) a((size_t) P * 4), w.ex_dst = (int32_t*) a((size_t) P * 4), w.ex_exp = (int32_t*) a((size_t) P * 4);
     w.ex_blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     w.ex_sort = a(bk::moe_sort_scratch((int) P, g.n_expert));
-    w.ex_xq = a(mxp::act_bytes(R, LT)), w.ex_hq = a(mxp::act_bytes(P, F));
+    w.ex_xq = a(mxp::act_bytes(moe_R, LT)), w.ex_hq = a(mxp::act_bytes(P, F));
     w.ex_h = f(P * F);
     w.ex_rows = f(P * LT);
     w.score_cap = score_cap;
@@ -114,7 +115,7 @@ void lay_own(Own& o, const Geometry& g, int64_t context, int64_t card_rows, KvFm
 // The MTP chain's own scratch (one row).
 template <class A>
 void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
-    lay_work(d.w, g, 1, context, context, a);
+    lay_work(d.w, g, 1, 1, context, context, a);
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
@@ -128,7 +129,7 @@ constexpr int64_t kChunkScores = 32ll << 20;
 }  // namespace
 
 void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const std::function<void*(size_t)>& a) {
-    lay_work(w, g, R, context, std::min<int64_t>((int64_t) R * context, std::max<int64_t>(kChunkScores, context)), a);
+    lay_work(w, g, R, kRows, context, std::min<int64_t>((int64_t) R * context, std::max<int64_t>(kChunkScores, context)), a);
 }
 
 uint64_t session_bytes(const Geometry& g, int64_t context, int64_t card_rows, KvFmt kv, bool mtp) {
@@ -139,7 +140,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, int64_t card_rows, Kv
         return mark;
     };
     Work w;
-    lay_work(w, g, kRows, context, kRows * context, count);
+    lay_work(w, g, kRows, kRows, context, kRows * context, count);
     Own o;
     lay_own(o, g, context, card_rows, kv, mtp, count, [&](size_t) -> void* { return mark; });
     if (mtp) {
@@ -177,7 +178,7 @@ void* Session::alloc(size_t bytes, bool& ok) {
 
 bool Session::work_init(Work& w, int R, std::string& err) {
     bool ok = true;
-    lay_work(w, g_, R, m_.context(), (int64_t) R * m_.context(), [&](size_t b) { return alloc(b, ok); });
+    lay_work(w, g_, R, R, m_.context(), (int64_t) R * m_.context(), [&](size_t b) { return alloc(b, ok); });
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";

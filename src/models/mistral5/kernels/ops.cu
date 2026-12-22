@@ -157,6 +157,11 @@ __global__ void relu2_routed_range_kernel(float* __restrict__ x, int width, cons
     }
 }
 
+__global__ void clip_bounds_kernel(const int32_t* __restrict__ bounds, int n, int lo, int count, int32_t* __restrict__ out) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e <= n; e += gridDim.x * blockDim.x)
+        out[e] = min(max(bounds[e] - lo, 0), count);
+}
+
 __global__ void mask_off_card_kernel(const int32_t* __restrict__ ids, int n, const unsigned long long* __restrict__ tab,
                                      int32_t* __restrict__ out) {
     for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) {
@@ -653,6 +658,12 @@ void relu2_routed_range(float* x, int width, const int32_t* first, const int32_t
     if (max_rows <= 0) return;
     relu2_routed_range_kernel<<<elems_grid(max_rows * width), 256, 0, (cudaStream_t) stream>>>(x, width, first, end, cap);
     check("relu2_routed_range");
+}
+
+void clip_bounds(const int32_t* bounds, int n, int lo, int count, int32_t* out, void* stream) {
+    if (n < 0) return;
+    clip_bounds_kernel<<<(unsigned) ((n + 256) / 256), 256, 0, (cudaStream_t) stream>>>(bounds, n, lo, count, out);
+    check("clip_bounds");
 }
 
 void mask_off_card(const int32_t* ids, int n, const unsigned long long* tab, int32_t* out, void* stream) {

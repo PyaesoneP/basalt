@@ -53,8 +53,9 @@ card, with `--spec 4` and vision:
 
 With it, a 171,418-token prompt read in 155 s at 262,144 (1,107 tok/s), and a 345,708-token one in 324 s at 524,288
 (1,067 tok/s), then decoded at 13.8 tok/s, 15.5 on a warm rerun. At 1,048,576 with `--kv-resident 1` and 64K groups, a
-999,644-token prompt read in 976 to 982 s (1,020 tok/s, 1,214 to 1,217 s before the indexer's top-k ran on a cluster
-of blocks a row): the indexer's scores grow with the square of the length.
+999,644-token prompt read in 729 to 730 s (1,370 tok/s; 976 to 982 s with the routed experts run chunk by chunk, 1,214
+to 1,217 s before the indexer's top-k ran on a cluster of blocks a row), 147 s of it waiting on the pack's reads: the
+indexer's scores grow with the square of the length.
 
 ## Experts
 
@@ -93,8 +94,10 @@ the page cache misses a few MB of pages. Its pool runs clean at 17 ms a token, b
 ## Prompts
 
 Prompts of 256 tokens or more are read one layer at a time: each layer's 512 experts are copied to the card once per group of up
-to `--prefill-layer-major` rows, through the VRAM tier's slots, which get their experts back after. Shorter prompts are read in
-decode windows. A 4,770-token prompt reads in 9.2 to 9.8 s
+to `--prefill-layer-major` rows, through the VRAM tier's slots, which get their experts back after. A layer's routed experts
+run for 4,096 rows at a time, not for each 512-row chunk: a block's MoE reads its rows before its mixer, so the pass before
+computes their router choices and latent rows. Each expert's weights are read once for some 80 rows instead of 10. The output
+is the same. Shorter prompts are read in decode windows. A 4,770-token prompt reads in 9.2 to 9.8 s
 (about 500 tok/s); in decode windows the same prompt took four times as long.
 
 The server reads a prompt in one pass even where it keeps checkpoints inside it (a turn's start, a picture's end): the

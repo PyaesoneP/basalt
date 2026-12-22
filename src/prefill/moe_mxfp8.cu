@@ -479,6 +479,25 @@ void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, voi
     ck("quantize_tokens");
 }
 
+void quantize_tokens_at(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, int64_t act_rows, int64_t row0,
+                        void* stream) {
+    if (rows <= 0) return;
+    if (cols % 128 != 0 || row0 < 0 || row0 + rows > act_rows) {
+        basalt::log::error("basalt", "prefill mxfp8: quantize_tokens_at cols %lld rows %lld at %lld of %lld", (long long) cols,
+                           (long long) rows, (long long) row0, (long long) act_rows);
+        std::exit(1);
+    }
+    const int gpr = (int) (cols >> 7);
+    const int threads = gpr <= 32 ? gpr * 32 : 256;
+    const dim3 grid((unsigned) rows, (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(act);
+    // row r of x at plane row row0 + r: both planes' bases moved by row0 rows
+    quantize_mxfp8_kernel<float><<<grid, threads, 0, (cudaStream_t) stream>>>(
+        x, rows, cols, ld, codes + (size_t) row0 * (size_t) cols,
+        codes + scale_off(act_rows, cols) + (size_t) row0 * (size_t) (cols >> 5), nullptr, nullptr, nullptr);
+    ck("quantize_tokens_at");
+}
+
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
     if (rows <= 0) return;
     if (cols % 128 != 0) {

@@ -82,7 +82,8 @@ struct Drafts {
     long long steps = 0, skipped = 0;   // steps run and steps the policy made needless, over the session
 };
 
-/// The scratch of a prompt chunk of `R` rows (the attention's scores in passes of a bounded size).
+/// The scratch of a prompt chunk of `R` rows (the attention's scores in passes of a bounded size; the routed experts'
+/// of a chunk of kRows rows or fewer, which runs them as a window does, the prompt path batching the others').
 void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const std::function<void*(size_t)>& a);
 
 class PromptPath;
@@ -152,7 +153,12 @@ private:
     /// y [rows][ld_y] = bf16(x) [rows][K] . w^T, w BF16 [n_out][K].
     void bf16(Work& w, const uint16_t* wt, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
-    void block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window);
+    /// A block's routed experts computed before its pass: the rows' pairs [rows * k][n_latent] and weights [rows][k].
+    struct Routed {
+        const float* pairs;
+        const float* rw;
+    };
+    void block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window, const Routed* routed = nullptr);
     bool has_picture(int64_t pos0, int rows) const;
     void overlay_pictures(Work& w, int64_t pos0, int rows);
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);
@@ -167,6 +173,10 @@ private:
                    bool keys_only);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows);
+    /// A prompt chunk's routed experts' inputs from its streams: choices and weights into ids/rw [rows][k], the latent
+    /// rows into rows row0.. of `latq` (MXFP8 planes of latq_rows rows).
+    void moe_inputs(Work& w, const MoeWeights& mw, int rows, int32_t* ids, float* rw, void* latq, int64_t latq_rows,
+                    int64_t row0);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, float* out);
     void card_experts(Work& w, const MoeWeights& mw, int rows);
     void staged_experts(Work& w, const MoeWeights& mw, int rows);

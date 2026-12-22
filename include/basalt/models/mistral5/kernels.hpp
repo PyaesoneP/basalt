@@ -57,6 +57,9 @@ void round_bf16_pack(const float* x, uint16_t* y, int64_t n, void* stream);
 /// between them), in place: a staged group's experts' hidden rows.
 void relu2_routed_range(float* x, int width, const int32_t* first, const int32_t* end, int64_t max_rows, float cap,
                         void* stream);
+/// out[e] = clamp(bounds[e] - lo, 0, count) for e in [0, n]: expert row bounds [n + 1] cut to the rows [lo, lo + count),
+/// counted from lo.
+void clip_bounds(const int32_t* bounds, int n, int lo, int count, int32_t* out, void* stream);
 /// out[p] = ids[p] where tab[ids[p]] != 0 (the expert is on the card), else -1, over n pairs: the card's share of a
 /// window's pairs for a sort that leaves negative ids out.
 void mask_off_card(const int32_t* ids, int n, const unsigned long long* tab, int32_t* out, void* stream);

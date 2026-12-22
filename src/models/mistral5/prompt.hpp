@@ -6,9 +6,14 @@
 // threads read the next MoE layer's blobs from the pack into pinned buffers. The DeltaProduct states and the caches of
 // a layer advance chunk after chunk as in a chunk-by-chunk read; only the order of the layers and chunks changes.
 //
+// The routed experts run for runs of kRunRows rows, not chunk by chunk: a block's MoE reads its rows before its mixer,
+// so the pass before computes its router and latent rows as each chunk leaves it (stashed for the group, two stashes
+// for two passes), and the pass runs a run's experts before the run's first chunk - each expert's weights read once
+// for some 80 rows of it, not once for 10.
+//
 // The products: the MXFP8 ones through the kernel the windows use (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS
-// against the rows rounded to BF16, the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows (W4A8), grouped
-// by expert, in groups of kGroup experts as their copies land.
+// against the rows rounded to BF16, the routed experts' MXFP4 codes widened to E4M3 against MXFP8 rows (W4A8), sorted
+// by expert, their hidden rows kPiece pairs at a time.
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -31,6 +36,8 @@ struct Work;
 class PromptPath {
 public:
     static constexpr int kGroup = 64;          ///< experts a copy event covers
+    static constexpr int kRunRows = 4096;    ///< rows whose routed experts run together (whole chunks, one at least)
+    static constexpr int kPiece = 4096;        ///< (row, slot) pairs whose hidden rows the card holds at once
     static constexpr int kStagerRing = 256;    ///< pinned blobs the stager reads ahead (half a layer)
 
     explicit PromptPath(Mistral5Model& m);
@@ -84,9 +91,21 @@ public:
     const int32_t* blocks() const { return blk1_ + 2 * cur_; }
     /// y [rows][ld_y] = bf16(x) [rows][K] . w^T (w BF16 [n_out][K]) on cuBLAS.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
-    /// The routed experts of the pass's MoE layer: latent rows `lat` [rows][n_latent], choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot).
-    void experts(const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+
+    // ---- the routed experts of a run of chunks
+    /// Chunks whose routed experts run together.
+    int run_chunks() const { return run_chunks_; }
+    /// Stash `which`'s choices [group rows][k] and weights, by row of the group (a choice of -1: the row's experts run
+    /// with its chunk).
+    int32_t* choices(int which) const { return stash_[which].ids; }
+    float* weights(int which) const { return stash_[which].rw; }
+    /// Its latent rows of run `run`: MXFP8 planes of run_rows() rows, by row of the run.
+    void* latents(int which, int run) const { return stash_[which].latq + (size_t) run * lat_stride_; }
+    int64_t run_rows() const { return (int64_t) run_chunks_ * rows_; }
+    /// The routed experts of the pass's MoE layer over the `rows` rows of run `run` from stash `which` (group rows
+    /// row0..) into pairs() [rows * k][n_latent] (row r * k + slot), once the layer's copies have landed.
+    void experts(int which, int run, int64_t row0, int rows, cudaStream_t st);
+    const float* pairs() const { return pairs_; }
 
     double wait_s() const { return wait_s_; }        ///< the launching thread's waits on the pack's reads
     uint64_t bytes_in() const { return bytes_in_; }  ///< expert bytes copied into the card
@@ -122,7 +141,19 @@ private:
     std::vector<unsigned char> resident_;   // a blob's pages in the OS file cache (mincore)
     int64_t cached_ = 0, missing_ = 0;   // [n_expert / kGroup]
     // the pass's experts
-    int32_t* blk_ = nullptr;          // [n_expert / kGroup][kGroup + 1]
+    struct Stash {
+        int32_t* ids = nullptr;   // [group][k]
+        float* rw = nullptr;      // [group][k]
+        uint8_t* latq = nullptr;  // [runs] planes of run_rows() rows, lat_stride_ bytes apart
+    } stash_[2];
+    int run_chunks_ = 1;
+    size_t lat_stride_ = 0;
+    int32_t *ex_bounds_ = nullptr, *ex_tok_ = nullptr, *ex_dst_ = nullptr, *ex_exp_ = nullptr;   // a run's pairs sorted
+    void* ex_sort_ = nullptr;
+    float* pairs_ = nullptr;          // [run rows * k][n_latent]
+    int32_t *pc_bounds_ = nullptr, *pc_blk_ = nullptr;   // [n_expert + 1] a piece's bounds and blocks
+    float* pc_h_ = nullptr;           // [kPiece][n_ff_exp]
+    void* pc_hq_ = nullptr;
     std::vector<unsigned long long> slots_;   // [n_expert] the loan's slots: expert e of the pass in slots_[e]
     uint64_t slot_bytes_ = 0;
     unsigned long long* tab_ = nullptr;      // [n_expert] the same, on the card

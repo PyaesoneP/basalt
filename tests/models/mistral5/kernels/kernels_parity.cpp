@@ -5,7 +5,11 @@
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise), gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   5. the prompt path's routed experts by runs: a run's pairs a piece at a time (clip_bounds) against all at once,
+//      its latent rows quantized a chunk at a time (quantize_tokens_at) against all at once - bitwise
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <cuda_runtime.h>
 
@@ -831,6 +835,109 @@ void test_moe_stage_graph() {
 
 }  // namespace
 
+// ---- 5. the routed experts by runs --------------------------------------------------------------------------------
+// The prompt path's run: 300 rows' top-4 of 8 experts (rows 100..131 a short chunk's, -1), latent rows quantized in two
+// calls into planes of 320 rows, the pairs' hidden rows 384 at a time (pieces cut experts mid-run) - against the run in
+// one piece from planes quantized at once. Each pair's bits are its own: the two match bitwise.
+void test_moe_runs() {
+    namespace mxp = basalt::prefill::mxfp8;
+    namespace bk = basalt::kernels;
+    const int NE = 8, k = 4, rows = 300, act_rows = 320, LT = 256, F = 512, Q = 384, P = rows * k;
+    {   // clip_bounds
+        const std::vector<int32_t> b{0, 3, 3, 9, 20};
+        int32_t *d_b = dev(b), *d_o = zeros<int32_t>(5);
+        clip_bounds(d_b, 4, 3, 10, d_o, nullptr);
+        expect(host(d_o, 5) == std::vector<int32_t>({0, 0, 0, 6, 10}), "clip_bounds");
+        cudaFree(d_b);
+        cudaFree(d_o);
+    }
+    std::mt19937 gen(77);
+    std::vector<int32_t> ids((size_t) P);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int32_t> e(NE);
+        std::iota(e.begin(), e.end(), 0);
+        std::shuffle(e.begin(), e.end(), gen);
+        for (int j = 0; j < k; ++j) ids[(size_t) r * k + j] = r >= 100 && r < 132 ? -1 : e[(size_t) j];
+    }
+    // blobs: up [F][LT] then down [LT][F] MXFP4, 17 bytes a 32 values; bytes 0x70..0x7f keep codes and scales finite
+    const size_t up_bytes = (size_t) F * (LT / 32) * 17, blob = up_bytes + (size_t) LT * (F / 32) * 17;
+    std::vector<uint8_t> blobs((size_t) NE * blob);
+    for (uint8_t& b : blobs) b = (uint8_t) (0x70 | (gen() & 15));
+    uint8_t* d_blobs = dev(blobs);
+    std::vector<unsigned long long> tab(NE);
+    for (int e = 0; e < NE; ++e) tab[(size_t) e] = reinterpret_cast<unsigned long long>(d_blobs) + (unsigned long long) e * blob;
+    unsigned long long* d_tab = dev(tab);
+    const auto lat = rnd((size_t) rows * LT, -2.f, 2.f, 78);
+    float* d_lat = dev(lat);
+    int32_t* d_ids = dev(ids);
+    // the planes: at once, and in two calls into larger planes
+    void* d_q1 = zeros<uint8_t>(mxp::act_bytes(rows, LT));
+    void* d_q2 = zeros<uint8_t>(mxp::act_bytes(act_rows, LT));
+    mxp::quantize_tokens(d_lat, rows, LT, LT, d_q1, nullptr);
+    mxp::quantize_tokens_at(d_lat, 150, LT, LT, d_q2, act_rows, 0, nullptr);
+    mxp::quantize_tokens_at(d_lat + (size_t) 150 * LT, rows - 150, LT, LT, d_q2, act_rows, 150, nullptr);
+    {
+        const auto a = host((uint8_t*) d_q1, mxp::act_bytes(rows, LT)), b = host((uint8_t*) d_q2, mxp::act_bytes(act_rows, LT));
+        const size_t s1 = mxp::act_bytes(rows, LT) - (size_t) rows * (LT / 32);
+        const size_t s2 = mxp::act_bytes(act_rows, LT) - (size_t) act_rows * (LT / 32);
+        const bool ok = std::memcmp(a.data(), b.data(), (size_t) rows * LT) == 0 &&
+                        std::memcmp(a.data() + s1, b.data() + s2, (size_t) rows * (LT / 32)) == 0;
+        expect(ok, "quantize_tokens_at (two calls) against quantize_tokens");
+    }
+    int32_t *d_bounds = zeros<int32_t>(NE + 1), *d_tok = zeros<int32_t>(P), *d_dst = zeros<int32_t>(P), *d_exp = zeros<int32_t>(P);
+    int32_t *d_lb = zeros<int32_t>(NE + 1), *d_blk = zeros<int32_t>(NE + 1);
+    void* d_sort = zeros<uint8_t>(bk::moe_sort_scratch(P, NE));
+    float* d_h = zeros<float>((size_t) P * F);
+    void* d_hq = zeros<uint8_t>(mxp::act_bytes(P, F));
+    float *d_ref = zeros<float>((size_t) P * LT), *d_got = zeros<float>((size_t) P * LT);
+    bk::moe_sort(d_ids, rows, k, NE, d_sort, d_bounds, d_tok, d_dst, d_exp, nullptr);
+    // pairs [q0, q0 + n) from planes `act` of `ar` rows into out
+    const auto piece = [&](int q0, int n, const void* act, int64_t ar, float* out) {
+        clip_bounds(d_bounds, NE, q0, n, d_lb, nullptr);
+        mxp::plan_blocks(d_lb, NE, d_blk, nullptr);
+        mxp::Product up;
+        up.blobs = d_tab;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = NE;
+        up.act = act;
+        up.act_rows = ar;
+        up.bounds = d_lb;
+        up.blk_off = d_blk;
+        up.blocks = mxp::max_blocks(n, NE);
+        up.ids = d_tok + q0;
+        up.dst = d_h;
+        up.ld_dst = F;
+        up.w_mxfp4 = true;
+        mxp::run(up, nullptr);
+        relu2_routed_range(d_h, F, d_lb, d_lb + NE, n, 15.f, nullptr);
+        mxp::quantize_range(d_h, F, F, d_hq, n, d_lb, d_lb + NE, n, nullptr);
+        mxp::Product dn = up;
+        dn.w_off = up_bytes;
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.act = d_hq;
+        dn.act_rows = n;
+        dn.ids = nullptr;
+        dn.dst_ids = d_dst + q0;
+        dn.dst = out;
+        dn.ld_dst = LT;
+        mxp::run(dn, nullptr);
+    };
+    piece(0, P, d_q1, rows, d_ref);
+    for (int q0 = 0; q0 < P; q0 += Q) piece(q0, std::min(Q, P - q0), d_q2, act_rows, d_got);
+    cudaDeviceSynchronize();
+    const auto ref = host(d_ref, (size_t) P * LT), got = host(d_got, (size_t) P * LT);
+    bool finite = true, some = false;
+    for (float v : ref) finite = finite && std::isfinite(v), some = some || v != 0.f;
+    expect(finite && some, "moe runs: the reference pairs are finite and not all zero");
+    expect(std::memcmp(ref.data(), got.data(), ref.size() * 4) == 0, "moe runs: pairs by pieces against at once (bitwise)");
+    for (void* p : {(void*) d_blobs, (void*) d_tab, (void*) d_lat, (void*) d_ids, d_q1, d_q2, (void*) d_bounds, (void*) d_tok,
+                    (void*) d_dst, (void*) d_exp, (void*) d_lb, (void*) d_blk, d_sort, (void*) d_h, d_hq, (void*) d_ref,
+                    (void*) d_got})
+        cudaFree(p);
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -845,6 +952,7 @@ int main() {
         test_vision();
         test_moe_stage();
         test_moe_stage_graph();
+        test_moe_runs();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

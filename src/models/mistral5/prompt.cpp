@@ -72,10 +72,26 @@ void PromptPath::lay(int rows, int chunks, A&& a) {
     bounds_ = (int32_t*) a((size_t) chunks * 8);
     blk1_ = (int32_t*) a((size_t) chunks * 8);
     gio_ = (int32_t*) a((size_t) chunks * 2 * rows * 4);
-    const int ngroups = (g.n_expert + kGroup - 1) / kGroup;
-    blk_ = (int32_t*) a((size_t) ngroups * (kGroup + 1) * 4);
     if (const uint64_t kb = kv_stage_bytes(m_)) kv_stage_ = (uint8_t*) a(kb);
     tab_ = (unsigned long long*) a((size_t) g.n_expert * 8);
+    // the routed experts by runs of chunks
+    const int64_t k = g.n_used, LT = g.n_latent, F = g.n_ff_exp, NE = g.n_expert;
+    run_chunks_ = std::max(1, std::min(chunks, kRunRows / rows));
+    const int runs = (chunks + run_chunks_ - 1) / run_chunks_;
+    const int64_t RR = (int64_t) run_chunks_ * rows, P = RR * k;
+    lat_stride_ = (mxp::act_bytes(RR, LT) + 255) / 256 * 256;
+    for (Stash& st : stash_) {
+        st.ids = (int32_t*) a((size_t) chunks * rows * k * 4);
+        st.rw = (float*) a((size_t) chunks * rows * k * 4);
+        st.latq = (uint8_t*) a((size_t) runs * lat_stride_);
+    }
+    ex_bounds_ = (int32_t*) a((size_t) (NE + 1) * 4);
+    ex_tok_ = (int32_t*) a((size_t) P * 4), ex_dst_ = (int32_t*) a((size_t) P * 4), ex_exp_ = (int32_t*) a((size_t) P * 4);
+    ex_sort_ = a(bk::moe_sort_scratch((int) P, (int) NE));
+    pairs_ = (float*) a((size_t) P * LT * 4);
+    pc_bounds_ = (int32_t*) a((size_t) (NE + 1) * 4), pc_blk_ = (int32_t*) a((size_t) (NE + 1) * 4);
+    pc_h_ = (float*) a((size_t) kPiece * F * 4);
+    pc_hq_ = a(mxp::act_bytes(kPiece, F));
 }
 
 PromptPath::Bytes PromptPath::card_bytes(const Mistral5Model& m, int rows, int64_t group) {
@@ -335,44 +351,44 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
     if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS BF16 product failed (" + std::to_string((int) s) + ")");
 }
 
-void PromptPath::experts(const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+void PromptPath::experts(int which, int run, int64_t row0, int rows, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp, P = rows * k;
-    Work& w = *w_;
-    bk::moe_sort(ids, rows, k, NE, w.ex_sort, w.ex_bounds, w.ex_tok, w.ex_dst, w.ex_exp, st);
-    mxp::quantize_tokens(lat, rows, LT, LT, w.ex_xq, st);
+    for (cudaEvent_t e : copied_) cudaStreamWaitEvent(st, e, 0);   // the layer's copies have landed
+    // the run's pairs by expert (a chunk's -1 choices left out: they run with it), then their hidden rows a piece at a
+    // time, each piece's experts' bounds cut to it
+    bk::moe_sort(stash_[which].ids + (size_t) row0 * k, rows, k, NE, ex_sort_, ex_bounds_, ex_tok_, ex_dst_, ex_exp_, st);
     const size_t up_bytes = (size_t) F * (LT / 32) * 17;
-    for (int a = 0, gi = 0; a < NE; a += kGroup, ++gi) {   // each group as its copies land
-        const int n = std::min(kGroup, NE - a);
-        cudaStreamWaitEvent(st, copied_[(size_t) gi], 0);
-        int32_t* blk = blk_ + (size_t) gi * (kGroup + 1);
-        mxp::plan_blocks(w.ex_bounds + a, n, blk, st);
+    for (int q0 = 0; q0 < P; q0 += kPiece) {
+        const int n = std::min(kPiece, P - q0);
+        clip_bounds(ex_bounds_, NE, q0, n, pc_bounds_, st);
+        mxp::plan_blocks(pc_bounds_, NE, pc_blk_, st);
         mxp::Product up;
-        up.blobs = tab_ + a;
+        up.blobs = tab_;
         up.w_rows = F;
         up.w_cols = LT;
-        up.n = n;
-        up.act = w.ex_xq;
-        up.act_rows = rows;
-        up.bounds = w.ex_bounds + a;
-        up.blk_off = blk;
-        up.blocks = mxp::max_blocks(P, n);
-        up.ids = w.ex_tok;
-        up.dst = w.ex_h;
+        up.n = NE;
+        up.act = latents(which, run);
+        up.act_rows = run_rows();
+        up.bounds = pc_bounds_;
+        up.blk_off = pc_blk_;
+        up.blocks = mxp::max_blocks(n, NE);
+        up.ids = ex_tok_ + q0;
+        up.dst = pc_h_;
         up.ld_dst = F;
         up.w_mxfp4 = true;
         mxp::run(up, st);
-        relu2_routed_range(w.ex_h, F, w.ex_bounds + a, w.ex_bounds + a + n, P, g.clamp, st);
-        mxp::quantize_range(w.ex_h, F, F, w.ex_hq, P, w.ex_bounds + a, w.ex_bounds + a + n, P, st);
+        relu2_routed_range(pc_h_, F, pc_bounds_, pc_bounds_ + NE, n, g.clamp, st);
+        mxp::quantize_range(pc_h_, F, F, pc_hq_, kPiece, pc_bounds_, pc_bounds_ + NE, n, st);
         mxp::Product dn = up;
-        dn.w_off = up_bytes;
+        dn.w_off = up_bytes;   // the blob's down half follows its up half
         dn.w_rows = LT;
         dn.w_cols = F;
-        dn.act = w.ex_hq;
-        dn.act_rows = P;
+        dn.act = pc_hq_;
+        dn.act_rows = kPiece;
         dn.ids = nullptr;
-        dn.dst_ids = w.ex_dst;
-        dn.dst = out;
+        dn.dst_ids = ex_dst_ + q0;
+        dn.dst = pairs_;
         dn.ld_dst = LT;
         mxp::run(dn, st);
     }

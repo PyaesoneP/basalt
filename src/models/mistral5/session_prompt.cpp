@@ -102,6 +102,7 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
         return it != stops.end() && *it == p ? (int) (it - stops.begin()) : -1;
     };
     const int max_chunks = (int) (pp.group() / R);
+    const int k = g_.n_used, rc = pp.run_chunks();
     std::vector<int> lens;
     std::vector<int64_t> offs;
     try {
@@ -121,9 +122,30 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
             const int chunks = (int) lens.size();
             const int64_t at = pos0 + a;
             pp.group_begin(tokens + a, lens, at, stream_);
+            // a MoE block's experts' inputs into stash `which` as chunk c's rows leave the pass before (a short chunk's
+            // experts run with it, as a window's do)
+            const auto next_inputs = [&](const BlockWeights& nb, int which, int c, int rows) {
+                int32_t* ids = pp.choices(which) + (size_t) offs[(size_t) c] * k;
+                if (rows <= kRows) {
+                    cudaMemsetAsync(ids, 0xFF, (size_t) rows * k * 4, stream_);
+                    return;
+                }
+                const int r0 = c / rc * rc;
+                moe_inputs(w, nb.moe, rows, ids, pp.weights(which) + (size_t) offs[(size_t) c] * k, pp.latents(which, c / rc),
+                           pp.run_rows(), offs[(size_t) c] - offs[(size_t) r0]);
+            };
+            if (blocks[0].moe.layer >= 0)   // the first block's: its embedded rows
+                for (int c = 0; c < chunks; ++c) {
+                    const int rows = lens[(size_t) c];
+                    pp.chunk_begin(c, rows, stream_);
+                    embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
+                    overlay_pictures(w, at + offs[(size_t) c], rows);
+                    next_inputs(blocks[0], 0, c, rows);
+                }
             for (size_t bi = 0; bi < blocks.size(); ++bi) {
                 const BlockWeights& b = blocks[bi];
                 const bool last = bi + 1 == blocks.size();
+                const BlockWeights* nb = !last && blocks[bi + 1].moe.layer >= 0 ? &blocks[bi + 1] : nullptr;
                 if (b.moe.layer >= 0) {
                     // the stager then reads the next MoE layer: this group's, or the next group's first
                     int next = moe_after[bi + 1];
@@ -143,6 +165,12 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                     const int rows = lens[(size_t) c];
                     const int64_t c0 = at + offs[(size_t) c];
                     const int si = stops.empty() ? -1 : stop_of(c0 + rows);
+                    const int r0 = c / rc * rc;   // the chunk's run
+                    if (b.moe.layer >= 0 && c == r0) {
+                        const int re = std::min(chunks, r0 + rc);
+                        pp.experts((int) (bi & 1), c / rc, offs[(size_t) c],
+                                   (int) (offs[(size_t) re - 1] + lens[(size_t) re - 1] - offs[(size_t) c]), stream_);
+                    }
                     pp.chunk_begin(c, rows, stream_);
                     if (bi == 0) {
                         embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
@@ -150,7 +178,10 @@ bool Session::read_lent(const int32_t* tokens, int n, int64_t pos0, const model:
                     } else {
                         pp.rows_in(c, rows, stream_);
                     }
-                    block(w, b, rows, keys_of(c0 + rows - 1), false);
+                    const Routed routed{pp.pairs() + (size_t) (offs[(size_t) c] - offs[(size_t) r0]) * k * g_.n_latent,
+                                        pp.weights((int) (bi & 1)) + (size_t) offs[(size_t) c] * k};
+                    block(w, b, rows, keys_of(c0 + rows - 1), false, b.moe.layer >= 0 && rows > kRows ? &routed : nullptr);
+                    if (nb) next_inputs(*nb, (int) ((bi + 1) & 1), c, rows);
                     if (si >= 0 && b.b.kind == Kind::Gdp) {   // this layer's state at the stop
                         float* h = snaps_[(size_t) si].host;
                         cudaMemcpyAsync(h + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, sf * 4, cudaMemcpyDeviceToHost,

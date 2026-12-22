@@ -23,6 +23,10 @@ inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows into rows row0.. of planes holding `act_rows` rows (row0 + rows <= act_rows): planes
+/// filled a few rows at a time.
+void quantize_tokens_at(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, int64_t act_rows, int64_t row0,
+                        void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for

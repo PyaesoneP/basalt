@@ -227,17 +227,30 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, float
     moe_finish(w, mw, rows, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+namespace {
+bk::RouterArgs router_args(const Geometry& g) {
     bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (rows > kRows) {   // a prompt chunk: the router's scores and the latent rows as products, every expert staged
-        bf16(w, mw.router.w, g_.n_expert, E, x, rows, w.rlog, g_.n_expert);
-        bk::router_select(w.rlog, mw.bias, rows, ra, w.ids, w.rw, stream_);
-        bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
-        prompt_->experts(w.lat, w.ids, rows, w.ex_rows, stream_);   // the pass's layer, in the card's slots
-        return;
-    }
+    ra.n_expert = g.n_expert, ra.n_embd = g.n_embd, ra.k = g.n_used, ra.weight_scale = g.routed_scale;
+    ra.gate = bk::RouterGate::Sigmoid;
+    return ra;
+}
+}  // namespace
+
+// A prompt chunk's: the router's scores and the latent rows as products (its experts run with its run's, prompt.hpp).
+void Session::moe_inputs(Work& w, const MoeWeights& mw, int rows, int32_t* ids, float* rw, void* latq, int64_t latq_rows,
+                         int64_t row0) {
+    const int E = g_.n_embd, LT = g_.n_latent;
+    read_norm(w.streams, mw.read, mw.norm, g_.rms_eps, rows, E, w.xr, stream_);
+    bf16(w, mw.router.w, g_.n_expert, E, w.xr, rows, w.rlog, g_.n_expert);
+    bk::router_select(w.rlog, mw.bias, rows, router_args(g_), ids, rw, stream_);
+    bf16(w, mw.lat_down.w, LT, E, w.xr, rows, w.lat, LT);
+    mxp::quantize_tokens_at(w.lat, rows, LT, LT, latq, latq_rows, row0, stream_);
+}
+
+// A window's (kRows rows at most).
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows) {
+    const int LT = g_.n_latent, E = g_.n_embd;
+    const bk::RouterArgs ra = router_args(g_);
     round_bf16(x, w.xb, (int64_t) rows * E, stream_);   // the router and the latent projection read the same rows
     bk::router_bf16(w.xb, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
     bf16(w, mw.lat_down.w, LT, E, w.xb, rows, w.lat, LT);
@@ -331,7 +344,7 @@ void Session::dense_ffn(Work& w, const Mx8& up, const Mx8& down, const float* x,
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits.
 // One block over `rows` rows of w.streams (positions staged): the routed experts read their input before the mixer.
-void Session::block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window) {
+void Session::block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window, const Routed* routed) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -341,7 +354,7 @@ void Session::block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool
         write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
         return;
     }
-    if (b.moe.layer >= 0) {
+    if (b.moe.layer >= 0 && !routed) {
         read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
         moe_start(w, b.moe, w.xr, rows);
     }
@@ -352,7 +365,12 @@ void Session::block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool
     if (b.moe.layer < 0) return;
     read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
     dense_ffn(w, b.moe.sh_up, b.moe.sh_down, w.xf, rows, w.upd);
-    moe_finish(w, b.moe, rows, w.routed);
+    if (routed) {   // as moe_finish combines a chunk's pairs
+        latent_combine(routed->pairs, routed->rw, rows, g_.n_used, g_.n_latent, b.moe.lat_norm, eps, w.latn, stream_);
+        bf16(w, b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+    } else {
+        moe_finish(w, b.moe, rows, w.routed);
+    }
     add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
     write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
 }
