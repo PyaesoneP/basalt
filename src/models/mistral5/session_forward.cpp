@@ -75,6 +75,7 @@ void Session::overlay_pictures(Work& w, int64_t pos0, int rows) {
 
 // A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
+    if (head > 0 && !head_back(err)) return false;
     Experts* ex = m_.experts();
     if (!ex->begin_window(stream_, err)) return false;
     stage(w_, tokens, rows, pos0);

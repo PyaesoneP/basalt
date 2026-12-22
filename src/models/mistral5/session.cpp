@@ -131,17 +131,6 @@ void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const st
     lay_work(w, g, R, context, std::min<int64_t>((int64_t) R * context, std::max<int64_t>(kChunkScores, context)), a);
 }
 
-uint64_t chunk_work_bytes(const Geometry& g, int R, int64_t context) {
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    Work w;
-    lay_chunk_work(w, g, R, context, [&](size_t bytes) -> void* {
-        sum += malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    });
-    return sum;
-}
-
 uint64_t session_bytes(const Geometry& g, int64_t context, int64_t card_rows, KvFmt kv, bool mtp) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -291,7 +280,9 @@ bool Session::init(std::string& err) {
     }
     // The prompt path: chunks as wide as --prefill-chunk, else 512 rows (a layer-major read waits on the pack's reads,
     // not on the chunk's width: the VRAM tier takes the rest). Its layer of experts is the VRAM tier's last n_expert
-    // slots, lent for each read.
+    // slots, lent for each read. Its other buffers are its own where the card has room for them; else they are packed
+    // into the head's memory, idle through a read (its last block ends at the final norm), and the head is read back
+    // from the pack before the next window's logits.
     const Options& opt = static_cast<const Options&>(m_.options());
     const uint64_t reserve = (uint64_t) std::max(opt.vram_reserve_mib, 0) << 20;   // the graphs, cuBLAS
     const uint64_t layer = (uint64_t) g_.n_expert * ((kernels::cpu::expert_layout().blob_bytes(0) + 255) / 256 * 256);
@@ -299,18 +290,25 @@ bool Session::init(std::string& err) {
     cudaMemGetInfo(&free_b, &total_b);
     if (opt.prefill_chunk != 0) {
         const int rows = opt.prefill_chunk > 0 ? (opt.prefill_chunk + 127) / 128 * 128 : 512;
+        const int64_t group = opt.prefill_layer_major > 0 ? opt.prefill_layer_major : rows;
+        const PromptPath::Bytes pb = PromptPath::card_bytes(m_, rows, group);
         // (+ the staged share's slots: open_card reserves them from the same room, and the prompt layer's room
         // is counted before either, so a prompt kept here keeps its loan with staging in place)
-        if (PromptPath::device_bytes(m_, rows) + layer + reserve + m_.experts()->stage_bytes() <= free_b) {
+        // (in the head's memory the path holds nothing beside its layer of slots: the tier keeps every slot for decode)
+        const uint64_t beside = layer + reserve + m_.experts()->stage_bytes();
+        const bool own = pb.own + PromptPath::kSpare + beside <= free_b;
+        if (own || (pb.packed <= m_.head_bytes() && beside <= free_b)) {
             prompt_ = std::make_unique<PromptPath>(m_);
-            const int64_t group = opt.prefill_layer_major > 0 ? opt.prefill_layer_major : rows;
-            if (!prompt_->init(rows, group, err)) return false;
-            basalt::log::info("basalt mistral5", "prompts: chunks of %d rows (%.0f MiB), layer by layer in groups of up to "
-                              "%lld rows", rows, (double) PromptPath::device_bytes(m_, rows) / 1048576.0,
+            if (!prompt_->init(rows, group, own ? nullptr : m_.head_memory(), own ? 0 : m_.head_bytes(), err)) return false;
+            basalt::log::info("basalt mistral5", "prompts: chunks of %d rows (%.0f MiB%s), layer by layer in groups of up to "
+                              "%lld rows", rows, (double) (own ? pb.own : pb.packed) / 1048576.0,
+                              own ? "" : " in the head's memory through a read, the head read back after it",
                               (long long) prompt_->group());
         } else {
-            basalt::log::warn("basalt mistral5", "no room on the card for prompt chunks and a layer of experts: prompts "
-                              "read in windows");
+            basalt::log::warn("basalt mistral5", "no room on the card for prompt chunks and a layer of experts (%.0f MiB of "
+                              "chunk buffers, %.0f MiB beside them, %.0f MiB free, the head %.0f MiB): prompts read in "
+                              "windows", (double) pb.packed / 1048576.0, (double) beside / 1048576.0,
+                              (double) free_b / 1048576.0, (double) m_.head_bytes() / 1048576.0);
         }
         cudaMemGetInfo(&free_b, &total_b);
     }
@@ -327,6 +325,16 @@ int64_t Session::keys_of(int64_t last) const {
     int64_t k = 1024;
     while (k < last + 1) k <<= 1;
     return std::min<int64_t>(k, m_.context());
+}
+
+// The head back on the card before a window reads it, after a read or a checkpoint's copy had its memory.
+bool Session::head_back(std::string& err) {
+    if (!m_.head_lent()) return true;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the read before failed";
+        return false;
+    }
+    return m_.head_ready(err);
 }
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
@@ -402,6 +410,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
             const size_t bytes = running_bytes();
             Work& pw = prompt_->work();
             if ((size_t) pw.score_cap * 4 < bytes) return {model::Status::Error, "mistral5: no room to stage a checkpoint"};
+            prompt_->hold();
             float* d = pw.scores;
             cudaMemcpyAsync(d, sn.host, bytes, cudaMemcpyHostToDevice, stream_);
             const size_t gb = gs_floats_ * 4, cb = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;

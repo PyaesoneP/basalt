@@ -96,6 +96,14 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Bf16& head() const { return head_; }
+    uint64_t head_bytes() const { return (uint64_t) head_.rows * (uint64_t) head_.K * 2; }
+    /// The head's card memory, for buffers used only while it is lent.
+    uint8_t* head_memory() const { return reinterpret_cast<uint8_t*>(const_cast<uint16_t*>(head_.w)); }
+    /// Its weights are gone from here until head_ready reads them back from the pack.
+    void lend_head() { head_lent_ = true; }
+    bool head_lent() const { return head_lent_; }
+    /// The head read back from the pack when it is lent (the card's work in its memory must be done). False with `err`.
+    bool head_ready(std::string& err);
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
@@ -128,6 +136,7 @@ private:
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Bf16 head_;
+    bool head_lent_ = false;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;

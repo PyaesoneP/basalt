@@ -84,8 +84,6 @@ struct Drafts {
 
 /// The scratch of a prompt chunk of `R` rows (the attention's scores in passes of a bounded size).
 void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const std::function<void*(size_t)>& a);
-/// The device bytes lay_chunk_work takes.
-uint64_t chunk_work_bytes(const Geometry& g, int R, int64_t context);
 
 class PromptPath;
 
@@ -142,6 +140,7 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool work_init(Work& w, int R, std::string& err);
+    bool head_back(std::string& err);
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp

@@ -62,40 +62,65 @@ uint64_t kv_stage_bytes(const Mistral5Model& m) {
 }
 }  // namespace
 
-uint64_t PromptPath::device_bytes(const Mistral5Model& m, int rows) {
-    const Geometry& g = m.geo();
-    return chunk_work_bytes(g, rows, m.context()) + 2ull * rows * kStreams * g.n_embd * 4 + (uint64_t) rows * xb_width(g) * 2 +
-           kv_stage_bytes(m) + (256ull << 20);   // and cuBLAS, the group's io
-}
-
-bool PromptPath::init(int rows, int64_t group, std::string& err) {
+template <class A>
+void PromptPath::lay(int rows, int chunks, A&& a) {
     const Geometry& g = m_.geo();
-    rows_ = rows;
-    group_ = std::max<int64_t>(rows, group / rows * rows);
-    const int chunks = (int) (group_ / rows_);
-    const int E = g.n_embd;
-    bool ok = true;
-    const auto a = [&](size_t b) -> void* {
-        void* p = nullptr;
-        if (!ok || cudaMalloc(&p, std::max<size_t>(b, 16)) != cudaSuccess) {
-            ok = false;
-            return nullptr;
-        }
-        bufs_.push_back(p);
-        return p;
-    };
     lay_chunk_work(*w_, g, rows, m_.context(), a);
     sbuf_[0] = w_->streams;
-    sbuf_[1] = (float*) a((size_t) rows * kStreams * E * 4);
+    sbuf_[1] = (float*) a((size_t) rows * kStreams * g.n_embd * 4);
     xb_ = (uint16_t*) a((size_t) rows * xb_width(g) * 2);
     bounds_ = (int32_t*) a((size_t) chunks * 8);
     blk1_ = (int32_t*) a((size_t) chunks * 8);
     gio_ = (int32_t*) a((size_t) chunks * 2 * rows * 4);
     const int ngroups = (g.n_expert + kGroup - 1) / kGroup;
     blk_ = (int32_t*) a((size_t) ngroups * (kGroup + 1) * 4);
-    slot_bytes_ = max_blob(m_);
     if (const uint64_t kb = kv_stage_bytes(m_)) kv_stage_ = (uint8_t*) a(kb);
     tab_ = (unsigned long long*) a((size_t) g.n_expert * 8);
+}
+
+PromptPath::Bytes PromptPath::card_bytes(const Mistral5Model& m, int rows, int64_t group) {
+    Bytes b;
+    alignas(256) static uint8_t mark[256];
+    PromptPath p(const_cast<Mistral5Model&>(m));
+    p.lay(rows, (int) (std::max<int64_t>(rows, group / rows * rows) / rows), [&](size_t n) -> void* {
+        n = std::max<size_t>(n, 16);
+        b.own += n > (1u << 20) ? (n + (2u << 20) - 1) / (2u << 20) * (2u << 20) : (n + 511) / 512 * 512;   // cudaMalloc's granules
+        b.packed += (n + 255) / 256 * 256;
+        return mark;
+    });
+    return b;
+}
+
+bool PromptPath::init(int rows, int64_t group, uint8_t* region, uint64_t region_bytes, std::string& err) {
+    const Geometry& g = m_.geo();
+    rows_ = rows;
+    group_ = std::max<int64_t>(rows, group / rows * rows);
+    const int chunks = (int) (group_ / rows_);
+    const int E = g.n_embd;
+    bool ok = true;
+    uint64_t used = 0;
+    in_head_ = region != nullptr;
+    lay(rows, chunks, [&](size_t b) -> void* {
+        b = std::max<size_t>(b, 16);
+        if (!ok) return nullptr;
+        if (region) {   // packed into the head's memory, which holds the head until a read lends it
+            if (used + b > region_bytes) {
+                ok = false;
+                return nullptr;
+            }
+            void* p = region + used;
+            used += (b + 255) / 256 * 256;
+            return p;
+        }
+        void* p = nullptr;
+        if (cudaMalloc(&p, b) != cudaSuccess) {
+            ok = false;
+            return nullptr;
+        }
+        bufs_.push_back(p);
+        return p;
+    });
+    slot_bytes_ = max_blob(m_);
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for prompt chunks of " + std::to_string(rows) + " rows and a layer of experts";
@@ -125,7 +150,7 @@ bool PromptPath::init(int rows, int64_t group, std::string& err) {
             err = "cannot create a copy stream";
             return false;
         }
-    copied_.assign((size_t) ngroups, nullptr);
+    copied_.assign((size_t) ((g.n_expert + kGroup - 1) / kGroup), nullptr);
     std::vector<cudaEvent_t*> evs = {&in_done_[0], &in_done_[1], &out_done_[0], &out_done_[1], &computed_[0], &computed_[1],
                                      &gio_ev_, &layer_done_};
     for (cudaEvent_t& e : copied_) evs.push_back(&e);
@@ -144,6 +169,7 @@ bool PromptPath::init(int rows, int64_t group, std::string& err) {
 }
 
 bool PromptPath::begin_read(cudaStream_t st, std::string& err) {
+    hold();
     slots_ = m_.experts()->lend(st, err);
     if (slots_.size() != (size_t) m_.geo().n_expert) {
         if (err.empty()) err = "the VRAM tier lent no layer of slots";

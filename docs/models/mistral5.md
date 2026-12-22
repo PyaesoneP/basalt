@@ -36,20 +36,24 @@ Pictures go in user turns and tool results; one in an assistant turn is refused,
 A position takes 6.3 KiB of caches on the card with `--spec` (5.2 KiB without), and what they leave goes to the VRAM expert
 tier, which needs 512 slots for layer-by-layer prompt reads. With `--kv-resident` only the indexer's keys (1.2 KiB a position)
 grow with the context. Decode reads a query's 2,048 chosen rows over the bus; a layer-by-layer read holds one layer's rows
-on the card at a time. At the same expert placement the output is the same with and without it. On a 12 GB card, with
-`--spec 4` and vision:
+on the card at a time. At the same expert placement the output is the same with and without it. Where the card has no room
+for the prompt path's chunk buffers, they live in the head's 1.5 GiB through a read (the read never computes logits), and the
+head is read back from the pack before the next window's logits, in under 2 s. The output is the same either way. On a 12 GB
+card, with `--spec 4` and vision:
 
 | `--max-context` | `--kv-resident` | Expert slots | Long prompts |
 | --- | --- | --- | --- |
-| 131,072 | 0 | 664 | layer by layer |
-| 131,072 | 20,480 | 813 | layer by layer |
-| 262,144 | 0 | 590 | in decode windows (41 tok/s) |
-| 262,144 | 20,480 | 743 | layer by layer |
-| 524,288 | 0 | 83 | in decode windows |
-| 524,288 | 20,480 | 606 | layer by layer |
+| 131,072 | 0 | 666 | layer by layer |
+| 131,072 | 20,480 | 814 | layer by layer |
+| 262,144 | 0 | 568 | layer by layer, chunks in the head's memory |
+| 262,144 | 20,480 | 744 | layer by layer |
+| 524,288 | 0 | 83 | in decode windows (41 tok/s) |
+| 524,288 | 20,480 | 607 | layer by layer |
+| 1,048,576 | 1 | 683 | layer by layer, chunks in the head's memory |
 
 With it, a 171,418-token prompt read in 155 s at 262,144 (1,107 tok/s), and a 345,708-token one in 324 s at 524,288
-(1,067 tok/s), then decoded at 13.8 tok/s, 15.5 on a warm rerun.
+(1,067 tok/s), then decoded at 13.8 tok/s, 15.5 on a warm rerun. At 1,048,576 with `--kv-resident 1` and 64K groups, a
+999,667-token prompt read in 1,213 s (824 tok/s): the indexer's scores grow with the square of the length.
 
 ## Experts
 

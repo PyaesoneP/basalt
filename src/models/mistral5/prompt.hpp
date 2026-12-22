@@ -35,13 +35,25 @@ public:
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
-    /// The buffers for chunks of `rows` rows, groups of up to `group` rows, and the stager.
-    bool init(int rows, int64_t group, std::string& err);
+    /// The buffers for chunks of `rows` rows, groups of up to `group` rows, and the stager. The card's buffers are
+    /// packed into `region` (region_bytes of them) when it is given: the head's memory, the head lent while a read or a
+    /// checkpoint's copy uses them (hold).
+    bool init(int rows, int64_t group, uint8_t* region, uint64_t region_bytes, std::string& err);
     /// A read's layer of expert slots: the VRAM tier's loan (Experts::lend), returned by end_read.
     bool begin_read(cudaStream_t st, std::string& err);
     bool end_read(cudaStream_t st, std::string& err);
-    /// The device bytes init takes for chunks of `rows` rows (the experts' slots are the tier's).
-    static uint64_t device_bytes(const Mistral5Model& m, int rows);
+    /// The card's buffers are the path's from here: in the head's memory, the head is lent (the model's head_ready
+    /// reads it back before a window's logits).
+    void hold() {
+        if (in_head_) m_.lend_head();
+    }
+    /// The card's buffers init takes for chunks of `rows` rows in groups of up to `group` rows (the experts' slots are
+    /// the tier's): `own` through cudaMalloc, `packed` into a region.
+    struct Bytes {
+        uint64_t own = 0, packed = 0;
+    };
+    static Bytes card_bytes(const Mistral5Model& m, int rows, int64_t group);
+    static constexpr uint64_t kSpare = 256ull << 20;   ///< free beside the path's own buffers (cuBLAS)
     int rows() const { return rows_; }
     int64_t group() const { return group_; }
     Work& work() { return *w_; }
@@ -83,12 +95,15 @@ public:
 
 private:
     void stager_start(int l);
+    template <class A>
+    void lay(int rows, int chunks, A&& a);
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     std::unique_ptr<prefill::Stager> stager_;
     std::vector<void*> bufs_;
     uint8_t* kv_stage_ = nullptr;   // [context][kv_row_bytes]
+    bool in_head_ = false;          // the card's buffers are in the head's memory
     int rows_ = 0;
     int64_t group_ = 0;
     int stager_layer_ = -1;         // the MoE layer the stager reads

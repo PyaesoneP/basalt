@@ -34,6 +34,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
 // its log probability; the pick and its log probability are copied out behind it. Its graph by step, captured on its
 // second run.
 bool Session::draft_step(int j, std::string& err) {
+    if (!head_back(err)) return false;
     const auto body = [&] {
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;

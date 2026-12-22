@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 namespace basalt::models::mistral5 {
@@ -113,6 +114,31 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     reads.add(it);
     m = {static_cast<const uint16_t*>(p), rows, K};
     weight_bytes_ += t->bytes;
+    return true;
+}
+
+bool Mistral5Model::head_ready(std::string& err) {
+    if (!head_lent_) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const TensorRef* t = pack_.find("output");
+    core::LoadPlan reads;
+    core::LoadItem it;
+    it.file = reads.file_fd(fd_);
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = const_cast<uint16_t*>(head_.w);
+    it.device = device_;
+    it.count = 0;   // not a start's
+    reads.add(it);
+    core::Loader loader;
+    if (!loader.run(reads, err)) {
+        err = "reading the head back: " + err;
+        return false;
+    }
+    head_lent_ = false;
+    basalt::log::info("basalt mistral5", "the head read back from the pack (%.0f MiB in %.2f s)",
+                      (double) t->bytes / (double) kMiB,
+                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
 
