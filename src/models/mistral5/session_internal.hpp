@@ -54,7 +54,6 @@ struct Work {
     void* ex_sort = nullptr;
     void *ex_xq = nullptr, *ex_hq = nullptr;
     float* ex_h = nullptr;                                      // [R k][n_ff_exp]
-    unsigned long long *ex_up = nullptr, *ex_dn = nullptr;      // [n_moe + 1][n_expert] up and down addresses (0: off)
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
     int64_t score_cap = 0;
     int pass = 0;                                               // rows an attention pass takes at most
