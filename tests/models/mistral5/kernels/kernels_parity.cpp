@@ -304,6 +304,63 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
     return (f == KvFmt::Fp8 ? e4m3(c) : (float) (int8_t) c) * (double) s;
 }
 
+// The indexer at a long context: keys prepared from random projections, the last rows of a 1,048,576-key cache scored
+// and their top 2,048 taken as a prompt chunk's pass does; the selection against a stable sort of the same scores.
+void test_idx_long(const float* d_kn, const float* d_kb) {
+    const int ih = 4, top = 2048, BR = 32;
+    const int64_t BK = 1 << 20, tile = 1 << 16;
+    SdsaCache c;
+    c.idx = zeros<uint8_t>((size_t) BK * kIdxRowBytes);
+    float* d_tkw = zeros<float>((size_t) tile * (kIdxDim + ih));
+    float* d_tq = zeros<float>((size_t) tile * ih * kIdxDim);
+    float *d_qf = zeros<float>((size_t) tile * ih * kIdxDim), *d_qw = zeros<float>((size_t) tile * ih);
+    std::vector<int32_t> tp((size_t) tile);
+    int32_t* d_tp = zeros<int32_t>((size_t) tile);
+    for (int64_t t0 = 0; t0 < BK; t0 += tile) {
+        const auto kw = rnd((size_t) tile * (kIdxDim + ih), -2, 2, 60 + (unsigned) (t0 / tile));
+        cudaMemcpy(d_tkw, kw.data(), kw.size() * 4, cudaMemcpyHostToDevice);
+        std::iota(tp.begin(), tp.end(), (int32_t) t0);
+        cudaMemcpy(d_tp, tp.data(), tp.size() * 4, cudaMemcpyHostToDevice);
+        idx_prepare(d_tq, d_tkw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_tp, (int) tile, ih, 0.125f, c, d_qf, d_qw, nullptr);
+    }
+    // the queries: the last BR positions
+    const auto q = rnd((size_t) BR * ih * kIdxDim, -2, 2, 59);
+    cudaMemcpy(d_tq, q.data(), q.size() * 4, cudaMemcpyHostToDevice);
+    std::iota(tp.begin(), tp.begin() + BR, (int32_t) (BK - BR));
+    cudaMemcpy(d_tp, tp.data(), (size_t) BR * 4, cudaMemcpyHostToDevice);
+    const auto kw = rnd((size_t) BR * (kIdxDim + ih), -2, 2, 58);
+    cudaMemcpy(d_tkw, kw.data(), kw.size() * 4, cudaMemcpyHostToDevice);
+    idx_prepare(d_tq, d_tkw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_tp, BR, ih, 0.125f, c, d_qf, d_qw, nullptr);
+    float* d_sc = zeros<float>((size_t) BR * BK);
+    int32_t* d_sel = zeros<int32_t>((size_t) BR * top);
+    idx_scores(d_qf, d_qw, d_tp, BR, ih, top, c, BK, d_sc, BK, nullptr);
+    idx_topk(d_sc, BK, d_tp, BR, top, BK, d_sel, nullptr);
+    const auto sc = host(d_sc, (size_t) BR * BK);
+    const auto sel = host(d_sel, (size_t) BR * top);
+    bool ok = true;
+    for (int r = 0; r < BR; r += 7) {
+        const int64_t n = BK - BR + r + 1;
+        std::vector<int> k((size_t) n);
+        std::iota(k.begin(), k.end(), 0);
+        const float* s = sc.data() + (size_t) r * BK;
+        std::stable_sort(k.begin(), k.end(), [&](int a, int b) { return s[a] > s[b]; });
+        k.resize(top);
+        std::sort(k.begin(), k.end());
+        ok = ok && std::equal(k.begin(), k.end(), sel.begin() + (size_t) r * top);
+    }
+    expect(ok, "idx_topk over 1,048,576 keys");
+    const double us_s = time_us([&] { idx_scores(d_qf, d_qw, d_tp, BR, ih, top, c, BK, d_sc, BK, nullptr); }, 5);
+    const double us_t = time_us([&] { idx_topk(d_sc, BK, d_tp, BR, top, BK, d_sel, nullptr); }, 5);
+    const double sb = (double) BR * BK * 4;   // the scores, written once and read per pass
+    std::printf("bench idx_scores %d rows x %lld keys: %.0f us (%.0f GB/s of scores written, %.0f GB/s of keys read)\n", BR,
+                (long long) BK, us_s, sb / us_s / 1e3, (double) BK * kIdxRowBytes / us_s / 1e3);
+    std::printf("bench idx_topk %d rows x %lld keys: %.0f us (%.0f GB/s of scores read once)\n", BR, (long long) BK, us_t,
+                sb / us_t / 1e3);
+    for (void* p : {(void*) c.idx, (void*) d_tkw, (void*) d_tq, (void*) d_qf, (void*) d_qw, (void*) d_tp, (void*) d_sc,
+                    (void*) d_sel})
+        cudaFree(p);
+}
+
 void test_sdsa(KvFmt fmt) {
     const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
@@ -474,6 +531,7 @@ void test_sdsa(KvFmt fmt) {
                         (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
                         (void*) b_sc, (void*) b_sel, (void*) b_q, (void*) b_o, b_scr})
             cudaFree(p);
+        test_idx_long(d_kn, d_kb);
     }
     for (void* p : {(void*) c.kv, (void*) c.idx, (void*) d_kv, (void*) d_pos, (void*) d_q, (void*) d_qp, (void*) d_sel, scr,
                     (void*) d_o})
