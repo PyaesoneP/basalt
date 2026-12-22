@@ -53,7 +53,8 @@ card, with `--spec 4` and vision:
 
 With it, a 171,418-token prompt read in 155 s at 262,144 (1,107 tok/s), and a 345,708-token one in 324 s at 524,288
 (1,067 tok/s), then decoded at 13.8 tok/s, 15.5 on a warm rerun. At 1,048,576 with `--kv-resident 1` and 64K groups, a
-999,667-token prompt read in 1,213 s (824 tok/s): the indexer's scores grow with the square of the length.
+999,644-token prompt read in 976 to 982 s (1,020 tok/s, 1,214 to 1,217 s before the indexer's top-k ran on a cluster
+of blocks a row): the indexer's scores grow with the square of the length.
 
 ## Experts
 

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -349,6 +350,51 @@ void test_idx_long(const float* d_kn, const float* d_kb) {
         ok = ok && std::equal(k.begin(), k.end(), sel.begin() + (size_t) r * top);
     }
     expect(ok, "idx_topk over 1,048,576 keys");
+    {   // rows built to stress the choice: ties everywhere, ties across the CTAs' segments, more keys at a digit than
+        // a segment keeps, a row just past top_k split over every CTA, an odd tail, signed zeros and NaN
+        const int SR = 8;
+        std::vector<float> ss((size_t) SR * BK, 0.f);
+        std::vector<int32_t> sp(SR, (int32_t) (BK - 1));
+        std::mt19937 g(71);
+        std::uniform_real_distribution<float> u(-1.f, 1.f);
+        for (int64_t i = 0; i < BK; ++i) {
+            ss[0 * BK + i] = u(g);
+            ss[1 * BK + i] = 0.f;
+            ss[2 * BK + i] = (float) (i % 3);
+            ss[3 * BK + i] = (g() % 1000 == 0) ? 1.f + u(g) : 0.f;
+            ss[4 * BK + i] = (i & 1) ? -0.f : (g() % 4 == 0 ? -1.f : 0.f);
+            ss[5 * BK + i] = (g() % 997 == 0) ? std::numeric_limits<float>::quiet_NaN() : u(g);
+            ss[6 * BK + i] = std::round(u(g) * 4.f);
+            ss[7 * BK + i] = u(g) * 1e-3f;
+        }
+        sp[6] = top + 52;           // just past top_k, over every CTA
+        sp[7] = (int32_t) (BK - 6); // a tail not a multiple of four
+        float* d_ss = dev(ss);
+        int32_t* d_sp = dev(sp);
+        idx_topk(d_ss, BK, d_sp, SR, top, BK, d_sel, nullptr);
+        const auto got = host(d_sel, (size_t) SR * top);
+        const auto key = [](float f) {
+            uint32_t u32;
+            std::memcpy(&u32, &f, 4);
+            return (u32 & 0x80000000u) ? ~u32 : (u32 | 0x80000000u);
+        };
+        bool sok = true;
+        for (int r = 0; r < SR; ++r) {
+            const int64_t n = (int64_t) sp[r] + 1;
+            const float* row = ss.data() + (size_t) r * BK;
+            std::vector<int> k((size_t) n);
+            std::iota(k.begin(), k.end(), 0);
+            std::stable_sort(k.begin(), k.end(), [&](int a, int b) { return key(row[a]) > key(row[b]); });
+            k.resize(top);
+            std::sort(k.begin(), k.end());
+            const bool same = std::equal(k.begin(), k.end(), got.begin() + (size_t) r * top);
+            if (!same) std::printf("idx_topk stress row %d differs\n", r);
+            sok = sok && same;
+        }
+        expect(sok, "idx_topk stress rows (ties, signed zeros, NaN, short and odd rows)");
+        cudaFree(d_ss);
+        cudaFree(d_sp);
+    }
     const double us_s = time_us([&] { idx_scores(d_qf, d_qw, d_tp, BR, ih, top, c, BK, d_sc, BK, nullptr); }, 5);
     const double us_t = time_us([&] { idx_topk(d_sc, BK, d_tp, BR, top, BK, d_sel, nullptr); }, 5);
     const double sb = (double) BR * BK * 4;   // the scores, written once and read per pass

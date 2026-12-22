@@ -5,6 +5,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -154,32 +155,36 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
                    "h"(z));
 }
 
-// grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreKeys keys,
-// a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one column of B over the same
-// four k steps, so a row's scores do not depend on the rows beside it.
+// grid (key spans, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreTiles tiles
+// of kScoreKeys keys, a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one
+// column of B over the same four k steps, so a row's scores do not depend on the rows beside it. A tile's scores go
+// through shared memory and out a row's keys at a time.
 constexpr int kIdxHeads = 4;
-constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads, kScoreTiles = 4;
 constexpr int kScoreLd = kIdxDim + 16;   // smem bytes a row: 36 words, so a fragment's 32 loads hit 32 banks
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, float* __restrict__ scores,
                                                                       int64_t ld) {
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
-    __shared__ int64_t s_n;
+    __shared__ int64_t s_n, s_rn[kScoreRows];
+    if (threadIdx.x < kScoreRows) {   // a row's keys, 0 when it takes them all
+        const int r = r0 + threadIdx.x;
+        const int64_t ni = r < rows ? (int64_t) pos[r] + 1 : 0;
+        s_rn[threadIdx.x] = ni > top_k ? ni : 0;
+    }
+    __syncthreads();
     if (threadIdx.x == 0) {
         int64_t n = 0;   // the most keys a scored row of the group has
-        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
-            const int64_t ni = (int64_t) pos[r0 + i] + 1;
-            if (ni > top_k && ni > n) n = ni;
-        }
+        for (int i = 0; i < kScoreRows; ++i) n = s_rn[i] > n ? s_rn[i] : n;
         s_n = n;
     }
     __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
     __shared__ float sks[kScoreKeys];
     __syncthreads();
-    if (key0 >= s_n) return;
+    const int64_t span0 = (int64_t) blockIdx.x * kScoreKeys * kScoreTiles;
+    if (span0 >= s_n) return;
     for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
@@ -190,136 +195,298 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
-    for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4 + 1); i += kScoreWarps * 32) {
-        const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
-        const int64_t key = key0 + kk;
-        const uint32_t w = key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * kIdxRowBytes + 4 * c) : 0u;
-        if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = w;
-        else sks[kk] = __uint_as_float(w);
-    }
-    __syncthreads();
-    const int g = lane >> 2, t = lane & 3;
-    float acc[kScoreKeys / 8][4] = {};
-#pragma unroll
-    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
-        uint32_t a[4];
-        a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 4 * t]);
-        a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 4 * t]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 16 + 4 * t]);
-        a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 16 + 4 * t]);
-#pragma unroll
-        for (int j = 0; j < kScoreKeys / 8; ++j) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
-            mma_e4m3(acc[j], a, b0, b1);
-        }
-    }
-    // A row g of the warp's tile is (row warp * 4 + g / 4, head g % 4), row g + 8 the row two further on: the heads of a
-    // row are the lanes 4 apart, summed by two shuffles.
-    const int h = g & 3;
+    const int g = lane >> 2, t = lane & 3, h = g & 3;
+    float wr[2];
+    int64_t rn[2];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        const int r = r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+        const int rl = warp * (16 / kIdxHeads) + (g >> 2) + 2 * half, r = r0 + rl;
+        wr[half] = s_rn[rl] > 0 ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        rn[half] = s_rn[rl];
+    }
+    // a thread's words of a tile's keys, loaded a tile ahead
+    constexpr int kWords = kScoreKeys * (kIdxDim / 4 + 1), kPer = (kWords + kScoreWarps * 32 - 1) / (kScoreWarps * 32);
+    uint32_t pf[kPer];
+    const auto fetch = [&](int64_t key0) {
 #pragma unroll
-        for (int j = 0; j < kScoreKeys / 8; ++j)
+        for (int j = 0; j < kPer; ++j) {
+            const int i = threadIdx.x + j * kScoreWarps * 32;
+            const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
+            const int64_t key = key0 + kk;
+            pf[j] = i < kWords && key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * kIdxRowBytes + 4 * c) : 0u;
+        }
+    };
+    fetch(span0);
+    // the eight key groups (of eight) a lane sums last: half of the sixteen kept from its partner 4 lanes off, half of
+    // those from its partner 8 lanes off
+    const int jbase = (h & 1) * 8 + (h & 2) * 2;
+#pragma unroll 1
+    for (int tile = 0; tile < kScoreTiles; ++tile) {
+        const int64_t key0 = span0 + (int64_t) tile * kScoreKeys;
+        if (key0 >= s_n) break;
+        __syncthreads();   // the last tile's sb is read
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int kk = j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+        for (int j = 0; j < kPer; ++j) {
+            const int i = threadIdx.x + j * kScoreWarps * 32;
+            if (i < kWords) {
+                const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
+                if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = pf[j];
+                else sks[kk] = __uint_as_float(pf[j]);
             }
+        }
+        __syncthreads();
+        if (tile + 1 < kScoreTiles && key0 + kScoreKeys < s_n) fetch(key0 + kScoreKeys);
+        float acc[kScoreKeys / 8][4] = {};
+#pragma unroll
+        for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 4 * t]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 4 * t]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 16 + 4 * t]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 16 + 4 * t]);
+#pragma unroll
+            for (int j = 0; j < kScoreKeys / 8; ++j) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
+                mma_e4m3(acc[j], a, b0, b1);
+            }
+        }
+        // A row g of the warp's tile is (row warp * 4 + g / 4, head g % 4), row g + 8 the row two further on: the heads of
+        // a row are the lanes 4 apart. Their sum (h0 + h1) + (h2 + h3) by a reduce-scatter: each lane keeps the half its
+        // partner 4 lanes off sends it, then the half its partner 8 lanes off sends, and writes the eight sums it holds.
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float v[kScoreKeys / 8][2];
+#pragma unroll
+            for (int j = 0; j < kScoreKeys / 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) v[j][e] = wr[half] * fmaxf(acc[j][2 * half + e], 0.0f);
+            float s1[kScoreKeys / 16][2];
+#pragma unroll
+            for (int j = 0; j < kScoreKeys / 16; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float keep = (h & 1) ? v[j + 8][e] : v[j][e], send = (h & 1) ? v[j][e] : v[j + 8][e];
+                    s1[j][e] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+                }
+            const int64_t base = (int64_t) (r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half) * ld;
+#pragma unroll
+            for (int j = 0; j < kScoreKeys / 32; ++j) {
+                float o[2];
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float keep = (h & 2) ? s1[j + 4][e] : s1[j][e], send = (h & 2) ? s1[j][e] : s1[j + 4][e];
+                    o[e] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+                }
+                const int kk = (jbase + j) * 8 + 2 * t;
+                const int64_t key = key0 + kk;
+                if (key + 1 < rn[half] && !(ld & 1)) {
+                    *reinterpret_cast<float2*>(scores + base + key) = make_float2(o[0] * sks[kk], o[1] * sks[kk + 1]);
+                } else if (key < rn[half]) {
+                    scores[base + key] = o[0] * sks[kk];
+                }
+            }
+        }
     }
 }
 
-// An orderable key of a score: a larger score, a larger key.
-__device__ __forceinline__ uint32_t order_key(float f) {
-    const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+// An orderable key of a score's bits: a larger score, a larger key.
+__device__ __forceinline__ uint32_t order_bits(uint32_t u) { return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+
+// The top_k of a scored row: the threshold key by a radix select (digits of 11, 11 and 10 bits), then the keys above it
+// and the first ties in position order. A row's keys are split over a cluster of CTAs, one contiguous segment each: each
+// CTA counts its segment's digits, every CTA sums the cluster's counts from distributed shared memory and takes the same
+// digit (the largest whose keys at or above it reach the keys still wanted; 0 when none). A CTA's keys above the
+// threshold and at it follow from its own counts of the digits taken, so each writes its segment's choices at the
+// offset the segments before it give: output index = (keys above before it) + min(ties before it, ties taken).
+// The choice is a function of the row's scores alone, whatever the split.
+constexpr int kTopThreads = 512;
+constexpr int kTopMaxCta = 8;   // the portable cluster size
+constexpr int kTopBins = 2048;
+constexpr int kTopCands = 4096;   // a segment's keys at the first digit taken, kept for the last pass when they fit
+constexpr int64_t kTopKeysPerCta = 131072;
+
+// Block-wide exclusive scan of `v`; `tot` gets the sum.
+__device__ __forceinline__ uint32_t topk_scan(uint32_t v, uint32_t* warp_sums, uint32_t& tot) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    uint32_t inc = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t t = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += t;
+    }
+    if (lane == 31) warp_sums[w] = inc;
+    __syncthreads();
+    uint32_t before = 0, all = 0;
+#pragma unroll
+    for (int j = 0; j < kTopThreads / 32; ++j) {
+        const uint32_t x = warp_sums[j];
+        before += j < w ? x : 0u;
+        all += x;
+    }
+    __syncthreads();
+    tot = all;
+    return before + inc - v;
 }
 
-// Block per scored row: the top_k threshold by a radix select (8 bits a pass), then the keys above it and the first ties
-// in position order.
-constexpr int kTopThreads = 1024;
+// The keys of [i, i + 4) of the segment [lo, hi): 16-byte loads from a 16-byte-aligned row, the tail masked. The scores
+// are read as integers, so a NaN's bits reach its key as they are.
+__device__ __forceinline__ void topk_keys(const float* __restrict__ s, int64_t i, int64_t hi, uint32_t (&k)[4], bool (&live)[4]) {
+    if (i + 4 <= hi) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(s + i));   // the bits as they are
+        k[0] = order_bits(v.x), k[1] = order_bits(v.y), k[2] = order_bits(v.z), k[3] = order_bits(v.w);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) live[j] = true;
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            live[j] = i + j < hi;
+            k[j] = live[j] ? order_bits(reinterpret_cast<const uint32_t*>(s)[i + j]) : 0u;
+        }
+    }
+}
+
+__device__ __forceinline__ void topk_row(const float* __restrict__ s, int64_t n, int top_k, int32_t* __restrict__ out,
+                                         int rank, int ctas) {
+    namespace cg = cooperative_groups;
+    cg::cluster_group cl = cg::this_cluster();
+    __shared__ uint32_t hist[2][kTopBins];
+    __shared__ uint32_t tot[kTopBins];
+    __shared__ uint32_t cand[kTopCands];
+    __shared__ uint32_t s_digit, s_above, s_ncand, s_seg[2];
+    __shared__ uint32_t warp_sums[kTopThreads / 32];
+    const int tid = threadIdx.x;
+    const int64_t per = ((n + ctas - 1) / ctas + 3) / 4 * 4;   // segments start 16 bytes apart
+    const int64_t lo = (int64_t) rank * per < n ? (int64_t) rank * per : n, hi = lo + per < n ? lo + per : n;
+    uint32_t pre = 0, mask = 0, want = (uint32_t) top_k, above = 0, ties = 0;
+    bool cached = false;   // the last pass reads cand
+#pragma unroll 1
+    for (int p = 0; p < 3; ++p) {
+        const int shift = p == 0 ? 21 : p == 1 ? 10 : 0, nb = p == 2 ? 1024 : 2048;
+        uint32_t* h = hist[p & 1];
+        for (int i = tid; i < nb; i += kTopThreads) h[i] = 0;
+        if (tid == 0) {
+            s_above = 0;
+            if (p == 1) s_ncand = 0;
+        }
+        __syncthreads();
+        const auto count = [&](uint32_t k) {
+            const uint32_t d = (k >> shift) & (uint32_t) (nb - 1);
+            const unsigned peers = __match_any_sync(__activemask(), d);   // one add per digit a warp holds
+            if ((threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(&h[d], (uint32_t) __popc(peers));
+        };
+        if (p == 2 && cached) {
+            for (int i = tid; i < (int) s_ncand; i += kTopThreads)
+                if ((cand[i] & mask) == pre) count(cand[i]);
+        } else {
+            const bool keep = p == 1 && cached;   // this pass's keys go to cand for the next
+            for (int64_t i = lo + 4 * tid; i < hi; i += 4 * kTopThreads) {
+                uint32_t k[4];
+                bool live[4];
+                topk_keys(s, i, hi, k, live);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (live[j] && (k[j] & mask) == pre) {
+                        count(k[j]);
+                        if (keep) cand[atomicAdd(&s_ncand, 1u)] = k[j];
+                    }
+            }
+        }
+        cl.sync();   // every segment's counts are in
+        for (int i = tid; i < nb; i += kTopThreads) {
+            uint32_t t = 0;
+            for (int c = 0; c < ctas; ++c) t += cl.map_shared_rank(h, c)[i];
+            tot[i] = t;
+        }
+        __syncthreads();
+        // tot[d] becomes the keys at digit d or above, a suffix sum
+        for (int o = 1; o < nb; o <<= 1) {
+            uint32_t v[kTopBins / kTopThreads];
+#pragma unroll
+            for (int j = 0; j < kTopBins / kTopThreads; ++j) {
+                const int i = tid + j * kTopThreads;
+                v[j] = i < nb && i + o < nb ? tot[i + o] : 0u;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < kTopBins / kTopThreads; ++j) {
+                const int i = tid + j * kTopThreads;
+                if (i < nb) tot[i] += v[j];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) s_digit = 0;
+        __syncthreads();
+        for (int i = tid; i < nb; i += kTopThreads) {
+            const uint32_t next = i + 1 < nb ? tot[i + 1] : 0u;
+            if (tot[i] >= want && next < want) s_digit = (uint32_t) i;
+        }
+        __syncthreads();
+        const uint32_t d = s_digit, taken = d + 1 < (uint32_t) nb ? tot[d + 1] : 0u;
+        // this segment's keys above the digit taken
+        uint32_t mine = 0;
+        for (int i = tid; i < nb; i += kTopThreads)
+            if ((uint32_t) i > d) mine += h[i];
+        for (int o = 16; o; o >>= 1) mine += __shfl_xor_sync(0xffffffffu, mine, o);
+        if ((tid & 31) == 0 && mine) atomicAdd(&s_above, mine);
+        __syncthreads();
+        above += s_above;
+        if (p == 0) cached = h[d] <= (uint32_t) kTopCands;   // the next pass keeps this segment's keys at d
+        if (p == 2) ties = h[d];
+        pre |= d << shift;
+        mask |= (uint32_t) (nb - 1) << shift;
+        want -= taken;
+        __syncthreads();
+    }
+    // the segments before this one: their keys above the threshold and at it
+    if (tid == 0) s_seg[0] = above, s_seg[1] = ties;
+    cl.sync();
+    uint32_t above_before = 0, ties_before = 0;
+    for (int c = 0; c < rank; ++c) {
+        above_before += cl.map_shared_rank(s_seg, c)[0];
+        ties_before += cl.map_shared_rank(s_seg, c)[1];
+    }
+    cl.sync();   // no CTA leaves while another reads its counts
+    // the writes: a thread's four keys in position order; a tie is taken while fewer than `want` came before it, so the
+    // ties taken before a thread are min(ties before it, the budget left)
+    const uint32_t thr = pre;
+    uint32_t base = above_before + (ties_before < want ? ties_before : want), seen = ties_before;   // block-uniform
+    for (int64_t c0 = lo; c0 < hi; c0 += 4 * kTopThreads) {
+        const int64_t i = c0 + 4 * tid;
+        uint32_t k[4] = {};
+        bool live[4] = {};
+        if (i < hi) topk_keys(s, i, hi, k, live);
+        uint32_t nup = 0, ntie = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            nup += live[j] && k[j] > thr;
+            ntie += live[j] && k[j] == thr;
+        }
+        uint32_t all;
+        const uint32_t ex = topk_scan(nup << 16 | ntie, warp_sums, all);
+        const uint32_t up_before = ex >> 16, tie_before = ex & 0xffffu;
+        const uint32_t budget = want > seen ? want - seen : 0u;
+        uint32_t at = base + up_before + (tie_before < budget ? tie_before : budget), t = seen + tie_before;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bool tie = live[j] && k[j] == thr;
+            if ((live[j] && k[j] > thr) || (tie && t < want)) out[at++] = (int32_t) (i + j);
+            t += tie;
+        }
+        const uint32_t all_tie = all & 0xffffu;
+        base += (all >> 16) + (all_tie < budget ? all_tie : budget);
+        seen += all_tie;
+    }
+}
+
+// grid (ctas, rows), a cluster of `ctas` CTAs a row
 __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                const int32_t* __restrict__ pos, int top_k,
                                                                int32_t* __restrict__ sel) {
-    const int r = blockIdx.x;
+    const int r = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1;
-    if (n <= top_k) return;
-    const float* s = scores + (size_t) r * ld;
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t prefix, want_s;
-    __shared__ int warp_cnt[kTopThreads / 32];
-    __shared__ int base;
-    uint32_t pre = 0, mask = 0;
-    uint32_t want = (uint32_t) top_k;   // keys still to take at or below the prefix
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += kTopThreads) hist[i] = 0;
-        __syncthreads();
-        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
-            const uint32_t k = order_key(s[i]);
-            if ((k & mask) == pre) atomicAdd(&hist[(k >> shift) & 255u], 1u);
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t acc = 0;
-            int d = 255;
-            for (; d > 0; --d) {
-                if (acc + hist[d] >= want) break;
-                acc += hist[d];
-            }
-            prefix = pre | ((uint32_t) d << shift);
-            want_s = want - acc;
-        }
-        __syncthreads();
-        pre = prefix;
-        want = want_s;
-        mask |= 255u << shift;
-        __syncthreads();
-    }
-    // pre: the threshold key; want: the ties to take (the lowest positions first)
-    const uint32_t thr = pre;
-    if (threadIdx.x == 0) base = 0;
-    __syncthreads();
-    int ties_taken = 0;   // block-uniform
-    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
-        const int64_t i = c0 + threadIdx.x;
-        const uint32_t k = i < n ? order_key(s[i]) : 0u;
-        const bool above = i < n && k > thr, tie = i < n && k == thr;
-        // the ties before this one in the chunk
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
-        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-        __shared__ int wt[kTopThreads / 32];
-        if (lane == 0) wt[w] = __popc(tb);
-        __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before_t += wt[j];
-            all_t += wt[j];
-        }
-        const unsigned lt = (1u << lane) - 1u;
-        const int my_t = ties_taken + before_t + __popc(tb & lt);
-        const bool take = above || (tie && my_t < (int) want);
-        const unsigned kb = __ballot_sync(0xffffffffu, take);
-        __syncthreads();
-        if (lane == 0) warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before += warp_cnt[j];
-            total += warp_cnt[j];
-        }
-        if (take) sel[(size_t) r * top_k + base + before + __popc(kb & lt)] = (int32_t) i;
-        ties_taken += all_t;
-        __syncthreads();
-        if (threadIdx.x == 0) base += total;
-        __syncthreads();
-    }
+    if (n <= top_k) return;   // the whole cluster
+    topk_row(scores + (size_t) r * ld, n, top_k, sel + (size_t) r * top_k, (int) blockIdx.x, (int) gridDim.x);
 }
 
 // grid (chunk, row): the chunk's kAttnChunk keys of the row in tiles of kAttnKeys on the BF16 tensor cores, online
@@ -569,7 +736,8 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
-    const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+    const int64_t span = (int64_t) kScoreKeys * kScoreTiles;
+    const dim3 grid((unsigned) ((max_keys + span - 1) / span), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
     idx_scores_kernel<<<grid, kScoreWarps * 32, 0, (cudaStream_t) stream>>>(qf, qw, pos, rows, top_k, c.idx, scores, ld);
     check("idx_scores");
 }
@@ -577,7 +745,21 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
-    idx_topk_kernel<<<rows, kTopThreads, 0, (cudaStream_t) stream>>>(scores, ld, pos, top_k, sel);
+    // CTAs a row by the pass's key count: a short row's segment would be all overhead
+    const int ctas = (int) std::clamp<int64_t>((max_keys + kTopKeysPerCta - 1) / kTopKeysPerCta, 1, kTopMaxCta);
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned) ctas, (unsigned) rows);
+    cfg.blockDim = dim3(kTopThreads);
+    cfg.stream = (cudaStream_t) stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = (unsigned) ctas;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    if (const cudaError_t e = cudaLaunchKernelEx(&cfg, idx_topk_kernel, scores, ld, pos, top_k, sel); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 idx_topk: ") + cudaGetErrorString(e));
     check("idx_topk");
 }
 
