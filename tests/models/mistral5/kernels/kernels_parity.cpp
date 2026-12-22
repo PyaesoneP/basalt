@@ -71,6 +71,7 @@ double rel_err(const std::vector<float>& got, const std::vector<double>& ref, do
 float bf16_round(float x) {
     uint32_t u;
     std::memcpy(&u, &x, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return x;   // a NaN stays a NaN
     u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
     std::memcpy(&x, &u, 4);
     return x;

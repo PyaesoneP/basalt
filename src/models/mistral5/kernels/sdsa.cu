@@ -90,9 +90,10 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {   // round to nearest even
+        for (int i = 0; i < 4; ++i) {   // round to nearest even (a NaN stays a quiet NaN)
             const uint32_t u = __float_as_uint(x[i]);
-            b[lane + 32 * i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            b[lane + 32 * i] = (u & 0x7fffffffu) > 0x7f800000u ? (uint16_t) ((u >> 16) | 0x40u)
+                                                                : (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
         }
         return;
     }
