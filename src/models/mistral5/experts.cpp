@@ -44,16 +44,21 @@ struct Experts::Impl {
     core::FileExpertSource src;
     std::unique_ptr<cpu::ExpertPool> pool;
     int n_layers = 0, n_expert = 0, k = 0, width = 0;
-    bool off = true;
+    // the layers windows run: the model's (fwd_layers) and the MTP block's after them while it drafts; the pack's MTP
+    // layer is not live without the drafter
+    int fwd_layers = 0, live_layers = 0;
+    bool off = true;   // some live layer's expert is off the card (place)
     // placement, written between windows: the device tables and their pinned staging
     unsigned long long* d_tab = nullptr;
     unsigned long long* h_tab = nullptr;
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     bool tables = false;
-    // the windows' choices: device [layer][kMoePairs] and pinned host; the rows of the window whose log is pending
+    // the windows' choices: device [layer][kMoePairs] and pinned host (the MTP layer's holds draft step j's at row j);
+    // the model's rows and the draft steps of the pending log, and its read-back's event
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
-    int log_rows = 0;
+    int log_rows = 0, log_drafts = 0;
+    cudaEvent_t log_ev = nullptr;
     // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
     MoeBell* bell = nullptr;
     MoeBell* bell_dev = nullptr;
@@ -143,6 +148,7 @@ struct Experts::Impl {
         if (st_join) cudaEventDestroy(st_join);
         if (fill_st) cudaStreamSynchronize(fill_st), cudaStreamDestroy(fill_st);
         if (fill_ev) cudaEventDestroy(fill_ev);
+        if (log_ev) cudaEventDestroy(log_ev);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
         if (d_log) cudaFree(d_log);
@@ -355,14 +361,17 @@ struct Experts::Impl {
         return true;
     }
 
-    // The placement into the tables: res's slots, the loan's left out.
+    // The placement into the tables: res's slots, the loan's left out; `off` when a live layer's expert is not there.
     bool place(cudaStream_t stream, std::string& err) {
-        const size_t n = (size_t) n_layers * n_expert;
+        const size_t n = (size_t) n_layers * n_expert, live = (size_t) live_layers * n_expert;
+        bool some_off = false;
         for (size_t i = 0; i < n; ++i) {
             const int32_t s = res.empty() ? -1 : res[i];
             on_card[i] = s >= 0;
             h_tab[i] = s >= 0 ? (unsigned long long) cache.device_slot(s) : 0ull;
+            some_off = some_off || (i < live && s < 0);
         }
+        off = some_off;
         tables = true;
         if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
                                                    cudaMemcpyHostToDevice, stream);
@@ -419,9 +428,13 @@ struct Experts::Impl {
     // experts routed take the free slots of their layer (kAdmitPerWindow a window), read while the window runs.
     bool learn(cudaStream_t stream, std::string& err) {
         if (!land(err)) return false;
+        if ((log_rows > 0 || log_drafts > 0) && cudaEventSynchronize(log_ev) != cudaSuccess) {
+            err = "mistral5: the choice log's read-back failed";
+            return false;
+        }
         std::vector<Fill> admit;
-        const int n = log_rows * k;
-        for (int l = 0; l < n_layers && n > 0; ++l) {
+        for (int l = 0; l < live_layers; ++l) {
+            const int n = (l < fwd_layers ? log_rows : log_drafts) * k;
             const int32_t* ids = h_log + (size_t) l * kMoePairs;
             for (int p = 0; p < n; ++p) {
                 const int e = ids[p];
@@ -438,7 +451,7 @@ struct Experts::Impl {
                 if (s != core::kNotResident) admit.push_back({(int32_t) l, (int32_t) e, s});
             }
         }
-        log_rows = 0;
+        log_rows = log_drafts = 0;
         if (!place(stream, err)) return false;
         if (!admit.empty()) {
             filling = admit;
@@ -484,6 +497,8 @@ std::unique_ptr<Experts> Experts::make(const Mistral5Model& m, float* rows, std:
     std::unique_ptr<Experts> out(new Experts());
     Impl& p = *out->impl_;
     p.n_layers = n_layers;
+    p.fwd_layers = g.n_moe;
+    p.live_layers = std::min(n_layers, g.n_moe + (m.mtp() ? 1 : 0));
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_latent;
@@ -512,7 +527,8 @@ std::unique_ptr<Experts> Experts::make(const Mistral5Model& m, float* rows, std:
         cudaHostAlloc((void**) &p.ids_m, (size_t) kMoePairs * sizeof(int32_t), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.ids_dev, p.ids_m, 0) != cudaSuccess || !(p.out_m = rows) ||
         cudaHostGetDevicePointer((void**) &p.out_dev, p.out_m, 0) != cudaSuccess ||
-        cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess) {
+        cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess ||
+        cudaEventCreateWithFlags(&p.log_ev, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
         err = "mistral5: cannot set up the experts' tables and hand-off";
         return nullptr;
@@ -601,7 +617,7 @@ bool Experts::open_card(uint64_t room, std::string& err) {
     }
     int64_t slots = (int64_t) ((room - stage_bytes) / stride);
     if (p.want_slots > 0) slots = std::min<int64_t>(slots, p.want_slots);   // --expert-cache N
-    slots = std::min<int64_t>(slots, (int64_t) p.n_layers * p.n_expert);
+    slots = std::min<int64_t>(slots, (int64_t) p.live_layers * p.n_expert);
     if (slots <= 0) {
         if (p.stage_buf) cudaFree(p.stage_buf), p.stage_buf = nullptr;
         basalt::log::warn("basalt mistral5", "no room on the card for a VRAM expert tier: every expert on the CPU");
@@ -618,6 +634,7 @@ bool Experts::open_card(uint64_t room, std::string& err) {
     if (!p.profile.empty()) {
         for (const auto& [l, e] : p.profile) {
             if ((int64_t) list.size() >= slots) break;
+            if (l >= p.live_layers) continue;   // the MTP layer without the drafter
             const int32_t s = p.cache.admit(l, e);
             if (s == core::kNotResident) break;
             list.push_back({l, e, s});
@@ -697,7 +714,7 @@ bool Experts::open_card(uint64_t room, std::string& err) {
     }
     basalt::log::info("basalt mistral5", "VRAM expert tier: %lld slots (%.2f GiB, %.1f%% of the experts), %s; the last %d "
                       "lent to long prompts", (long long) slots, (double) slots * stride / 1073741824.0,
-                      100.0 * slots / ((double) p.n_layers * p.n_expert),
+                      100.0 * slots / ((double) p.live_layers * p.n_expert),
                       list.empty() ? "filled as the windows route (no profile)"
                                    : ("filled from the profile in " + std::to_string((int) (s * 1000)) + " ms").c_str(),
                       p.lend_from >= 0 ? p.n_expert : 0);
@@ -805,8 +822,12 @@ bool Experts::begin_window(cudaStream_t stream, std::string& err) {
 void Experts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_ring(ids, rows, p.k, live_tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kMoePairs, ids, (size_t) rows * p.k * sizeof(int32_t),
-                                               cudaMemcpyDeviceToDevice, stream);
+}
+
+void Experts::log(int l, int at, int rows, const int32_t* ids, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kMoePairs + (size_t) at * p.k, ids,
+                                               (size_t) rows * p.k * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
 }
@@ -816,13 +837,17 @@ void Experts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_
     moe_merge(ids, rows, p.k, live_tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
-void Experts::end_window(int rows, cudaStream_t stream) {
+void Experts::end_window(int rows, int drafts, cudaStream_t stream) {
     Impl& p = *impl_;
     p.log_rows = rows;
-    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t),
-                                               cudaMemcpyDeviceToHost, stream);
-        ce != cudaSuccess)
+    p.log_drafts = p.live_layers > p.fwd_layers ? drafts : 0;
+    cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.live_layers * kMoePairs * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaEventRecord(p.log_ev, stream);
+    if (ce != cudaSuccess) {
+        p.log_rows = p.log_drafts = 0;
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+    }
 }
 
 bool Experts::failed(std::string& err) const {

@@ -81,7 +81,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t keys = keys_of(pos0 + rows - 1);
     bool ok = true;
     try {
-        const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+        const uint64_t key =
+            ((uint64_t) ex->off_card() << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
         auto it = graphs_.find(key);
         if (has_picture(pos0, rows)) {   // a picture's rows: run direct, the embedding overlaid
             embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
@@ -106,7 +107,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         err = e.what();
         ok = false;
     }
-    ex->end_window(rows, stream_);
+    ex->end_window(rows, drafted_, stream_);
+    drafted_ = 0;
     win_pos_ = pos0;
     win_rows_ = rows;
     win_tok_.assign(tokens, tokens + rows);
@@ -247,12 +249,13 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows)
         if (ex.staged()) ex.stage_plan(mw.layer, w.ids, rows, stream_);
         ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
     }
+    ex.log(mw.layer, log_at_, rows, w.ids, stream_);   // after the ring: the pool starts first
     if (ex.card_slots() > 0) card_experts(w, mw, rows);
 }
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (rows > 1 && rows <= kRows && m_.experts()->staged()) {
+    if (rows > 1 && rows <= kRows && m_.experts()->staged() && m_.experts()->off_card()) {
         m_.experts()->stage_join(stream_);   // the copies have landed (they ran beside the card's pairs, the mixer and the shared expert)
         staged_experts(w, mw, rows);
     }

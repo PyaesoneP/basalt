@@ -64,18 +64,25 @@ bool Session::draft_step(int j, std::string& err) {
                          ds_.lp_scr, stream_);
     }
     };
+    const int key = j | (int) m_.experts()->off_card() << 8;
+    struct LogRow {
+        int& at;
+        ~LogRow() { at = 0; }
+    } row{log_at_};
+    log_at_ = j;   // the step's choices take row j of the MTP layer's log
+    drafted_ = std::max(drafted_, j + 1);
     try {
-        auto it = ds_.graphs.find(j);
+        auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return false;
-        } else if (ds_.direct.insert(j).second) {
+        } else if (ds_.direct.insert(key).second) {
             body();
         } else {
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return false;
             body();
             if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return false;
-            ds_.graphs.emplace(j, std::move(gr));
+            ds_.graphs.emplace(key, std::move(gr));
         }
     } catch (const std::exception& e) {
         err = e.what();

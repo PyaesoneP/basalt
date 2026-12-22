@@ -44,7 +44,8 @@ public:
     /// `rows`: mapped host rows [kMoePairs][n_latent] the host's pairs land in.
     static std::unique_ptr<Experts> make(const Mistral5Model& m, float* rows, std::string& err);
 
-    /// Some expert is (or may be) off the card: windows hand those pairs off.
+    /// Some expert of a layer the windows run is off the card: windows hand those pairs off. It changes only in
+    /// begin_window, lend and give_back, and a captured window's graph holds the hand-off or not, so graphs key on it.
     bool off_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
@@ -88,12 +89,16 @@ public:
     /// moved. The doorbell's thread spins from here.
     bool begin_window(cudaStream_t stream, std::string& err);
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
-    /// rows); and the window's choices into the log.
+    /// rows).
     void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    /// After layer l's router, in every window: its choices into layer l's log from row `at` (a draft step's row in the
+    /// MTP layer's; 0 for the model's layers), what begin_window counts.
+    void log(int l, int at, int rows, const int32_t* ids, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot).
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
-    /// At the window's end (before its sync): the choices' log to the host, for the next begin_window.
-    void end_window(int rows, cudaStream_t stream);
+    /// At the window's end (before its sync): the choices' log to the host, for the next begin_window: the model's layers'
+    /// `rows` rows and the MTP layer's first `drafts` rows (the draft steps logged since the last window).
+    void end_window(int rows, int drafts, cudaStream_t stream);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

@@ -75,7 +75,7 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
-    std::map<int, core::CapturedGraph> graphs;   // by step
+    std::map<int, core::CapturedGraph> graphs;   // by step and off_card (step | off_card << 8)
     std::set<int> direct;                         // steps run once outside a graph
     int pending = 0;   // the drafts asked for
     int done = 0;      // the steps launched
@@ -193,7 +193,7 @@ private:
     size_t gs_floats_ = 0;
     // a dense MXFP8 product's row bounds {0, r} and 128-row block bounds {0, ceil(r / 128)}, by rows r (0..kRows)
     int32_t *dense_bounds_ = nullptr, *dense_blk_ = nullptr;
-    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
+    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: off_card, keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
@@ -204,6 +204,8 @@ private:
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
     Drafts ds_;
+    int log_at_ = 0;                         // the row a window's choices take in its layers' logs (a draft step's: j)
+    int drafted_ = 0;                        // draft steps logged since the last window
     std::unique_ptr<PromptPath> prompt_;     // null: prompts read in windows
     const std::vector<const float*>* pictures_ = nullptr;
     // the read's stops and their running states (pinned, laid out as running_state's regions); `at` -1: none held
