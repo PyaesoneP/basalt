@@ -422,11 +422,12 @@ class Mistral5(Dialect):
         return {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(level, level)
 
     def format_kwargs(self, response_format):
-        """The settings' json_schema, as the release's settings builder writes it: a json_schema format's schema as
-        given, json_object as any object or array; plain text names none."""
+        """The settings' json_schema: a json_schema format's schema as given, json_object as any object (the release's
+        settings builder also allows an array, but the grammar holds json_object to an object, and the prompt names
+        what it holds); plain text names none."""
         kind = (response_format or {}).get("type")
         if kind == "json_object":
-            return {"json_schema": {"anyOf": [{"type": "object"}, {"type": "array"}]}}
+            return {"json_schema": {"type": "object"}}
         if kind == "json_schema":
             return {"json_schema": response_format["json_schema"]["schema"]}
         return {}

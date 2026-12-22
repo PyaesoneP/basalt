@@ -99,6 +99,7 @@ class RenderTests(unittest.TestCase):
         schema = {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "integer"}}}
         self.assertEqual(d.format_kwargs({"type": "json_schema", "json_schema": {"name": "p", "schema": schema}}),
                          {"json_schema": schema})
+        self.assertEqual(d.format_kwargs({"type": "json_object"}), {"json_schema": {"type": "object"}})   # as the grammar holds it
         self.assertEqual(d.format_kwargs({"type": "text"}), {})
         self.assertEqual(d.format_kwargs(None), {})
         out = Mistral5Template().render([{"role": "user", "content": "x"}], json_schema=schema)
