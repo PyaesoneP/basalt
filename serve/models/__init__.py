@@ -28,6 +28,10 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs that state a JSON response format in the prompt ({}: the template does not)."""
+        return {}
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):

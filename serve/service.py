@@ -1048,13 +1048,18 @@ class Service:
                          **self.vram_state()),
             "machine": machine_view(tel, time.time())}
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
-        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
-        (same prefix, cache kept) and follows as a short system turn right before it."""
+    def render_kwargs(self, kwargs) -> dict:
+        """The request's template kwargs as the template takes them: `minimal` as thinking off where the template has
+        no such level, the effort as the dialect names it, the dialect's own switches."""
         kwargs = self.minimal_off(kwargs)
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
-        kwargs = self.dialect.template_kwargs(kwargs)
+        return self.dialect.template_kwargs(kwargs)
+
+    def render_prompt(self, messages, tools, kwargs) -> str:
+        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
+        (same prefix, cache kept) and follows as a short system turn right before it."""
+        kwargs = self.render_kwargs(kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -1070,7 +1075,12 @@ class Service:
 
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
-        and control-token text inside messages are text; only the template's own are special."""
+        and control-token text inside messages are text; only the template's own are special. A template that writes
+        the spans itself (`render_spans`: text, spans, cuts) hands them back; the others' are found by marking."""
+        spans = getattr(self.template, "render_spans", None)
+        if spans is not None and not self.dialect.effort_turn:
+            prompt, plain, _ = spans(messages, tools=tools, **self.render_kwargs(kwargs))
+            return prompt, plain
         marked, marked_tools, changed = self.dialect.mark_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:

@@ -27,6 +27,9 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | `--vision` | the in-engine image encoder (the server's `vision: dynamic`) |
 
 Reasoning effort is `low`, `high` or `max`, in the release's instruct format; tools use `[TOOL_CALLS]NAME[ARGS]{...}`.
+Prompts render as the release's v15 instruct tokenizer writes them: consecutive user or assistant messages join into one
+turn, a JSON response format's schema goes into the model settings, and control-token text inside a message stays text.
+Pictures go in user turns and tool results; one in an assistant turn is refused, as the release refuses it.
 
 ### Long contexts
 
