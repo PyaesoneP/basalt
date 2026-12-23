@@ -427,12 +427,15 @@ class CheckpointDense:
             if self.exl3 and rule[1] == "MAT":
                 raise S.ConvertError(f"{k} is {dt}; an EXL3 checkpoint stores its projections as EXL3")
             if self.exl3:
-                # lossless: every float tensor keeps its stored dtype and bytes; the RMSNorm's +1 and the -exp of A
-                # are the engine's (applied at load), the value-head order is a row move
+                # lossless: every float tensor keeps its stored dtype; a 16-bit one keeps its bytes too and the
+                # RMSNorm's +1 and the -exp of A are the engine's (applied at load), while an F32 one gets them here,
+                # as every pack's F32 vectors do (the same arithmetic, rounded once to F32); the value-head order is a
+                # row move
                 if dt not in ("BF16", "F16", "F32"):
                     raise S.ConvertError(f"{k} is {dt}; an EXL3 checkpoint's other tensors are BF16, F16 or F32")
                 qsrc, how = None, dt.lower()
-                ty, transform = dt, {"norm": "id", "negexp": "heads"}.get(rule[2], rule[2])
+                ty = dt
+                transform = rule[2] if dt == "F32" else {"norm": "id", "negexp": "heads"}.get(rule[2], rule[2])
             else:
                 qsrc, how = self._source(k, dt, shape, f32=rule[1] == "F32", mat=rule[1] == "MAT")
                 ty, transform = rule[1], rule[2]

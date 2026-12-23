@@ -66,6 +66,11 @@ def _plain(w: GGUFWriter, ck, src: str, dst: str, want: tuple[str, ...] = ("F16"
 
 def _exl3(w: GGUFWriter, ck, src: str, dst: str) -> X.Linear:
     lin = X.Linear(ck, src)
+    # the engine rebuilds each projection as FP16 rows in 128-wide tiles (load/vision.cpp), so a side off the tiles
+    # (an unpadded MLP of 4304, a projector output that is not a 128-multiple) is refused here, not at its start
+    if lin.k % 128 or lin.n % 128:
+        raise S.ConvertError(f"{src}: {lin.k} x {lin.n}; the sides of a vision projection must be multiples of 128 "
+                             "(the engine rebuilds it in 128-wide tiles)")
     w.add_raw(dst + ".weight", [lin.k, lin.n], X.type_name(lin.k2), ck.raw(lin.trellis_name).tobytes())
     w.add_raw(dst + ".exl3_suh", [lin.k], "F16", ck.raw(src + ".suh").tobytes())
     w.add_raw(dst + ".exl3_svh", [lin.n], "F16", ck.raw(src + ".svh").tobytes())
@@ -97,7 +102,7 @@ def write(ck, out: Path, name: str) -> None:
             lin = _exl3(w, ck, b + src, f"v.blk.{l}.{dst}")
             shape[dst] = (lin.k, lin.n)
         # the MLP width may be padded past F (to 4352 = 34 x 128): the padding rows of fc1 have svh and bias 0, so the
-        # encoder drops them exactly; it checks that
+        # encoder drops them exactly; it checks that (each side is a 128-multiple: _exl3)
         pf = shape["ffn_up"][1]
         want = {"attn_q": (E, E), "attn_k": (E, E), "attn_v": (E, E), "attn_out": (E, E), "ffn_up": (E, pf), "ffn_down": (pf, E)}
         if pf < F or shape != want:

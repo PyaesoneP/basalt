@@ -58,7 +58,7 @@ def plain(t, name, dtype, shape):
     t[name] = (dtype, list(shape), raw)
 
 
-def checkpoint_tensors(second_shard_layers):
+def checkpoint_tensors(second_shard_layers, vision_ff=None):
     """(first shard, second shard): the model's tensors, and the routed experts of `second_shard_layers` in the second."""
     first, second = {}, {}
     plain(first, L + "embed_tokens.weight", "BF16", (V, H))
@@ -95,7 +95,7 @@ def checkpoint_tensors(second_shard_layers):
             exl3(first, p + "self_attn.o_proj", 128, H, 10)
             exl3(first, p + "self_attn.indexer.index_qk_proj", H, QK_ROWS + 128, 10)
             plain(first, p + "self_attn.q_norm.weight", "BF16", (64,))
-            plain(first, p + "self_attn.k_norm.weight", "BF16", (64,))
+            plain(first, p + "self_attn.k_norm.weight", "F32", (64,))    # one F32 vector among the 16-bit ones
             plain(first, p + "self_attn.indexer.q_layernorm.weight", "BF16", (128,))
             plain(first, p + "self_attn.indexer.k_layernorm.weight", "BF16", (128,))
         if l == PLE_LAYER:
@@ -110,21 +110,21 @@ def checkpoint_tensors(second_shard_layers):
             for proj, (k, n) in (("down_proj", (FF, H)), ("gate_proj", (H, FF)), ("up_proj", (H, FF))):
                 exl3(target, f"{p}mlp.experts.{e}.{proj}", k, n, 10)
     mtp_tensors(first)
-    vision_tensors(first)
+    vision_tensors(first, vision_ff or VF)
     return first, second
 
 
 VE, VF, VD = 128, 256, 2   # the vision tower's width, MLP width and depth
 
 
-def vision_tensors(t):
+def vision_tensors(t, vf=VF):
     """The vision tower as turboderp stores it: EXL3 projections (K 6) with F16 biases, F16 norms and patch embedding,
     BF16 position table, and the fused BF16 qkv copy exllamav3 does not run."""
     v = "model.visual."
     for l in range(VD):
         b = f"{v}blocks.{l}."
         for stem, (k, n) in (("attn.q_proj", (VE, VE)), ("attn.k_proj", (VE, VE)), ("attn.v_proj", (VE, VE)),
-                             ("attn.proj", (VE, VE)), ("mlp.linear_fc1", (VE, VF)), ("mlp.linear_fc2", (VF, VE))):
+                             ("attn.proj", (VE, VE)), ("mlp.linear_fc1", (VE, vf)), ("mlp.linear_fc2", (vf, VE))):
             exl3(t, b + stem, k, n, 12)
             plain(t, b + stem + ".bias", "F16", (n,))
         plain(t, b + "attn.qkv.weight", "BF16", (3 * VE, VE))
@@ -228,10 +228,11 @@ def sparse_ngram(path, rows=320001536, K=6, shards=0, meta=None):
     return Path(path)
 
 
-def build_checkpoint(d: Path) -> Path:
-    """A synthetic EXL3 Flash-Next checkpoint in `d` (without its n-gram table)."""
+def build_checkpoint(d: Path, vision_ff=VF, vision_pad=16) -> Path:
+    """A synthetic EXL3 Flash-Next checkpoint in `d` (without its n-gram table): its vision MLP stored `vision_ff` wide,
+    `vision_pad` of that padding."""
     d.mkdir(parents=True, exist_ok=True)
-    first, second = checkpoint_tensors(second_shard_layers=[PLE_LAYER])
+    first, second = checkpoint_tensors(second_shard_layers=[PLE_LAYER], vision_ff=vision_ff)
     write_safetensors(d / "model-00001-of-00002.safetensors", first)
     write_safetensors(d / "model-00002-of-00002.safetensors", second)
     tc = {"model_type": "qwen4_exp_text", "num_hidden_layers": NL, "hidden_size": H, "num_experts": NE,
@@ -246,7 +247,7 @@ def build_checkpoint(d: Path) -> Path:
           "indexer_budget": 512, "indexer_compress_ratio": 4, "ple_conv_kernel_size": 4, "eos_token_id": 1,
           "ngram_size": 3, "heads_per_ngram": 8, "bos_token_id": 0}
     # the stored MLP is wider than the config's, as turboderp pads it
-    vc = {"hidden_size": VE, "intermediate_size": VF - 16, "depth": VD, "num_heads": 2, "patch_size": 16,
+    vc = {"hidden_size": VE, "intermediate_size": vision_ff - vision_pad, "depth": VD, "num_heads": 2, "patch_size": 16,
           "temporal_patch_size": 2, "spatial_merge_size": 2, "out_hidden_size": H, "hidden_act": "gelu_pytorch_tanh"}
     (d / "preprocessor_config.json").write_text(json.dumps({"image_mean": [0.5] * 3, "image_std": [0.5] * 3}))
     config = {"model_type": "qwen4_exp", "text_config": tc, "vision_config": vc, "image_token_id": 9,
@@ -329,6 +330,14 @@ class ValuesTest(CheckpointFixture):
             self.assertEqual(d.tensors[name].type_name, "BF16", name)
             self.assertEqual(d.bytes(name).tobytes(), self.ck.raw(L + src).tobytes(), name)
         self.assertEqual(d.records, {})
+
+    def test_an_f32_norm_gets_its_plus_one_here(self):
+        # the engine widens only 16-bit vectors; an F32 one is final in the pack, as every pack's F32 vectors are
+        d = self.dense()
+        t = d.tensors["blk.1.attn_k_norm.weight"]
+        self.assertEqual((t.type_name, t.how), ("F32", "norm"))
+        want = (self.ck.raw(L + "layers.1.self_attn.k_norm.weight").view("<f4") + np.float32(1)).astype("<f4")
+        self.assertEqual(d.bytes("blk.1.attn_k_norm.weight").tobytes(), want.tobytes())
 
     def test_norms_and_a_are_left_to_the_engine(self):
         d = self.dense()
@@ -650,6 +659,14 @@ class BuildTest(CheckpointFixture):
         self.assertEqual(data("v.patch_embd.weight"), np.ascontiguousarray(pw[:, :, 0]).tobytes())
         self.assertEqual(data("v.patch_embd.weight.1"), np.ascontiguousarray(pw[:, :, 1]).tobytes())
         self.assertEqual(self.meta["vision"]["projector"], "qwen3vl_merger")
+
+    def test_an_mlp_width_off_the_128_tiles_is_refused(self):
+        # an unpadded MLP (4304 wide in Flash-Next) cannot be rebuilt by the engine, so the pack is not written
+        import checkpoint_exl3_vision as XV
+        with tempfile.TemporaryDirectory() as tmp:
+            ck = C.Checkpoint(build_checkpoint(Path(tmp) / "unpadded", vision_ff=VF - 48, vision_pad=0))
+            with self.assertRaisesRegex(S.ConvertError, "multiples of 128"):
+                XV.write(ck, Path(tmp) / "mmproj.gguf", "x")
 
     def test_with_sections_from_an_exl3_checkpoint_is_refused(self):
         argv = sys.argv

@@ -197,12 +197,10 @@ int weights(Context& context) {
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);
     }
-    // a pack that keeps the checkpoint's 16-bit vectors, as its hc_attn_norm shows (BF16, or an EXL3 checkpoint's F16,
-    // whose other vectors mix BF16 and F16): those the readers take as F32 are widened once on the device (exact)
-    if (const basalt::core::WeightRef* hn = wt.find("blk.0.hc_attn_norm.weight");
-        hn != nullptr && basalt::core::is_w16(*hn) && !widen_pack_vectors(pack_files, wt, err)) {
-        return fatal_start_error(err);
-    }
+    // the 16-bit vectors a pack keeps as the checkpoint stores them (BF16, or an EXL3 checkpoint's F16, mixed with BF16
+    // and F32 rows): those the readers take as F32 are widened once on the device (exact), each by its own row's kind.
+    // A pack's F32 vectors are final, and a pack without 16-bit vectors has nothing to widen.
+    if (!widen_pack_vectors(pack_files, wt, err)) return fatal_start_error(err);
     basalt::log::info("basalt generate", "%llu MiB of weights from %s laid out in %.1f s (%zu tensors "
                          "skipped: served from the source tensors)",
                  (unsigned long long) (pool_bytes >> 20), o.model.c_str(), load_s(), skip.size());

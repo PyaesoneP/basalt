@@ -245,8 +245,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         norm_rope(v_.qcur_, wqn, (int) (n * NH), (int) HD, v_.pos_);
         if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_, IQ * ID,
-                                  N, IQ * ID, n, cs);
+        idx_proj(wiq, v_.qidx_, IQ * ID, true, cs);
         norm_rope(v_.qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
     } else {
     for (int t = 0; t < T; ++t) {
@@ -259,11 +258,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         norm_rope(qc, wqn, (int) NH, (int) HD, v_.pos_ + t * NH);
         if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
     }
-    for (int t = 0; t < T; ++t) {
-        float* qx = v_.qidx_ + t * IQ * ID;
-        bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, w16_format(*wiq), qx, (int) N, (int) (IQ * ID), cs);
-        norm_rope(qx, wiqn, (int) IQ, (int) ID, v_.pos_ + t * NH);
-    }
+    idx_proj(wiq, v_.qidx_, IQ * ID, false, cs);
+    for (int t = 0; t < T; ++t) norm_rope(v_.qidx_ + t * IQ * ID, wiqn, (int) IQ, (int) ID, v_.pos_ + t * NH);
     }
     }
     stamp(l, 10);
