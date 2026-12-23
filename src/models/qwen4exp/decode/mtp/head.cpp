@@ -94,7 +94,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
     dtype_ = head->type();
-    if (draft_requant(head->type()))   // a trellis or BF16 rows: the subset is requantized into Q8_0 rows
+    // a trellis or BF16 rows: the draft vocabulary's subset is requantized into Q8_0 rows.  An EXL3 head without a draft
+    // vocabulary (an EXL3 pack made from the checkpoint alone) drafts over the whole main head instead, as other heads
+    // without one do: native_mmvq reads the trellis, and it adds no VRAM
+    const bool vocab = !draft_vocab_.empty() && draft_vocab_.exists();
+    if (draft_requant(head->type()) && (vocab || !basalt::kernels::exl3n::is_type(head->type())))
         return bind_requant(head, err);
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
