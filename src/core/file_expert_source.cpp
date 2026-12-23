@@ -232,7 +232,7 @@ bool FileExpertSource::layer_blobs_start(int64_t layer, const int32_t* experts, 
             pending[i] = true;
             file_read_bytes_.fetch_add(map_.layer_blob_bytes()[(size_t) layer], std::memory_order_relaxed);
         } else if (fill) {
-            for (const FilePiece& x : p) batch.push_back({x, s->data, i});
+            for (const FilePiece& x : p) batch.push_back({x, s->data, i, false, 0, 0, {}});
             role_readers_->left_of[(size_t) i] = 3;
             pending[i] = true;
             file_read_bytes_.fetch_add(map_.layer_blob_bytes()[(size_t) layer], std::memory_order_relaxed);
