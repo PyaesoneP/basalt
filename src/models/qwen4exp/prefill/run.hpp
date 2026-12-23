@@ -128,7 +128,9 @@ struct Prefill::Run::Chunk {
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    // (a layer-major group's short chunk streams them too: the group's other chunks have them in the ring)
+    const bool stream_all = m.ring > STAGE && m.src != nullptr &&
+                            (T >= stream_all_min() || (owner.lm_out_ != nullptr && !single_chunk));
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
