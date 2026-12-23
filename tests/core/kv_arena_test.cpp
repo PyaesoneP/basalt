@@ -3,6 +3,7 @@
 // which the card and the CPU both reach at the arena's address.  Needs a CUDA device with virtual memory management
 // (exits 77 without one).
 #include "basalt/core/kv_arena.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -142,6 +143,16 @@ int main() {
         h.set_extent_cells(kStep);
         uint8_t* const p = h.array(0);
         const size_t v0 = free_vram();
+        // more than the RAM budget: refused before anything is page-locked
+        bool known = false;
+        const uint64_t reserve = basalt::platform::ram_reserve();
+        basalt::platform::ram_budget(&known);
+        if (known) {
+            basalt::platform::set_ram_reserve(basalt::platform::ram_budget() + reserve);
+            std::string e;
+            if (h.map(3 * kStep, e) || e.empty() || h.cells() != 0) return fail("a map past the RAM budget is refused");
+            basalt::platform::set_ram_reserve(reserve);
+        }
         if (!h.map(3 * kStep, err) || h.cells() < 3 * kStep) return fail("map host", err);
         if (v0 - std::min(v0, free_vram()) > (8u << 20)) return fail("a host arena took VRAM");
         const uint64_t b2 = 2 * kStep * kRow, b3 = 3 * kStep * kRow;

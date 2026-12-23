@@ -1,6 +1,7 @@
 // src/core/kv_arena.cpp - the elastic KV pools.  Read the header first.
 #include "basalt/core/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -91,6 +92,15 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
+    if (where_ == vmm::Backing::Host) {   // asked first: short of RAM the OS ends a program sooner than the driver fails
+        bool known = false;
+        const uint64_t want = grow_bytes(cells), room = platform::ram_budget(&known);
+        if (known && want > room) {
+            err = std::to_string(want >> 20) + " MiB of page-locked RAM for the KV pools: " + std::to_string(room >> 20) +
+                  " MiB are free past the reserve (--ram-reserve-mib)";
+            return false;
+        }
+    }
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);

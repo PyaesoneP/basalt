@@ -51,7 +51,7 @@ public:
 
     /// Backs at least the first `cells` cells (whole pages, at most the context).  The new bytes are zeroed before
     /// this returns, so a fresh page reads as a page a fresh session zeroed.  On failure what was
-    /// mapped stays and `err` says why.
+    /// mapped stays and `err` says why; page-locked RAM past platform::ram_budget is refused before any is taken.
     bool map(int64_t cells, std::string& err);
     /// Gives back the backing past the first `cells` cells, as far as whole mappings allow (a mapping that also holds
     /// cells below `cells` stays).  Waits for the device first.
