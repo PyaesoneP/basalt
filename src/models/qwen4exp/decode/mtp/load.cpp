@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 
 namespace basalt::core {
 
@@ -39,6 +40,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     // ---- the index and the dense weights
     {
         if (!parse_index(files.index, tensors_, err)) return false;
+        // the routed experts' form (the index's `experts` row: an EXL3 checkpoint's layer), then the tensors alone
+        experts_form_ = expert_form(tensors_, g);
+        if (experts_form_.type < 0) { err = "mtp: the index's experts row names a form this engine does not read"; return false; }
+        std::erase_if(tensors_, [](const Tensor& t) { return t.name == "experts"; });
         if (files.dense.empty() || !files.dense.exists()) { err = "mtp: cannot read " + files.dense.path; return false; }
         const int dense_file = plan.file(files.dense.path);
         const uint64_t dense_in = files.dense.size();
@@ -97,9 +102,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the routed experts, one Q2_0 blob each
+    // ---- the routed experts, one Q2_0 blob each, or an EXL3 checkpoint's (the gate, up and down device blobs)
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        const uint64_t bytes = (uint64_t) g.n_expert * experts_form_.blob;
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
@@ -117,7 +122,20 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
-    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
+    for (const char* n : required)
+        if (!mat(n).w) { err = std::string("mtp: ") + n + " is missing (q8_0 or exl3)"; return false; }
+    // the EXL3 blobs by shape, for the prompt path's row dequantizers (exl3n::dequant_rows_any)
+    for (const Tensor& t : tensors_) {
+        const Mat m = mat(t.name.c_str());
+        if (!basalt::kernels::exl3n::is_type(m.type)) continue;
+        if (!basalt::kernels::exl3n::enabled()) { err = std::string("mtp: an EXL3 drafter, ") + basalt::kernels::exl3n::why_not(); return false; }
+        if (t.bytes != basalt::kernels::exl3n::blob_layout(m.type, t.cols, t.rows).bytes) {
+            err = "mtp: " + t.name + " is " + std::to_string(t.bytes) + " B, not an EXL3 blob of its shape";
+            return false;
+        }
+        basalt::kernels::exl3n::register_blob(m.w, m.type, (int) t.cols, (int) t.rows);
+        exl3_blobs_.push_back(m.w);
+    }
 
     // ---- the layer's own K/V (dense attention: no indexer state is read)
     const basalt::kernels::QsaShapes s = shapes_of(g);
@@ -262,6 +280,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         out_ids_ = b.take<int32_t>(T + 4);
         probs_ = b.take<float>(T + 4);
         dummy_inj_ = b.take<float>(HC);
+        if (experts_form_.type > 0) {   // EXL3 experts: their q8_1 rows, and exl3n::grouped's gate and up rows
+            exq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+            ex_scratch_ = b.take<float>(2 * (((T * K * (uint64_t) g.n_ff * 4 + 255) & ~255ull) / 4));
+        }
     };
     Bump count;
     carve(count);
@@ -305,6 +327,13 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         err = "mtp: prefetch stream";
         return false;
     }
+    // the EXL3 kernels' per-stream scratch, before any of these streams is captured
+    if (!exl3_blobs_.empty() || experts_form_.type > 0) try {
+        for (cudaStream_t s : {cs_, cs2_, cs3_}) basalt::kernels::exl3n::prepare(s);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
     {
         if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
@@ -312,7 +341,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 const std::string s(p);
                 // the copies of the matrices the blob still holds in bf16, from the model file's table
                 auto prepare = [&](const std::string& n, int rows, int cols) {
-                    const uint16_t* w = bf16(n.c_str());
+                    const uint16_t* w = w16(n.c_str());
                     if (w == nullptr || hc8_table_adopt("mtp." + n, w, rows, cols, plan) != nullptr) return true;
                     err = "mtp: no 8-bit copy of " + n;
                     return false;
@@ -327,10 +356,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
-                 (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
-                                   1048576.0 / files_s : 0.0);
+                 (double) vram_ / 1048576.0, (double) g.n_expert * (double) experts_form_.blob / 1048576.0,
+                 (double) dense_bytes_ / 1048576.0, files_s,
+                 files_s > 0 ? ((double) g.n_expert * (double) experts_form_.blob + (double) dense_bytes_) / 1048576.0 / files_s
+                             : 0.0);
     return true;
 }
 

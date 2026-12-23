@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         nsw.gate_type = 8; nsw.gate_data = lay[l].sg; nsw.up_type = 8; nsw.up_data = lay[l].su;
         nsw.down_type = 8; nsw.down_data = lay[l].sdn; nsw.q8_1 = sh_xq;
         K::PdlScope ps(false);
-        K::shared_expert_multi(T, mixed, nsw, lay[l].gate_inp, sh_gate, sh_up, sh_g, shared, N, FF, sh);
+        K::shared_expert_multi(T, mixed, nsw, lay[l].gate_inp, K::W16::Bf16, sh_gate, sh_up, sh_g, shared, N, FF, sh);
         if (flag) K::pk_moe_shared_done(sync, sh);
     };
     auto join_side = [&]() {

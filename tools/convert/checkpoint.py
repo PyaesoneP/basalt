@@ -426,8 +426,19 @@ class CheckpointDense:
                 continue
             if self.exl3 and rule[1] == "MAT":
                 raise S.ConvertError(f"{k} is {dt}; an EXL3 checkpoint stores its projections as EXL3")
-            qsrc, how = self._source(k, dt, shape, f32=rule[1] == "F32", mat=rule[1] == "MAT")
-            ty, transform = (X.FORM.get(name, rule[1]) if self.exl3 else rule[1]), rule[2]
+            if self.exl3:
+                # lossless: every float tensor keeps its stored dtype; a 16-bit one keeps its bytes too and the
+                # RMSNorm's +1 and the -exp of A are the engine's (applied at load), while an F32 one gets them here,
+                # as every pack's F32 vectors do (the same arithmetic, rounded once to F32); the value-head order is a
+                # row move
+                if dt not in ("BF16", "F16", "F32"):
+                    raise S.ConvertError(f"{k} is {dt}; an EXL3 checkpoint's other tensors are BF16, F16 or F32")
+                qsrc, how = None, dt.lower()
+                ty = dt
+                transform = rule[2] if dt == "F32" else {"norm": "id", "negexp": "heads"}.get(rule[2], rule[2])
+            else:
+                qsrc, how = self._source(k, dt, shape, f32=rule[1] == "F32", mat=rule[1] == "MAT")
+                ty, transform = rule[1], rule[2]
             if self.native_dtype and dt == "BF16" and ty in ("F32", "F16"):
                 ty = "BF16"
                 # the RMSNorm's +1 and the -exp of A are the engine's (applied at load); the value-head order stays
@@ -532,32 +543,36 @@ class CheckpointDense:
         self.tensors[name] = Tensor(name, ty, src, how, ne, rows, qsrc)
         self.sources[name] = source_how
 
-    def _exl3_linear(self, trellis: str, name: str, how: str) -> None:
+    def _exl3_linear(self, trellis: str, name: str, how: str, cols: tuple[int, int] | None = None) -> None:
         """An EXL3 linear: its trellis is the GGUF tensor (type EXL3_K, ne [k, n]), its suh and svh the `.exl3_suh` and
-        `.exl3_svh` tensors beside it.  A GDN projection's reordered axis moves whole 16-value tiles."""
-        if how not in ("id", "vrows", "zrows", "vcols"):
+        `.exl3_svh` tensors beside it.  A GDN projection's reordered axis moves whole 16-value tiles.  `cols` (with how
+        "split"): the output columns [c0, c1) alone, both multiples of the 128-value Hadamard block, so the part is an
+        EXL3 matrix of its own with the same trellis tiles and svh values."""
+        if how not in ("id", "vrows", "zrows", "vcols", "split") or (how == "split") != (cols is not None):
             raise S.ConvertError(f"{trellis}: the {how} transform does not apply to an EXL3 matrix")
         lin = X.Linear(self.ck, trellis[:-len(".trellis")])
-        self._add(name, X.type_name(lin.k2), trellis, how, [lin.k, lin.n], None, {"kind": "exl3", "lin": lin, "k2": lin.k2},
+        n = lin.n if cols is None else cols[1] - cols[0]
+        self._add(name, X.type_name(lin.k2), trellis, how, [lin.k, n], cols, {"kind": "exl3", "lin": lin, "k2": lin.k2},
                   "exl3")
         stem = name[:-len(".weight")]
-        for part, ne in (("suh", [lin.k]), ("svh", [lin.n])):
+        for part, ne in (("suh", [lin.k]), ("svh", [n])):
             gname = f"{stem}.exl3_{part}"
             if gname in self.extra:
                 raise S.ConvertError(f"two checkpoint tensors map to {gname}")
-            self.extra[gname] = Tensor(gname, "F16", lin.base + "." + part, how, ne, None,
+            self.extra[gname] = Tensor(gname, "F16", lin.base + "." + part, how, ne, cols,
                                        {"kind": "exl3_scale", "lin": lin, "part": part})
 
     def _exl3_split(self, trellis: str, layer: str) -> None:
-        """The indexer's fused EXL3 projection, decoded to BF16 rows: its first `qk_rows` output columns are q, the rest k."""
+        """The indexer's fused EXL3 projection as two EXL3 matrices: its first `qk_rows` output columns are q, the rest
+        k.  The output-side Hadamard mixes 128 columns at a time, so a split on a 128 boundary is exact."""
         lin = X.Linear(self.ck, trellis[:-len(".trellis")])
-        if lin.n <= self.qk_rows:
-            raise S.ConvertError(f"{trellis}: {lin.n} outputs, not more than the {self.qk_rows} query rows")
-        if not self.compat_bf16:
-            raise S.ConvertError(f"{trellis} is decoded to BF16 for the indexer; use --compat-bf16 (rounds to nearest-even)")
-        qsrc = {"kind": "exl3_split", "lin": lin, "k2": lin.k2}
-        for nm, r in (("indexer.q_proj.weight", (0, self.qk_rows)), ("indexer.k_proj.weight", (self.qk_rows, lin.n))):
-            self._add(f"blk.{layer}.{nm}", "BF16", trellis, "split", [lin.k, r[1] - r[0]], r, qsrc, "exl3")
+        q = self.qk_rows
+        if lin.n <= q:
+            raise S.ConvertError(f"{trellis}: {lin.n} outputs, not more than the {q} query rows")
+        if q % X.HADAMARD or lin.n % X.HADAMARD:
+            raise S.ConvertError(f"{trellis}: the q/k split at {q} of {lin.n} is not on a {X.HADAMARD}-column Hadamard block")
+        for nm, r in (("indexer.q_proj.weight", (0, q)), ("indexer.k_proj.weight", (q, lin.n))):
+            self._exl3_linear(trellis, f"blk.{layer}.{nm}", "split", r)
 
     def _reorder(self, t: Tensor):
         """(trellis axis, channel order) of the axis a GDN reorder moves: the output tiles (axis 1) for vrows and zrows,
@@ -581,26 +596,30 @@ class CheckpointDense:
         lin = t.qsrc["lin"]
         if t.how == "id":
             return (str(lin.path), lin.trellis_off, lin.trellis_bytes)
+        if t.how == "split":
+            c0, c1 = t.rows
+            return np.ascontiguousarray(lin.trellis()[:, c0 // X.TILE:c1 // X.TILE]).tobytes()
         axis, order = self._reorder(t)
         tr = np.take(lin.trellis(), X.tile_order(order), axis=axis)
         return np.ascontiguousarray(tr).tobytes()
 
     def copy_part(self, name: str):
-        """A BF16 tensor copied as it is: its file range (the same bytes `bytes` gives); None when it is converted."""
+        """A BF16 or F16 tensor copied as it is (a [C, 1, K] conv is the same bytes as [C, K]): its file range (the same
+        bytes `bytes` gives); None when it is converted."""
         t = self.tensors[name]
-        if t.type_name != "BF16" or t.how != "id" or t.qsrc is not None or self.ck.t[t.src][2] != "BF16":
+        if t.type_name not in ("BF16", "F16") or t.how not in ("id", "conv") or t.qsrc is not None \
+                or self.ck.t[t.src][2] != t.type_name:
             return None
         p, off, _, _, n = self.ck.t[t.src]
         return (str(p), off, n)
 
     def _exl3_values(self, t: Tensor) -> np.ndarray:
-        """float32 values of an EXL3 tensor that is not a matrix: a scale vector in the GGUF channel order, or the decoded
-        rows of the indexer's split projection [rows, k]."""
+        """float32 values of an EXL3 scale vector in the GGUF channel order (exact: the vectors are FP16); a split matrix's
+        svh is its columns' part."""
         lin = t.qsrc["lin"]
-        if t.qsrc["kind"] == "exl3_split":
-            W = R.reconstruct(lin.trellis(), lin.scale("suh"), lin.scale("svh"))     # float64 [k, n]
-            return np.ascontiguousarray(W[:, t.rows[0]:t.rows[1]].T, dtype=np.float32)
         x = lin.scale(t.qsrc["part"])
+        if t.how == "split" and t.qsrc["part"] == "svh":
+            x = x[t.rows[0]:t.rows[1]]
         order = self._reorder(t)
         if order is not None and order[0] == (0 if t.qsrc["part"] == "suh" else 1):
             x = x[order[1]]
@@ -610,11 +629,9 @@ class CheckpointDense:
         """The values as BF16 bits (little-endian), rounded to nearest, ties to even; recorded as the tensor's conversion."""
         bits = bf16_bits(x)
         got = (bits.astype(np.uint32) << 16).view(np.float32)
-        decoded = self.sources[name] == "exl3"
         self.records[name] = {
-            "name": name, "src_type": "EXL3" if decoded else "F16", "dst_type": "BF16",
-            "method": "decoded, rounded to BF16 round-to-nearest-even (--compat-bf16)" if decoded else
-                      "f16->bf16 round-to-nearest-even (--compat-bf16)",
+            "name": name, "src_type": "F16", "dst_type": "BF16",
+            "method": "f16->bf16 round-to-nearest-even (--compat-bf16)",
             "exact": bool(np.array_equal(got, x)),
             "max_abs_err": float(np.max(np.abs(got.astype(np.float64) - x))) if x.size else 0.0}
         return bits.astype("<u2")
@@ -622,7 +639,7 @@ class CheckpointDense:
     def values(self, name) -> np.ndarray:
         """A float tensor's values in the GGUF order, as float32 [ne1, ne0]."""
         t = self.extra.get(name) or self.tensors[name]
-        if t.qsrc is not None and t.qsrc["kind"] in ("exl3_scale", "exl3_split"):
+        if t.qsrc is not None and t.qsrc["kind"] == "exl3_scale":
             return self._exl3_values(t)
         v_heads = self.v_heads
         if t.qsrc is None:
@@ -664,7 +681,7 @@ class CheckpointDense:
             except ValueError as e:
                 raise S.ConvertError(str(e)) from None
         else:
-            if self.sources.get(name) in ("f16", "exl3"):
+            if self.sources.get(name) == "f16":
                 out = self._round_bf16(name, x)
             else:
                 u = x.view(np.uint32)

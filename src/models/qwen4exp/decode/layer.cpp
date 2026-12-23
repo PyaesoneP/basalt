@@ -13,6 +13,7 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/core/w16.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_gemv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
@@ -79,8 +80,30 @@ bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::s
 if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {        err = name + ": code_bits " + std::to_string(r.code_bits) + " is not an S2/S4/S8 form";        return false;    }    const uint64_t end = r.codes_bytes + r.scales_bytes + r.offset_bytes;    if (r.codes_bytes == 0 || r.scales_bytes == 0 || end != r.bytes) {        char buf[320];        std::snprintf(buf, sizeof buf,                      "%s: the planes add up to %llu B but the tensor is %llu B (codes %llu, scales %llu, "                      "offsets %llu) - what the loader recorded is not the layout that was loaded",                      name.c_str(), (unsigned long long) end, (unsigned long long) r.bytes,                      (unsigned long long) r.codes_bytes, (unsigned long long) r.scales_bytes,                      (unsigned long long) r.offset_bytes);        err = buf;        return false;    }    if (r.has_offset != (r.offset_bytes != 0)) {        err = name + ": has_offset is " + std::to_string(r.has_offset ? 1 : 0) + " but the offset plane is " +              std::to_string(r.offset_bytes) + " B";        return false;    }    const uint8_t* base = (const uint8_t*) r.data;    out.codes = base;    out.scales = (const float*) (base + r.codes_bytes);    out.offset = r.offset_bytes ? (const float*) (base + r.codes_bytes + r.scales_bytes) : nullptr;    return true;}
 constexpr int TPR = 32;
 
-void project_bf16(const float* x, const uint16_t* weights, float* out, int64_t n_in, int64_t n_out, void* stream) {
-    basalt::kernels::bf16_gemv_fp32_mmvf(x, weights, out, n_in, n_out, stream);
+// a plain 16-bit weight (BF16 or F16, as the pack stores it) times an f32 activation
+void project_w16(const float* x, const WeightRef& w, float* out, int64_t n_in, int64_t n_out, void* stream) {
+    basalt::kernels::bf16_gemv_fp32_mmvf(x, (const uint16_t*) w.data, w16_format(w), out, n_in, n_out, stream);
+}
+// the indexer's projection as the pack stores it: an EXL3 checkpoint's native matrix on x's q8_1 image (quantized here:
+// the session's shared q8_1 scratch may hold another input), or a 16-bit one on x
+bool project_indexer(const float* x, const WeightRef& w, float* out, int64_t n_in, int64_t n_out, const std::string& name,
+                     void* stream, std::string& err) {
+    if (!w.native_data) {
+        project_w16(x, w, out, n_in, n_out, stream);
+        return true;
+    }
+    if (!w.native_q8_1 || n_in != w.ne0 || n_out != w.ne1) {
+        err = name + ": native projection without its q8_1 scratch or of another shape";
+        return false;
+    }
+    try {
+        basalt::kernels::native_quantize_q8_1(x, w.native_q8_1, (int) n_in, 1, stream);
+        basalt::kernels::native_mmvq(w.native_type, w.native_data, w.native_q8_1, out, (int) n_in, (int) n_out, 1, stream);
+    } catch (const std::exception& error) {
+        err = name + ": " + error.what();
+        return false;
+    }
+    return true;
 }
 // The doorbell ring kernel lives in src/kernels/cuda/elementwise.cu; this file is HOST code.
 //
@@ -220,11 +243,11 @@ st_end(layer, 11, stream);
 // GDN layers.
 st_begin(layer, 12, stream);
     if (fused_pre) {
-        fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
+        fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, w16_format(*w_alpha), dt, ssm_a, b.gate, b.beta,
                      (int) g.n_embd, (int) g.ssm_v_heads, stream);
     } else {
-    project_bf16(mixed, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, stream);
-    project_bf16(mixed, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, stream);
+    project_w16(mixed, *w_alpha, b.alpha, g.n_embd, g.ssm_v_heads, stream);
+    project_w16(mixed, *w_beta, b.beta, g.n_embd, g.ssm_v_heads, stream);
     }
     if (!fused_pre) try {
         native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
@@ -284,7 +307,7 @@ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 // ---- the router's activation.  The router's weight is BF16 and that is the one the Python reference singles out.
 // ---- logits = ffn_gate_inp @ x.  The weight is BF16, so this is the BF16 MMVF and not `s_gemv`; using the fp16
 // activation here instead is an error that flips a selection.
-project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
+project_w16(x, *w_router, b.logits, g.n_embd, g.n_expert, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
 if (g.n_expert == 512 && k == 10) {
@@ -318,7 +341,7 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     const LayerView v(tables, layer);
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
-    bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
+    bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, w16_format(*w_router), logits, g.n_embd, g.n_expert, n, stream);
     router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
     return true;
 }
@@ -329,7 +352,7 @@ SForm f_gate, f_up, f_down;    if (!sform_of(*w_sgate, f_gate, v.name("ffn_gate_
 // re-rounded it to the engine form like any other BF16 tensor.  Reading it as f32 is 5120 bytes past the
 // end of a 5120-byte tensor inside a 4.5 GiB arena, where nothing faults.  Refuse here rather than trust
 // the layout check to have run: this function is reachable without it.
-if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_shexp.weight") + " is engine form " +              std::to_string((int) w_ginp->kind) + " (" + std::to_string(w_ginp->bytes) +              " B); the scalar gate reads it as bf16, so it must be form 1 (" +              std::to_string((uint64_t) g.n_embd * 2) + " B)";        return false;    }
+if (!is_w16(*w_ginp)) {        err = v.name("ffn_gate_inp_shexp.weight") + " is engine form " +              std::to_string((int) w_ginp->kind) + " (" + std::to_string(w_ginp->bytes) +              " B); the scalar gate reads it as bf16 or f16, so it must be form 1 or 3 (" +              std::to_string((uint64_t) g.n_embd * 2) + " B)";        return false;    }
 // THE SHARED EXPERT'S WEIGHTS ARE NOT ONE FAMILY: `ffn_gate_shexp` is Q2_0 on 21 layers and a K-quant on
 // the rest, `ffn_up_shexp` Q2_0 on 13, and `ffn_down_shexp` is LEGACY in every layer (IQ4_NL/Q4_0/Q5_0/
 // Q8_0/Q2_0, `n_in` 640 so Q8_K is impossible).  So BOTH quantized images of the activation are produced
@@ -348,7 +371,7 @@ if (!w_sgate->native_data || !w_sup->native_data) {
     try {
         shared_expert(b.x_q8_0, b.x_q8k, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
                       f_up, p_up.codes, p_up.scales, p_up.offset, f_down, p_down.codes, p_down.scales,
-                      p_down.offset, (const uint16_t*) w_ginp->data, b.sh_scratch, b.shared,
+                      p_down.offset, (const uint16_t*) w_ginp->data, w16_format(*w_ginp), b.sh_scratch, b.shared,
                       g.n_embd, g.n_ff, /*tpr=*/32, stream, x, &native);
     } catch (const std::exception& error) {
         err = v.name("shared_expert") + ": " + error.what();
@@ -986,7 +1009,7 @@ const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, 
 struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_proj.weight");    const WeightRef* w_attnq = v.get("attn_q.weight");    const WeightRef* w_attnk = v.get("attn_k.weight");    const WeightRef* w_attnv = v.get("attn_v.weight");    const WeightRef* w_attno = v.get("attn_output.weight");    const WeightRef* w_idxq = v.get("indexer.q_proj.weight");    const WeightRef* w_qn = v.get("attn_q_norm.weight");    const WeightRef* w_kn = v.get("attn_k_norm.weight");    const WeightRef* w_iqn = v.get("indexer.q_norm.weight");    const WeightRef* w_ikn = v.get("indexer.k_norm.weight");    const char* missing = !w_idxk ? "indexer.k_proj.weight" : !w_attnq ? "attn_q.weight"                          : !w_attnk ? "attn_k.weight" : !w_attnv ? "attn_v.weight"                          : !w_attno ? "attn_output.weight" : !w_idxq ? "indexer.q_proj.weight"                          : !w_qn ? "attn_q_norm.weight" : !w_kn ? "attn_k_norm.weight"                          : !w_iqn ? "indexer.q_norm.weight" : !w_ikn ? "indexer.k_norm.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }    if (pos < 0 || pos >= st.max_cells) {        err = "qsa_layer: pos " + std::to_string(pos) + " is outside the state's 0.." +              std::to_string(st.max_cells - 1);        return false;    }
 // THE TWO BF16 PROJECTIONS: the arena holds them re-rounded to 2 B/elem, which is what `bf16_gemv` wants.  Reading one
 // as f32 would walk 2x its length inside the arena without faulting.
-if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
+if ((!is_w16(*w_idxk) && !w_idxk->native_data) || (!is_w16(*w_idxq) && !w_idxq->native_data)) {        err = v.name("indexer.*_proj.weight") + " must be native (EXL3) or engine form 1 or 3 (bf16 or f16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
 if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
@@ -1009,7 +1032,7 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
         } else
         if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }    }
 // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
-project_bf16(x, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, stream);
+if (!project_indexer(x, *w_idxk, b.idx_raw, g.n_embd, g.idx_key_dim, v.name("indexer.k_proj.weight"), stream, err)) return false;
 // ---- 4. K and V, in Q8_K, then norm and rotate K only
 SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
 // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
@@ -1053,7 +1076,8 @@ if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g
 // case A) and needs no kernel.
 if (cudaMemcpy2DAsync(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,                          (size_t) g.head_dim * 4, (size_t) g.n_head, cudaMemcpyDeviceToDevice,                          (cudaStream_t) stream) != cudaSuccess) {        err = "qsa_layer: the q/gate split failed";        return false;    }    if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
 // ---- 7. the indexer's query: BF16, then norm and rotate
-project_bf16(x, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd, g.idx_q_heads * g.idx_key_dim, stream);
+if (!project_indexer(x, *w_idxq, b.q_idx, g.n_embd, g.idx_q_heads * g.idx_key_dim, v.name("indexer.q_proj.weight"), stream,
+                     err)) return false;
 if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim)) return false;
 // ---- 8. score, select, gather, attend.  `max_blocks` and `cap` are CAPACITIES from the state, not this
 // token's counts: a grid or a shared-memory size that follows the sequence length is baked into a captured
@@ -1173,8 +1197,7 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
         err = "lm_head: an output_hc_* weight is missing";
         return false;
     }
-    if (wn->kind != WeightKind::F32 || wd->kind != WeightKind::Bf16InF32 ||
-        wu->kind != WeightKind::Bf16InF32) {
+    if ((wn->kind != WeightKind::F32 && !is_w16(*wn)) || !is_w16(*wd) || !is_w16(*wu)) {
         err = "lm_head: the output_hc_* weights have the wrong engine forms";
         return false;
     }
@@ -1305,7 +1328,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
 const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    const WeightRef* w_down[2];    const WeightRef* w_up[2];    const WeightRef* w_inject[2];    for (int h = 0; h < 2; ++h) {        const std::string a = std::string(pre[h]) + "norm.weight";        const std::string d = std::string(pre[h]) + "down.weight";        const std::string u = std::string(pre[h]) + "up.weight";        const std::string i = std::string(pre[h]) + "inject.weight";        w_norm[h] = v.get(a.c_str());        w_down[h] = v.get(d.c_str());        w_up[h] = v.get(u.c_str());        w_inject[h] = v.get(i.c_str());        if (!w_norm[h] || !w_down[h] || !w_up[h] || !w_inject[h]) {            err = v.name((std::string(pre[h]) + "{norm,down,up,inject}.weight").c_str()) + " is missing";            return false;        }
 // The GR weights are BF16 and the arena holds them re-rounded to 2 B/elem.  `gr_read` wants exactly that; handing it
 // f32 bytes would walk 2x the tensor inside the arena without faulting.
-if (w_down[h]->kind != WeightKind::Bf16InF32 || w_up[h]->kind != WeightKind::Bf16InF32 ||            w_inject[h]->kind != WeightKind::Bf16InF32 || w_norm[h]->kind != WeightKind::F32) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";            return false;        }    }
+if (!is_w16(*w_down[h]) || !is_w16(*w_up[h]) ||            !is_w16(*w_inject[h]) || (w_norm[h]->kind != WeightKind::F32 && !is_w16(*w_norm[h]))) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32 or a widened 16-bit vector, the other three 16-bit)";            return false;        }    }
 // ---- half 1: the mixer
 float* R = bb.R;
     // WHICH STAGES TO RUN.  `stage_prefix == 0` means "as `half` says"; `stage_prefix == k` runs stages

@@ -151,8 +151,8 @@ void test_native_variable_layout() {
     source.close();
 }
 
-// An EXL3 pack (expert layout v8, tools/exl3_pack.py): the experts stay in the checkpoint's safetensors files and
-// a FileExpertSource with no experts.bin maps those instead.  A blob is its three roles' ranges one after another
+// An EXL3 pack (expert layout v8): the experts are the checkpoint's regions in the pack's experts.exl3 section, and a
+// FileExpertSource with no experts section reads those instead.  A blob is its three roles' ranges one after another
 // (gate | up | down), the region holding them in its own order - marker bytes check the assembly, not just sizes.
 void test_exl3_in_place() {
     using namespace basalt::core;
@@ -161,32 +161,21 @@ void test_exl3_in_place() {
     constexpr uint64_t rb = 256, blob = 3 * rb;   // one assembled blob per role
     TempDirectory dir;
 
-    // Two "shards": an 8-byte safetensors header, then whole regions at 4096.  In a region the roles lie
-    // down(0) gate(256) up(512) - not the blob's order.  Shard 0 holds the first two experts of layer 0.
-    const std::vector<std::pair<fs::path, std::vector<uint64_t>>> plan = {   // path, region offsets
-        {dir.path / "model-00001.safetensors", {4096, 4864}},
-        {dir.path / "model-00002.safetensors", {4096, 4864, 5632, 6400}},
-    };
-    std::vector<uint64_t> sizes;
-    for (const auto& [path, regions] : plan) {
-        uint64_t size = 0;
-        for (uint64_t r : regions) size = std::max(size, r + blob);
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        require((bool) out, "could not create a synthetic safetensors");
-        out.seekp((std::streamoff) (size - 1));
+    // The "pack": the experts.exl3 section at 8192, the six regions one after another in it.  In a region the roles
+    // lie down(0) gate(256) up(512) - not the blob's order.
+    const fs::path pack = dir.path / "model.basalt";
+    constexpr uint64_t sec_off = 8192, sec_bytes = (uint64_t) layers * experts * blob;
+    {
+        std::ofstream out(pack, std::ios::binary | std::ios::trunc);
+        require((bool) out, "could not create a synthetic pack");
+        out.seekp((std::streamoff) (sec_off + sec_bytes + 4096 - 1));   // something after the section, as in a pack
         out.put('\0');
-        out.seekp(0);
-        const uint64_t hl = 8;
-        out.write((const char*) &hl, 8);
-        out.close();
-        std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
-        for (uint64_t r : regions)
+        for (uint64_t r = 0; r < sec_bytes; r += blob)
             for (const auto& [off, marker] : std::vector<std::pair<uint64_t, char>>{{0, 'd'}, {rb, 'g'}, {2 * rb, 'u'}}) {
-                io.seekp((std::streamoff) (r + off));
-                io.put(marker);
+                out.seekp((std::streamoff) (sec_off + r + off));
+                out.put(marker);
             }
-        require((bool) io, "could not write synthetic role markers");
-        sizes.push_back(size);
+        require((bool) out, "could not write synthetic role markers");
     }
 
     std::ostringstream layout_text;
@@ -200,20 +189,16 @@ void test_exl3_in_place() {
     require(expert_layout().is_exl3() && !expert_layout().extents(), "a v8 layout before its index is not extents");
 
     std::ostringstream idx;
-    for (size_t i = 0; i < plan.size(); ++i)
-        idx << "s " << i << " " << sizes[i] << " 8 01234567 " << plan[i].first.string() << "\n";
+    idx << "# basalt exl3 experts v2: synthetic\n";
     for (int64_t l = 0; l < layers; ++l)
-        for (int64_t e = 0; e < experts; ++e) {
-            const int64_t k = l * experts + e;
-            const size_t shard = k < 2 ? 0 : 1, region = k < 2 ? k : k - 2;
-            idx << l << " " << e << " " << shard << " " << plan[shard].second[region] << "\n";
-        }
-    require(expert_layout_load_index(idx.str(), err), "could not load the synthetic region table: " + err);
+        for (int64_t e = 0; e < experts; ++e) idx << l << " " << e << " " << (uint64_t) (l * experts + e) * blob << "\n";
+    require(expert_layout_load_index(idx.str(), pack.string(), sec_off, sec_bytes, err),
+            "could not load the synthetic region table: " + err);
     require(expert_layout().extents(), "the region table left the layout non-extents");
 
     FileExpertSource source;
     require(source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
-            "could not open the safetensors in place: " + err);
+            "could not open the experts.exl3 section in place: " + err);
     // blob() assembles the three roles into a staging slot, gate | up | down, as copy_blob gives them
     const uint8_t* staged = source.blob(0, 0);
     require(staged != nullptr && staged[0] == 'g' && staged[rb] == 'u' && staged[2 * rb] == 'd',
@@ -223,7 +208,7 @@ void test_exl3_in_place() {
     require(!source.file_extent(0, 0, in_place_fd, in_place_off), "an in-place blob is one file range");
     FilePiece pieces[3];
     require(source.file_pieces(1, 2, pieces) == 3, "an in-place blob does not report its three roles");
-    const uint64_t region = 6400 + 0;   // layer 1, expert 2: shard 1, its region at 6400 (0 = down)
+    const uint64_t region = sec_off + 5 * blob;   // layer 1, expert 2: the section's last region (0 = down)
     require(pieces[0].bytes == rb && pieces[0].dst == 0 && pieces[0].offset == region + rb && pieces[0].mapped[0] == 'g' &&
                 pieces[1].bytes == rb && pieces[1].dst == rb && pieces[1].offset == region + 2 * rb &&
                 pieces[1].mapped[0] == 'u' && pieces[2].bytes == rb && pieces[2].dst == 2 * rb &&
@@ -290,13 +275,18 @@ void test_exl3_in_place() {
     }
     source.close();
 
-    // A shard that moved since the pack: the table refuses it, by name.
-    fs::resize_file(plan[1].first, sizes[1] - 1);
+    // A region that runs past the section, a missing expert and a v1 table (shard paths) are refused.
     err.clear();
-    require(!expert_layout_load_index(idx.str(), err) &&
-                err.find("model-00002.safetensors") != std::string::npos,
-            "a moved safetensors shard was accepted: " + err);
-    fs::resize_file(plan[1].first, sizes[1]);
+    require(!expert_layout_load_index(idx.str(), pack.string(), sec_off, sec_bytes - 1, err) &&
+                err.find("past the end of the experts.exl3 section") != std::string::npos,
+            "a region past the section's end was accepted: " + err);
+    std::string short_idx = idx.str();
+    short_idx.erase(short_idx.rfind("1 2 "));
+    require(!expert_layout_load_index(short_idx, pack.string(), sec_off, sec_bytes, err) &&
+                err.find("is missing") != std::string::npos,
+            "a region table without every expert was accepted: " + err);
+    require(!expert_layout_load_index("s 0 100 8 01234567 /x.safetensors\n0 0 0 0\n", pack.string(), sec_off, sec_bytes, err),
+            "a v1 region table was accepted");
 }
 
 void test_direct_cache_plan() {

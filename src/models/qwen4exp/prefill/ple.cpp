@@ -114,15 +114,27 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             float* gate = carve_f((size_t) nb * 4);
             uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
             const float* emb = m.ple_emb + s0 * N;
+            // a 16-bit weight multiplies the rows in its own format: BF16 rows for a BF16 weight, F16 for an F16 one
+            int e16_f16 = -1;   // the format e16 holds: -1 none yet, 0 BF16, 1 F16
+            auto rows16 = [&](bool f16) {
+                if (e16_f16 == (int) f16) return;
+                if (f16) to_f16(emb, e16, nb * N, m.cs);
+                else to_bf16(emb, e16, nb * N, m.cs);
+                e16_f16 = (int) f16;
+            };
+            auto w16 = [&](const uint16_t* w, basalt::kernels::W16 fmt, float* y, int64_t n_out) {
+                const bool f16 = fmt == basalt::kernels::W16::F16;
+                rows16(f16);
+                if (f16) m.gemm.f16(e16, w, y, nb, n_out, N);
+                else m.gemm.bf16(e16, w, y, nb, n_out, N);
+            };
             if (pw.key_bf16 != nullptr) {
-                to_bf16(emb, e16, nb * N, m.cs);
-                m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+                w16(pw.key_bf16, pw.key_fmt, key, HD);
             } else {
-                to_f16(emb, e16, nb * N, m.cs);
+                rows16(true);
                 m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                to_bf16(emb, e16, nb * N, m.cs);
             }
-            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+            w16(pw.value_bf16, pw.value_fmt, val, N);
             try {
                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                           gate, (int) nb, m.cs);

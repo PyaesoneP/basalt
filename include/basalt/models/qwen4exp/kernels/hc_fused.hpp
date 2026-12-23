@@ -41,7 +41,8 @@ struct HcFusedArgs {
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
-    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd], or null (no router)
+    const uint16_t* w_router = nullptr; ///< 16-bit [512][n_embd], or null (no router)
+    bool router_f16 = false;            ///< w_router and w_gate_sh are F16 (an EXL3 checkpoint's), not BF16
     float* logits = nullptr;            ///< [T][512]
     int32_t* ids = nullptr;             ///< [T][10]
     float* weights = nullptr;           ///< [T][10]
@@ -115,6 +116,8 @@ struct Hc8View {
 bool hc8_view(const void* w, Hc8View& v);
 /// Rows [row0, row0 + n) of w's copy as bf16 (q * scale rounded once), row-major `cols` per row, on `stream`.
 void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream);
+/// hc8_dequant_bf16 to F16 values, for the prompt path of a pack whose hyper-connection matrices are F16.
+void hc8_dequant_f16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream);
 
 /// Allocate the read's scratch on the current device (outside a stream capture, once).
 void hc_fused_init();

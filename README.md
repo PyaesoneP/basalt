@@ -26,7 +26,7 @@ pip install -r requirements.txt
 ```
 
 A pack is built from the model's checkpoint with `tools/convert/convert.py` ([model file](docs/model-file.md)). Put the settings in
-`basalt_config.json`:
+`basalt_config.json`, which git ignores (`basalt_config.example.json` is a two-model starting point):
 
 ```json
 {
@@ -114,8 +114,9 @@ Fork-specific behaviour:
 - `--route-skip-uncached W` (lossy, off): a decode window skips a light expert only the SSD holds.
 - `--pcie-frac F` fixes the share of missed experts the GPU reads over PCIe instead of the start's link probe.
 - A model entry may name its own `engine-bin`, so one server can run models on different engine builds.
-- An EXL3 pack drafts: its draft head is decoded from the EXL3 output head. Wider windows round EXL3 experts
-  differently, so `--spec 1` is its plain decode.
+- An EXL3 pack is made from turboderp's checkpoint alone and holds every tensor as stored (lossless), with the
+  checkpoint's own drafter and vision tower. It drafts over the whole EXL3 output head, or over a draft vocabulary's rows
+  requantized to Q8_0 when the pack has one. Wider windows round EXL3 experts differently, so `--spec 1` is its plain decode.
 - The local `Qwen4-35B-A3B-FP8.basalt` pack carries an appended drafter and a rebuilt `hc8` (appendix sections;
   undo files live outside the repo). Engine commits `22a4522cd` and `8117f4fa8` are required to read it.
 - The upstream EXL3 code is a different lineage; nothing cross-cherry-picks between the two.

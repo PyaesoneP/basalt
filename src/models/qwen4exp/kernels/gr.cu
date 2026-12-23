@@ -88,20 +88,22 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
             return;
         }
     }
+    // Without 8-bit copies, the matrices as BF16: a pack's F16 hyper-connection matrices (an EXL3 checkpoint's) always
+    // have their copies, or the start refused (Verifier::prepare_hc8).
     const int n_embd = (int) s.n_embd, hc = (int) s.hc, hc_lr = (int) s.hc_lr;
     const int hc_dim = (int) (s.hc * s.n_embd);
 
     if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
         throw std::invalid_argument("gr_read MMVF requires even hc*n_embd and hc_lr");
     native_gr_rms_norm_weighted(R, w_norm, ws.xn, n_embd, hc, eps, stream);
-    bf16_gemv_fp32_mmvf(ws.xn, w_down, ws.lo, hc_dim, hc_lr, stream);
+    bf16_gemv_fp32_mmvf(ws.xn, w_down, W16::Bf16, ws.lo, hc_dim, hc_lr, stream);
     native_gr_down_silu(ws.lo, hc_lr, hc, stream);
-    bf16_gemv_fp32_mmvf(ws.lo, w_up, ws.gated, hc_lr, hc_dim, stream);
+    bf16_gemv_fp32_mmvf(ws.lo, w_up, W16::Bf16, ws.gated, hc_lr, hc_dim, stream);
     // The null-injection contract identifies the final mixer: layers use the fused HC pre, il=-1 the unfused graph.
     native_gr_pre_gated(ws.xn, ws.gated, mixed, n_embd, hc, w_inject != nullptr, stream);
     // Absent for the final mixer, and then nothing is written - computing an injection nobody reads would be
     // a claim, not a convenience.
-    if (w_inject != nullptr) bf16_gemv_fp32_mmvf(ws.xn, w_inject, inject, hc_dim, hc, stream);
+    if (w_inject != nullptr) bf16_gemv_fp32_mmvf(ws.xn, w_inject, W16::Bf16, inject, hc_dim, hc, stream);
 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

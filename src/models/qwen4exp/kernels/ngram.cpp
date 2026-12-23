@@ -268,19 +268,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
     close();
-    // An EXL3 n-gram index is a text file whose first line names it; a .basalt model pack starts with the container
-    // magic, so the content decides (both use .basalt as an extension).
-    {
-        std::ifstream in(gguf_path, std::ios::binary);
-        char head[19];
-        if (in.read(head, sizeof head) && std::memcmp(head, "basalt exl3 ngram v", sizeof head) == 0) {
-            in.clear();
-            in.seekg(0);
-            std::stringstream text;
-            text << in.rdbuf();
-            return open_exl3(text.str(), gguf_path, err, io);
-        }
-    }
     try {
         impl_->file = new GgufFile(gguf_path);
     } catch (const std::exception& e) {
@@ -386,24 +373,25 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
-// turboderp's n-gram table in place (tools/exl3_pack.py ngram wrote the text: the safetensors file, its rows' offset
-// and size, the bias and head offsets).  Direct reads only: the rows come through PleReader as any table's.
-bool PleTable::open_exl3(const std::string& index_text, const std::string& source, std::string& err,
-                         const PleIoOptions& io) {
+// turboderp's n-gram table, the `ngram` section of an EXL3 pack (tools/convert/checkpoint_exl3.py wrote the index: the
+// section, its size, the rows' and bias's offsets in it, and the head offsets).  Direct reads only: the rows come
+// through PleReader as any table's.
+bool PleTable::open_exl3(const std::string& index_text, const std::string& path, uint64_t section_offset,
+                         uint64_t section_bytes, const std::string& source, std::string& err, const PleIoOptions& io) {
     close();
     std::istringstream in(index_text);
-    std::string line, file;
+    std::string line, section;
     uint64_t size = 0, rows = 0, table_off = 0, bias_off = 0, head[PLE_N_HEADS] = {};
-    int K = 0, rb = 0, version = 0;
+    int K = 0, rb = 0;
+    if (!std::getline(in, line) || line != "basalt exl3 ngram v2") {
+        err = source + ": not an EXL3 n-gram index this engine reads (its first line must be 'basalt exl3 ngram v2')";
+        return false;
+    }
     while (std::getline(in, line)) {
-        if (line.rfind("basalt exl3 ngram v", 0) == 0) {
-            version = std::atoi(line.c_str() + 19);
-            continue;
-        }
         std::istringstream is(line);
         std::string key;
         if (!(is >> key)) continue;
-        if (key == "path") std::getline(is >> std::ws, file);
+        if (key == "section") is >> section;
         else if (key == "size") is >> size;
         else if (key == "K") is >> K;
         else if (key == "rows") is >> rows;
@@ -415,24 +403,27 @@ bool PleTable::open_exl3(const std::string& index_text, const std::string& sourc
     const PleConsts c = ple_artifact_consts();
     bool heads_ok = true;
     for (int h = 0; h < PLE_N_HEADS; ++h) heads_ok = heads_ok && head[h] == c.offset[h];
-    if (version != 1 || file.empty() || K < 1 || K > 8 || rb != 2 + ple_head_dim() * K / 8 || rows != PLE_TABLE_ROWS || !heads_ok) {
-        err = source + ": not an EXL3 n-gram index this engine reads (version 1, K 1..8, the model's 320001536 "
+    if (section != "ngram" || K < 1 || K > 8 || rb != 2 + ple_head_dim() * K / 8 || rows != PLE_TABLE_ROWS || !heads_ok) {
+        err = source + ": not an EXL3 n-gram index this engine reads (section ngram, K 1..8, the model's 320001536 "
                         "rows and head offsets)";
+        return false;
+    }
+    const uint64_t bias_bytes = (uint64_t) PLE_N_HEADS * ple_head_dim() * 2;
+    if (path.empty() || size != section_bytes || table_off > size || rows > (size - table_off) / (uint64_t) rb ||
+        bias_off > size || bias_bytes > size - bias_off) {
+        err = source + ": the pack's ngram section is missing or not the " + std::to_string(size) +
+              "-byte table the index describes";
         return false;
     }
     if (io.mode != PleIo::Direct) {
         err = "the EXL3 n-gram table is read with --ple-io direct only";
         return false;
     }
-    std::ifstream f(file, std::ios::binary | std::ios::ate);
-    if (!f || (uint64_t) f.tellg() != size || table_off + rows * (uint64_t) rb > size) {
-        err = source + ": " + file + " is missing or not the file the index was made from";
-        return false;
-    }
+    std::ifstream f(path, std::ios::binary);
     std::vector<uint16_t> bias((size_t) PLE_N_HEADS * ple_head_dim());
-    f.seekg((std::streamoff) bias_off);
-    if (!f.read((char*) bias.data(), (std::streamsize) (bias.size() * 2))) {
-        err = source + ": cannot read the head bias";
+    f.seekg((std::streamoff) (section_offset + bias_off));
+    if (!f || !f.read((char*) bias.data(), (std::streamsize) bias_bytes)) {
+        err = source + ": cannot read the head bias from " + path;
         return false;
     }
     for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -444,13 +435,13 @@ bool PleTable::open_exl3(const std::string& index_text, const std::string& sourc
     impl_->exl3_k = K;
     impl_->rb = (uint32_t) rb;
     impl_->n_rows = rows;
-    if (!impl_->reader.open(file, table_off, rows, io.max_inflight, io.cache_rows, err, impl_->rb)) {
+    if (!impl_->reader.open(path, section_offset + table_off, rows, io.max_inflight, io.cache_rows, err, impl_->rb)) {
         close();
         return false;
     }
     impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
     impl_->mode = PleIo::Direct;
-    basalt::log::info("basalt", "n-gram table: EXL3 (K %d, %d-byte rows) read in place from %s", K, rb, file.c_str());
+    basalt::log::info("basalt", "n-gram table: EXL3 (K %d, %d-byte rows) read from the pack's ngram section", K, rb);
     return true;
 }
 

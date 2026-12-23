@@ -14,6 +14,8 @@
 // contract. Optional native projection weights select the pinned CUDA Q8_1 MMVQ contract independently.
 #pragma once
 
+#include "basalt/kernels/bf16_gemv.hpp"
+
 #include <cstdint>
 
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
@@ -53,7 +55,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    const uint8_t* gate_codes, const float* gate_scales, const float* gate_off,
                    const SForm& up_form, const uint8_t* up_codes, const float* up_scales, const float* up_off,
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
-                   const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
+                   const float* down_off, const uint16_t* gate_inp_bf16, W16 gate_inp_fmt, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32 = nullptr,
                    const NativeSharedWeights* native = nullptr);
 
@@ -66,7 +68,7 @@ void shared_swiglu_f32(const float* gate, const float* up, float* out, int64_t n
 /// out[t, i] *= sigmoid(gate[t]) for n rows of N values: the shared expert's scalar gate (ffn_gate_inp_shexp . x).
 void shared_sigmoid_rows_f32(float* out, const float* gate, int64_t n, int64_t N, void* stream);
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
-                         const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
+                         const uint16_t* gate_inp_bf16, W16 gate_inp_fmt, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in

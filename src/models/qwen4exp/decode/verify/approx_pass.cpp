@@ -8,7 +8,10 @@
 //   - each GDN layer's recurrence runs from the committed state, which a window never writes (gdn_window.hpp);
 //   - no kernel of the pass waits on anything outside its own launch and none needs its blocks resident together, so
 //     it always ends, and the window's kernels that need every SM (the mid chain) get them back;
-//   - each QSA layer's attention is left out: its appends write the cache, which only the window may;
+//   - each QSA layer's attention runs without its appends, which write the cache (only the window may): the query
+//     over the cells the cache holds, the window's own among them as an earlier window left them.  The selection is
+//     the one-CTA kernel, not the cluster one, which waits for SMs the window may hold.  A cache that streams its
+//     pages or stores them rotated leaves the attention out;
 //   - the hyper-connection reads and the router are the window's own kernels, on a counter set of their own
 //     (HcFusedArgs::side).
 //
@@ -16,14 +19,23 @@
 // copied when the pass starts; a window that has moved past layer l by then gives a worse guess, not a wrong answer.
 
 #include "common.hpp"
+#include "basalt/core/w16.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/read_ahead.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/log.hpp"
@@ -49,6 +61,11 @@ struct Verifier::Approx {
     float* h_logits = nullptr;   // pinned
     std::vector<int64_t> gdn_idx;
     bool q8_rows = false;        // the fused read writes mixed's q8_1 rows
+    bool attn = false;           // each QSA layer's attention runs, without its appends
+    float *qfull = nullptr, *qcur = nullptr, *qidx = nullptr, *scores = nullptr, *attn_o = nullptr, *attn32 = nullptr,
+          *attn_scr = nullptr;
+    int32_t* sel = nullptr;
+    std::vector<int64_t> qsa_idx;
 };
 
 bool Verifier::approx_open(std::string& err) {
@@ -85,6 +102,25 @@ bool Verifier::approx_open(std::string& err) {
     }
     const OnDevice on_device(device_);
     auto* a = new Approx();
+    {   // the attention without appends: a resident INT8 or FP16 cache, unrotated, native projections
+        const basalt::kernels::QsaShapes s = shapes_of(g);
+        std::string why;
+        if (!basalt::kernels::qsa_dec_fused_supported(s)) why = "the fused query post does not take this shape";
+        for (int64_t i = 0; i < ss.qsa_alloc; ++i)
+            if (const QsaState& st = ss.qsa_states[i];
+                why.empty() && (st.kv_mode != 0 || st.kv_rot || st.kv_hybrid || st.kv_q4))
+                why = "it needs every page in VRAM and an unrotated cache";
+        for (int64_t l = 0; why.empty() && l < g.n_layers; ++l) {
+            if (!is_qsa_layer(g, l)) continue;
+            const LayerView v(*wt_, l);
+            for (const char* nm : {"attn_q.weight", "attn_output.weight"}) {
+                const WeightRef* r = v.get(nm);
+                if (r == nullptr || r->native_data == nullptr) why = "it needs native attention projections";
+            }
+        }
+        a->attn = why.empty();
+        if (!a->attn) basalt::log::info("basalt verify", "read-ahead: the approximate pass leaves attention out: %s", why.c_str());
+    }
     const int64_t T = max_t_, N = g.n_embd, HC = g.hc, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
     const int64_t HV = g.ssm_v_heads, NE = g.n_expert, K = ss.k;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), g.n_head * g.head_dim);
@@ -100,6 +136,14 @@ bool Verifier::approx_open(std::string& err) {
         a->sh_g = b.take<float>(T + 4);
         a->xq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
         a->sxq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
+        if (a->attn) {
+            const int64_t NH = g.n_head, HD = g.head_dim;
+            a->qfull = b.take<float>(T * NH * 2 * HD); a->qcur = b.take<float>(T * NH * HD);
+            a->qidx = b.take<float>(T * g.idx_q_heads * g.idx_key_dim);
+            a->scores = b.take<float>(T * (uint64_t) max_blocks_); a->sel = b.take<int32_t>(T * (uint64_t) cap_);
+            a->attn_o = b.take<float>(T * NH * HD); a->attn32 = b.take<float>(T * NH * HD);
+            a->attn_scr = b.take<float>(T * (uint64_t) attn_scratch_floats_);
+        }
     };
     Bump count;
     carve(count);
@@ -121,9 +165,13 @@ bool Verifier::approx_open(std::string& err) {
     a->gdn_idx.assign((size_t) g.n_layers, -1);
     for (int64_t l = 0, gi = 0; l < g.n_layers; ++l)
         if (!is_qsa_layer(g, l)) a->gdn_idx[(size_t) l] = gi++;
+    a->qsa_idx.assign((size_t) g.n_layers, -1);
+    for (int64_t l = 0, qi = 0; l < g.n_layers; ++l)
+        if (is_qsa_layer(g, l)) a->qsa_idx[(size_t) l] = qi++;
     a->q8_rows = basalt::kernels::hc_fused_q8_rows_ok();
     ap_ = a;
-    basalt::log::info("basalt verify", "read-ahead: the approximate pass (%.1f MiB of VRAM)", count.used / 1048576.0);
+    basalt::log::info("basalt verify", "read-ahead: the approximate pass (%.1f MiB of VRAM)%s", count.used / 1048576.0,
+                      a->attn ? ", with attention" : "");
     return true;
 }
 
@@ -182,13 +230,13 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
         nsw.q8_1 = a->sxq;
-        shared_expert_multi(n, a->mixed, nsw, (const uint16_t*) wgi->data, a->sh_gate, a->sh_up, a->sh_g, a->bo, N,
+        shared_expert_multi(n, a->mixed, nsw, (const uint16_t*) wgi->data, w16_format(*wgi), a->sh_gate, a->sh_up, a->sh_g, a->bo, N,
                             g.n_ff, s);
         return true;
     };
     // one hyper-connection read: half 0 before the mixer (folds the FFN's write), 1 before the FFN (folds the
     // mixer's, and routes when `router`)
-    auto read = [&](int64_t j, int half, const uint16_t* router) {
+    auto read = [&](int64_t j, int half, const WeightRef* router) {
         const LayerView v(wt, j);
         const char* pfx = half == 0 ? "hc_attn_" : "hc_ffn_";
         const WeightRef* wn = need(v, (std::string(pfx) + "norm.weight").c_str(), err);
@@ -204,7 +252,8 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         h.eps = EPS; h.lo = a->lo; h.rs = a->rs; h.inject_out = half == 0 ? a->inj : a->inj2;
         h.mixed = a->mixed; h.xn = a->xn;
         if (router != nullptr) {
-            h.w_router = router;
+            h.w_router = (const uint16_t*) router->data;
+            h.router_f16 = router->kind == WeightKind::F16InF32;
             h.logits = a->logits; h.ids = a->ids; h.weights = a->w;
         }
         if (a->q8_rows) h.xq = a->xq;
@@ -233,7 +282,7 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         DecRecArgs ra;
         ra.state = ss.gdn_state + (size_t) (a->gdn_idx[(size_t) j] - ss.gdn_ord0) * gdn_floats;
         ra.qkv = a->qkv; ra.conv_w = (const float*) wc->data; ra.x = a->mixed;
-        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data; ra.ab_f16 = wa->kind == WeightKind::F16InF32;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = a->z;
         ra.gamma = (const float*) wnm->data; ra.h = a->h; ra.gate = a->gate; ra.beta = a->beta; ra.yq = a->xq;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
@@ -247,16 +296,55 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         dense_proj(4, wout->native_type, wout->native_data, a->xq, a->bo, (int) ZV, (int) N, n, s);
         return true;
     };
+    // a QSA layer's attention without its appends, into bo
+    auto qsa = [&](int64_t j) {
+        const LayerView v(wt, j);
+        const WeightRef *wq = need(v, "attn_q.weight", err), *wo = need(v, "attn_output.weight", err),
+                        *wiq = need(v, "indexer.q_proj.weight", err), *wqn = need(v, "attn_q_norm.weight", err),
+                        *wiqn = need(v, "indexer.q_norm.weight", err);
+        if (!wq || !wo || !wiq || !wqn || !wiqn) return false;
+        const QsaState& st = ss.qsa_states[(size_t) (a->qsa_idx[(size_t) j] - ss.qsa_ord0)];
+        const basalt::kernels::QsaShapes qs = shapes_of(g);
+        const int64_t NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads, ID = g.idx_key_dim;
+        dense_proj(8, wq->native_type, wq->native_data, a->xq, a->qfull, (int) N, (int) (NH * 2 * HD), n, s);
+        if (wiq->native_data != nullptr)   // an EXL3 checkpoint's indexer, on the q8_1 rows the query read
+            dense_proj(0, wiq->native_type, wiq->native_data, a->xq, a->qidx, (int) N, (int) (IQ * ID), n, s);
+        else
+            bf16_gemv_fp32_mmvf_multi(a->mixed, N, (const uint16_t*) wiq->data, w16_format(*wiq), a->qidx, IQ * ID, N, IQ * ID,
+                                      n, s);
+        QsaDecQPost qp;
+        qp.q_full = a->qfull; qp.qcur = a->qcur; qp.pos_q = pos_;
+        qp.q_norm = (const float*) wqn->data; qp.q_idx = a->qidx; qp.pos_i = pos_ + (size_t) max_t_ * (NH + NKV);
+        qp.idx_q_norm = (const float*) wiqn->data; qp.eps = EPS;
+        qsa_dec_q_post(qp, n, qs, basalt::kernels::rope_scaling(), s);
+        qsa_block_scores(st.idx_pooled, st.idx_dead, a->qidx, step_, n, max_blocks_, qs, a->scores, s, -1, true);
+        qsa_block_topk_ref(a->scores, step_, n, max_blocks_, cap_, qs, a->sel, s);
+        const QsaAttnPools pools = qsa_attn_pools(st);
+        if (qsa_dec_attn_supported(pools, qs)) {   // the chunks, and the merge applies the gate
+            qsa_dec_attn(a->qcur, pools, a->sel, step_, cap_, qs, a->attn_scr, a->attn_o, n, s, a->qfull, a->attn32,
+                         nullptr, nullptr);
+        } else {
+            qsa_decode_attn_batch(a->qcur, pools, a->sel, step_, cap_, qs, a->attn_scr, a->attn_o, n, s);
+            native_qsa_gate_apply(a->attn_o, a->qfull, a->attn32, (int) (n * NH), (int) HD, s);
+        }
+        native_quantize_q8_1(a->attn32, a->xq, (int) (NH * HD), n, s);
+        dense_proj(16, wo->native_type, wo->native_data, a->xq, a->bo, (int) (NH * HD), (int) N, n, s);
+        return true;
+    };
     bool ok = shared(l);
     for (int64_t j = l + 1; ok && j <= t; ++j) {
         ok = read(j, 0, nullptr);
         if (!ok) break;
-        if (is_qsa_layer(g, j)) cudaMemsetAsync(a->bo, 0, (size_t) n * N * 4, s);
-        else ok = gdn(j);
+        if (is_qsa_layer(g, j)) {
+            if (a->attn) ok = qsa(j);
+            else cudaMemsetAsync(a->bo, 0, (size_t) n * N * 4, s);
+        } else {
+            ok = gdn(j);
+        }
         if (!ok) break;
         const WeightRef* router = LayerView(wt, j).get("ffn_gate_inp.weight");
         if (router == nullptr) { err = "no router"; ok = false; break; }
-        ok = read(j, 1, j == t ? (const uint16_t*) router->data : nullptr);
+        ok = read(j, 1, j == t ? router : nullptr);
         if (ok && j < t) ok = shared(j);
     }
     if (ok) cudaMemcpyAsync(a->h_logits, a->logits, (size_t) n * NE * 4, cudaMemcpyDeviceToHost, s);

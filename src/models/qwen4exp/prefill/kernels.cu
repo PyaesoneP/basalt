@@ -85,14 +85,14 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
     else q4_flash::gr_norm(R, w_norm, eps, xn, xn16, T, stream, xn16_lo);
 }
 
-void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo) {
-    if (shape_index() == kA3bShape) q4_a3b::gr_norm_rs(R, w_norm, eps, rs, xn16, T, stream, xn16_lo);
-    else q4_flash::gr_norm_rs(R, w_norm, eps, rs, xn16, T, stream, xn16_lo);
+void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, bool f16, int64_t T, void* stream, uint16_t* xn16_lo) {
+    if (shape_index() == kA3bShape) q4_a3b::gr_norm_rs(R, w_norm, eps, rs, xn16, f16, T, stream, xn16_lo);
+    else q4_flash::gr_norm_rs(R, w_norm, eps, rs, xn16, f16, T, stream, xn16_lo);
 }
 
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
-    if (shape_index() == kA3bShape) q4_a3b::gr_silu(lo, lo16, T, stream, lo16_lo);
-    else q4_flash::gr_silu(lo, lo16, T, stream, lo16_lo);
+void gr_silu(const float* lo, uint16_t* lo16, bool f16, int64_t T, void* stream, uint16_t* lo16_lo) {
+    if (shape_index() == kA3bShape) q4_a3b::gr_silu(lo, lo16, f16, T, stream, lo16_lo);
+    else q4_flash::gr_silu(lo, lo16, f16, T, stream, lo16_lo);
 }
 
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -105,9 +105,9 @@ void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64
     else q4_flash::gr_write(R, bo, inj, inj_ld, T, stream);
 }
 
-void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo) {
-    if (shape_index() == kA3bShape) q4_a3b::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo);
-    else q4_flash::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo);
+void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, bool f16, int64_t T, void* stream, uint16_t* xn16_lo) {
+    if (shape_index() == kA3bShape) q4_a3b::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, f16, T, stream, xn16_lo);
+    else q4_flash::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, f16, T, stream, xn16_lo);
 }
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {

@@ -203,8 +203,14 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.type = t.type;
         r.ne = t.ne;
         const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
-        if (esz == 0) { err = "tensor " + t.name + " has an unsupported type " + std::to_string(t.type); return false; }
-        r.bytes = (size_t) r.elems() * esz;
+        if (esz != 0) {
+            r.bytes = (size_t) r.elems() * esz;
+        } else if (is_exl3(t.type) && r.ne.size() == 2 && r.ne[0] % 16 == 0 && r.ne[1] % 16 == 0) {
+            r.bytes = (size_t) r.elems() / 16 * (size_t) (t.type - 160);   // the trellis: 16 values in K2 bytes
+        } else {
+            err = "tensor " + t.name + " has an unsupported type " + std::to_string(t.type);
+            return false;
+        }
         if (data0 + t.off + r.bytes > size_) { err = "tensor " + t.name + " runs past the end of the file"; return false; }
         r.data = base + data0 + t.off;
         tensors_[t.name] = std::move(r);

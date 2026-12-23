@@ -31,6 +31,15 @@ The current version. The engine refuses version 1 files.
   does not name, so an engine from before it runs such a pack plain, and a pack without it runs plain on any engine.
 - **Trimmed `meta`:** no `sampling` (the server reads the GGUF metadata's `general.sampling.*` keys), no `profile` or
   `hc8` records and no converter revision, provenance that changed whenever a section was replaced.
+- **Lossless EXL3 packs, no version change:** `dense.index` kind 5 is an F16 tensor kept as stored, beside kind 4 (BF16).
+  `mtp/dense.index` v2 (`# basalt mtp dense v2`) names each row's form: `exl3_<type>` device blobs, `f16`, `bf16`, `f32`
+  or `q8_0`. Its last row, `experts exl3_<type> n_ff n_embd 0 blob`, gives the per-expert blob of `mtp/experts`. An EXL3
+  pack's `vision/mmproj` holds EXL3 matrices (types 160 + 2K) with `<stem>.exl3_suh` and `<stem>.exl3_svh` (F16) beside
+  them, and F16 biases, norms and patch embedding. The indexer's q and k projections in `gguf` may be EXL3. Such a pack needs an
+  engine with these changes: an older one reads its F16 tensors, drafter and projector in other forms.
+- **EXL3 packs are self-contained, no version change:** `experts.exl3` holds the expert regions and `ngram` the n-gram
+  table, copied from the checkpoint. `experts.idx` v2 (`l e offset` in `experts.exl3`) and `ngram.idx` v2 (`section ngram`)
+  give offsets in those sections and name no file. The engine reads only v2; an EXL3 pack from before must be converted again.
 - **EXL3 sections and tensor types, no version change:** `experts.idx` (an EXL3 pack's expert regions, and the checkpoint
   shards they are in) and `ngram.idx` (the n-gram table's place in its file) are optional sections. `experts.layout` v8
   gives an EXL3 layer's blob (nine part offsets and six role ranges under `# experts v8`). Tensor types 162 to 176 are EXL3

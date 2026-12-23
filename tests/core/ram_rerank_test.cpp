@@ -105,10 +105,11 @@ int swap() {
     std::string err;
     require(basalt::kernels::cpu::expert_layout_load_text(layout.str(), kLayers, kExperts, err, 2560, 640), "layout: " + err);
     std::ostringstream idx;
-    idx << "s 0 " << fs::file_size(shard) << " 8 01234567 " << shard.string() << "\n";
+    idx << "# basalt exl3 experts v2: the region file is the experts.exl3 section, at 0\n";
     for (int64_t l = 0; l < kLayers; ++l)
-        for (int64_t e = 0; e < kExperts; ++e) idx << l << " " << e << " 0 " << region_of(l, e) << "\n";
-    require(basalt::kernels::cpu::expert_layout_load_index(idx.str(), err), "region table: " + err);
+        for (int64_t e = 0; e < kExperts; ++e) idx << l << " " << e << " " << region_of(l, e) << "\n";
+    require(basalt::kernels::cpu::expert_layout_load_index(idx.str(), shard.string(), 0, fs::file_size(shard), err),
+            "region table: " + err);
 
     FileExpertSource src;
     src.set_direct_cache(64 * 4096);   // 64 one-page slots: fewer than the 42 outside experts plus churn

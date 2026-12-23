@@ -71,6 +71,7 @@ class ModelWriter:
         h = hashlib.sha256()
         left = (os.path.getsize(src) - offset) if size is None else size
         n = 0
+        zero = bytes(COPY_CHUNK)
         with open(src, "rb") as s:
             s.seek(offset)
             while left > 0:
@@ -78,9 +79,13 @@ class ModelWriter:
                 if not b:
                     raise IOError(f"{src}: short read")
                 h.update(b)
-                self.f.write(b)
+                if b == zero[:len(b)]:              # a zero chunk is a hole: a sparse source stays sparse
+                    self.f.seek(len(b), os.SEEK_CUR)
+                else:
+                    self.f.write(b)
                 left -= len(b)
                 n += len(b)
+        self.f.truncate(self.f.tell())              # a trailing hole still counts in the file's size
         self.entries.append((name, off, n, h.digest()))
 
     def add_chunks(self, name: str, chunks) -> int:

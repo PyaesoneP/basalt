@@ -96,6 +96,13 @@ struct WeightRef {
     bool resident = true;
 };
 
+/// A plain 16-bit matrix: BF16 or F16 values as the pack stores them (dense index kinds 4 and 5, or a 32-bit source
+/// narrowed by the loader).  Its consumers take either: bf16_gemv.hpp's W16 says which (w16_format).
+inline bool is_w16(const WeightRef& w) {
+    return w.kind == WeightKind::Bf16InF32 || w.kind == WeightKind::F16InF32;
+}
+
+
 struct LoadReport {
     size_t tensors = 0;
     uint64_t arena_bytes = 0;

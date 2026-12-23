@@ -11,6 +11,7 @@
 #include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include "basalt/kernels/w16_device.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -757,11 +758,11 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
     return add_ftz(v[0], __shfl_xor_sync(0xffffffffu, v[0], 1));
 }
 
-// Router rows [e0, e1) (at most RT_MAX_ROWS, their weights at wsm): bf16_f32_mmvf_multi_kernel<256, *>'s per-row
+// Router rows [e0, e1) (at most RT_MAX_ROWS, their 16-bit weights at wsm, F16 or BF16): w16_f32_mmvf_multi_kernel<256, *>'s per-row
 // order - thread t's pairs t + 256 j, two ordered FMAs each, the warp's xor tree, then the tree over the 8 warp sums
 // and 24 zeros - for every row and token at once; the xor trees run 16 values at a time (warp_sum16_ftz).
 // `sh`: one row more at wsm, the shared expert's gate input, whose dot gives gate_sh (shared_expert_multi's sigmoid).
-template <int T, int RMAX = RT_MAX_ROWS>
+template <int T, bool F16, int RMAX = RT_MAX_ROWS>
 __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
                                float* partials /* [RMAX * T][WARPS] */, unsigned long long* lg64, unsigned tag,
                                bool sh) {
@@ -793,7 +794,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                 float s = 0.0f;
 #pragma unroll
                 for (int j = 0; j < PAIRS; ++j) {
-                    const float w0 = __uint_as_float(wr[j] << 16), w1 = __uint_as_float(wr[j] & 0xffff0000u);
+                    const float w0 = w16_lo<F16>(wr[j]), w1 = w16_hi<F16>(wr[j]);
                     s = fma_ftz(w0, xa[k0 + q][j].x, s);
                     s = fma_ftz(w1, xa[k0 + q][j].y, s);
                 }
@@ -1100,7 +1101,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             mbar_wait(&bars[1], rt_ph);
             rt_ph ^= 1u;
             stamp<DBG>(dbg, b, 4, tid);
-            hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
+            if (a.router_f16) hc_router_rows<T, true>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
+                              tag, sh);
+            else hc_router_rows<T, false>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
                               tag, sh);
             stamp<DBG>(dbg, b, 5, tid);
             const int nq = T * (N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
@@ -1297,8 +1300,9 @@ bool hc8_make(const uint16_t* w, int rows, int cols, Hc8Copy& c) {
     return true;
 }
 
-__global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int cols, int srow, int64_t row0, int64_t n,
-                                        uint16_t* out) {
+template <bool F16>
+__global__ void hc8_dequant_kernel(const int8_t* q, const uint16_t* s, int cols, int srow, int64_t row0, int64_t n,
+                                   uint16_t* out) {
     const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 8;   // 8 values, one scale group
     if (i >= n * cols) return;
     const int64_t r = row0 + i / cols;
@@ -1309,7 +1313,8 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int v = (int) (int8_t) ((j < 4 ? w.x : w.y) >> (8 * (j & 3)));
-        o[j] = __bfloat16_as_ushort(__float2bfloat16_rn((float) v * sc));
+        if constexpr (F16) o[j] = __half_as_ushort(__float2half_rn((float) v * sc));
+        else o[j] = __bfloat16_as_ushort(__float2bfloat16_rn((float) v * sc));
     }
     *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(o);
 }
@@ -1397,8 +1402,15 @@ bool hc8_view(const void* w, Hc8View& v) {
 void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream) {
     if (n <= 0) return;
     const int64_t units = n * v.cols / 8;
-    hc8_dequant_bf16_kernel<<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols, v.srow,
-                                                                                              row0, n, out);
+    hc8_dequant_kernel<false><<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols,
+                                                                                                v.srow, row0, n, out);
+}
+
+void hc8_dequant_f16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream) {
+    if (n <= 0) return;
+    const int64_t units = n * v.cols / 8;
+    hc8_dequant_kernel<true><<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols,
+                                                                                               v.srow, row0, n, out);
 }
 
 size_t hc8_bytes() {

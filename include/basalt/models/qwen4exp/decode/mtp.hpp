@@ -22,6 +22,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -181,9 +182,13 @@ public:
     /// the prompt path computes this layer's prompt K/V in batches (Prefill::draft_kv): its tensors, its K/V
     /// state, the first cell a round can still read, its device, and a wait for its own stream.  The caller
     /// reports the cells it wrote with `wrote`.
+    /// a projection as the pack stores it: Q8_0 (a converted drafter) or an EXL3 device blob (an EXL3 checkpoint's own
+    /// layer, its type 160 + K2); w null when the tensor is missing
+    struct Mat { int type = 0; const void* w = nullptr; };
     const float* tensor_f32(const char* name) const { return f32(name); }
-    const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
-    const void* tensor_q8(const char* name) const { return q8(name); }
+    /// a 16-bit matrix or row (BF16, or an EXL3 checkpoint's F16) and its format; null when missing
+    const uint16_t* tensor_w16(const char* name, basalt::kernels::W16* fmt) const { return w16(name, fmt); }
+    Mat tensor_mat(const char* name) const { return mat(name); }
     QsaState& kv_state_rw();
     void wrote(int64_t lo, int64_t hi) { note_cells(lo, hi); }
     int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
@@ -217,8 +222,9 @@ private:
     bool cond_off_ = false;
     int chain_j_ = 0;   ///< record_forward: the chain step being recorded (the diagnostic logits' slot)
     const float* f32(const char* name) const;
-    const uint16_t* bf16(const char* name) const;
-    const void* q8(const char* name) const;
+    const uint16_t* w16(const char* name, basalt::kernels::W16* fmt = nullptr) const;
+    Mat mat(const char* name) const;
+    static uint64_t mat_bytes(const Mat& m, int64_t n_in, int64_t n_out);   ///< a projection's bytes, for the prefetches
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -273,6 +279,14 @@ private:
     std::vector<Tensor> tensors_;
     static bool parse_index(const FileRange& index, std::vector<Tensor>& out, std::string& err);
     static bool is_hc8_matrix(const Tensor& t);
+    /// the routed experts' form, from the index's `experts` row: type 0 for the Q2_0 blobs of a converted drafter, or an
+    /// EXL3 type whose blobs are the gate, up and down device blobs in order; and one expert's bytes
+    struct ExpertForm { int type = 0; uint64_t blob = 0; };
+    static ExpertForm expert_form(const std::vector<Tensor>& tensors, const ModelGeometry& g);
+    ExpertForm experts_form_;
+    std::vector<const void*> exl3_blobs_;   ///< the EXL3 device blobs this layer registered (exl3n::register_blob)
+    uint8_t* exq_ = nullptr;                ///< the routed experts' q8_1 rows (EXL3)
+    float* ex_scratch_ = nullptr;           ///< exl3n::grouped's gate and up rows
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;

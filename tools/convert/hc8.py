@@ -19,7 +19,7 @@ ENTRY = struct.Struct("<128sIIIIQQ")             # name, rows, cols, srow, reser
 MAGIC = b"BASALTH8"
 VERSION = 1
 DATA_ALIGN = 256
-# the drafter's matrices: bf16 tensors of its hyper-connection blocks
+# the drafter's matrices: bf16 or f16 tensors of its hyper-connection blocks
 MTP_HC = re.compile(r".*hyper_connection.*")
 
 
@@ -32,11 +32,13 @@ def srow_of(cols: int) -> int:
 
 
 def quantize(w: np.ndarray) -> bytes:
-    """One copy of the bf16 matrix `w` (uint16, rows x cols): the codes, then rows x srow f16 scales (zero padded)."""
+    """One copy of the matrix `w` (rows x cols: bf16 bits as uint16, or float32 values): the codes, then rows x srow f16
+    scales (zero padded)."""
     rows, cols = w.shape
     if cols % G8:
         raise Hc8Error(f"{cols} columns are not whole groups of {G8}")
-    x = (w.astype(np.uint32) << 16).view(np.float32).reshape(rows, cols // G8, G8)
+    f = (w.astype(np.uint32) << 16).view(np.float32) if w.dtype == np.uint16 else w.astype(np.float32)
+    x = f.reshape(rows, cols // G8, G8)
     amax = np.abs(x).max(axis=2)
     with np.errstate(over="ignore"):
         h = (amax / np.float32(127.0)).astype(np.float16)
@@ -100,13 +102,16 @@ def _main_names(rows: dict) -> list[str]:
     return [n for n in names if n in rows]
 
 
-def _bf16(raw: bytes, kind: int, rows: int, cols: int, name: str) -> np.ndarray:
+def _values(raw: bytes, kind: int, rows: int, cols: int, name: str) -> np.ndarray:
+    """The matrix as stored: bf16 bits (uint16) for kinds 4 and 1, float32 values (exact) for an f16 row (kind 5)."""
     if kind == 4:                                 # bf16 as stored
         a = np.frombuffer(raw, dtype="<u2")
     elif kind == 1:                               # bf16 promoted to f32: the high 16 bits
         a = (np.frombuffer(raw, dtype="<u4") >> 16).astype(np.uint16)
+    elif kind == 5:                               # f16 as stored
+        a = np.frombuffer(raw, dtype="<f2").astype(np.float32)
     else:
-        raise Hc8Error(f"{name} is dense index kind {kind}, not bf16")
+        raise Hc8Error(f"{name} is dense index kind {kind}, not bf16 or f16")
     if a.size != rows * cols:
         raise Hc8Error(f"{name}: {a.size} values, not {rows} x {cols}")
     return a.reshape(rows, cols)
@@ -122,16 +127,16 @@ def _matrices(dense_index: bytes, mtp_index: bytes | None):
         yield name, "dense", int(f[3]), int(f[4]), int(f[2]), int(f[8]), int(f[7])
     for line in (mtp_index or b"").decode("utf-8").splitlines():
         f = line.split()
-        if len(f) != 6 or f[1] != "bf16" or not MTP_HC.match(f[0]):
+        if len(f) != 6 or f[1] not in ("bf16", "f16") or not MTP_HC.match(f[0]):
             continue
         r, c, off, nb = int(f[2]), int(f[3]), int(f[4]), int(f[5])
         if r * c * 2 == nb:
-            yield "mtp." + f[0], "mtp/dense", off, nb, 4, r, c
+            yield "mtp." + f[0], "mtp/dense", off, nb, 4 if f[1] == "bf16" else 5, r, c
 
 
 def section(read, dense_index: bytes, mtp_index: bytes | None) -> bytes:
     """The `hc8` section of a pack: `read(section, offset, size)` reads the pack's `dense` and `mtp/dense` bytes."""
-    return table([(name, r, c, quantize(_bf16(read(sec, off, nb), kind, r, c, name)))
+    return table([(name, r, c, quantize(_values(read(sec, off, nb), kind, r, c, name)))
                   for name, sec, off, nb, kind, r, c in _matrices(dense_index, mtp_index)])
 
 

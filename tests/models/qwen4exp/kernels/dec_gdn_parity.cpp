@@ -182,7 +182,7 @@ void run_ref(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int
     }
     if (stages & 2) {
         gdn_conv_l2_multi(conv, b.qkv, L.conv_w, b.h, C, 2 * HK, EPS, T, s, 0);
-        gdn_ab_multi(x, L.wa, L.wb, L.dt, L.ssm_a, b.gate, b.beta, N, HV, T, s);
+        gdn_ab_multi(x, L.wa, L.wb, basalt::kernels::W16::Bf16, L.dt, L.ssm_a, b.gate, b.beta, N, HV, T, s);
     }
     if (stages & 1) native_mmvq(L.tz, L.wz, b.xq, b.z, N, ZV, T, s);
     if (stages & 2) gdn_step_norm_multi(L.state, b.h, C, b.gate, b.beta, b.z, L.gamma, EPS, b.y, HK, HV, T, nullptr, s, 0);
@@ -458,7 +458,7 @@ bool parity_seg(cudaStream_t s) {
                 const size_t r0 = row0[k];
                 float* st = sbase[k] + layer * SF;
                 gdn_conv_l2_multi(st + (size_t) S * HV * S, d_qkv + r0 * C, L.conv_w, h_r + r0 * C, C, 2 * HK, EPS, T[k], s, 0);
-                gdn_ab_multi(d_x + r0 * N, L.wa, L.wb, L.dt, L.ssm_a, g_r + r0 * HV, b_r + r0 * HV, N, HV, T[k], s);
+                gdn_ab_multi(d_x + r0 * N, L.wa, L.wb, basalt::kernels::W16::Bf16, L.dt, L.ssm_a, g_r + r0 * HV, b_r + r0 * HV, N, HV, T[k], s);
                 gdn_step_norm_multi(st, h_r + r0 * C, C, g_r + r0 * HV, b_r + r0 * HV, d_z + r0 * ZV, L.gamma, EPS,
                                     y_r + r0 * ZV, HK, HV, T[k], nullptr, s, 0);
                 DecRecArgs a;
@@ -806,14 +806,14 @@ void bench_seg(cudaStream_t s) {
                     gdn_conv_l2_multi(sl + (size_t) S * HV * S, d_qkv + (size_t) k * C, L.conv_w, h + (size_t) k * C, C, 2 * HK,
                                       EPS, 1, s, 0);
                 }
-                gdn_ab_multi(d_x, L.wa, L.wb, L.dt, L.ssm_a, g, b, N, HV, R, s);
+                gdn_ab_multi(d_x, L.wa, L.wb, basalt::kernels::W16::Bf16, L.dt, L.ssm_a, g, b, N, HV, R, s);
                 for (int k = 0; k < R; ++k)
                     gdn_step_norm_multi(st + ((size_t) k * NL + l) * SF, h + (size_t) k * C, C, g + (size_t) k * HV,
                                         b + (size_t) k * HV, d_z + (size_t) k * ZV, L.gamma, EPS, y + (size_t) k * ZV, HK, HV, 1,
                                         nullptr, s, 0);
             } else if (path == 1) {   // the segment kernels
                 gdn_conv_l2_seg(d_rows, (size_t) l * SF + (size_t) S * HV * S, d_qkv, L.conv_w, h, C, 2 * HK, EPS, R, s);
-                gdn_ab_multi(d_x, L.wa, L.wb, L.dt, L.ssm_a, g, b, N, HV, R, s);
+                gdn_ab_multi(d_x, L.wa, L.wb, basalt::kernels::W16::Bf16, L.dt, L.ssm_a, g, b, N, HV, R, s);
                 gdn_step_norm_seg(d_rows, (size_t) l * SF, h, C, g, b, d_z, L.gamma, EPS, y, HK, HV, R, s);
             } else {   // dec_gdn_rec per row, or once over the segments
                 DecRecArgs a;

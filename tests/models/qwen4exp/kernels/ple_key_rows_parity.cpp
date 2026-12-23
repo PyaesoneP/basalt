@@ -148,18 +148,18 @@ int main(int argc, char** argv) {
         // ---- the projections: ple_key_rows and the multi-row value against ple_block's per-row calls
         for (int t = 0; t < MT; ++t) {
             if (f == 0) {
-                k::bf16_gemv_fp32_mmvf(emb + (size_t) t * N, kb, key1 + (size_t) t * D, N, D, st);
+                k::bf16_gemv_fp32_mmvf(emb + (size_t) t * N, kb, k::W16::Bf16, key1 + (size_t) t * D, N, D, st);
             } else {
                 k::native_quantize_q8_1(emb + (size_t) t * N, q8one, N, 1, st);
                 k::native_mmvq(w.key_native_type, w.key_native_data, q8one, key1 + (size_t) t * D, N, D, 1, st);
             }
-            k::bf16_gemv_fp32_mmvf(emb + (size_t) t * N, vb, val1 + (size_t) t * N, N, N, st);
+            k::bf16_gemv_fp32_mmvf(emb + (size_t) t * N, vb, k::W16::Bf16, val1 + (size_t) t * N, N, N, st);
         }
         const auto rk = down(key1, (size_t) MT * D), rv = down(val1, (size_t) MT * N);
         for (int T = 1; T <= MT; ++T) {
             ck(cudaMemsetAsync(key, 0xa5, (size_t) MT * D * 4, st), "poison");
             k::ple_key_rows(emb, T, w, key, q8, st);
-            k::bf16_gemv_fp32_mmvf_multi(emb, N, vb, val, N, N, N, T, st);
+            k::bf16_gemv_fp32_mmvf_multi(emb, N, vb, k::W16::Bf16, val, N, N, N, T, st);
             const auto gk = down(key, (size_t) T * D), gv = down(val, (size_t) T * N);
             const size_t dk = ndiff(gk, std::vector<float>(rk.begin(), rk.begin() + (long) gk.size())),
                          dv = ndiff(gv, std::vector<float>(rv.begin(), rv.begin() + (long) gv.size()));
@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
         };
         auto window = [&](int T, const k::SegRow* segs) {
             k::ple_key_rows(emb, T, w, key, q8, st);
-            k::bf16_gemv_fp32_mmvf_multi(emb, N, vb, val, N, N, N, T, st);
+            k::bf16_gemv_fp32_mmvf_multi(emb, N, vb, k::W16::Bf16, val, N, N, N, T, st);
             k::PleWindowArgs a;
             a.R = R; a.block_out = bo; a.inject = inj; a.key = key; a.value = val; a.history = hist; a.hist_snap = snap;
             a.scratch = win; a.T = T; a.segs = segs;

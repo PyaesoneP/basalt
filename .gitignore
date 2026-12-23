@@ -22,3 +22,6 @@ basalt_config.totals*.json
 # config snapshots and ctest output
 *.bak-*
 /Testing/
+
+# the machine's live config (basalt_config.example.json is the tracked starting point)
+/basalt_config.json

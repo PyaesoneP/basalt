@@ -14,9 +14,17 @@
 
 namespace basalt::vision {
 
+/// Whether a ggml type id is an EXL3 matrix (160 + K2: K2 2..16 even, or 3, 5, 7), as an EXL3 pack's projector holds
+/// its projections: the tensor is the trellis, ne [n_in, n_out], with its scales `<stem>.exl3_suh` (F16 [n_in]) and
+/// `<stem>.exl3_svh` (F16 [n_out]) beside it.
+constexpr bool is_exl3(uint32_t t) {
+    const int k2 = (int) t - 160;
+    return (k2 >= 2 && k2 <= 16 && k2 % 2 == 0) || k2 == 3 || k2 == 5 || k2 == 7;
+}
+
 struct TensorRef {
     std::string name;
-    uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 30 BF16
+    uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 30 BF16, or EXL3 (is_exl3)
     std::vector<int64_t> ne;         ///< ggml order: ne[0] is the contiguous axis
     const void* data = nullptr;
     size_t bytes = 0;

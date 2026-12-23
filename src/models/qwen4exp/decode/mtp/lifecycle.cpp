@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/mtp/lifecycle.cpp - see include/basalt/models/qwen4exp/decode/mtp.hpp.
 #include "common.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 
 namespace basalt::core {
 
@@ -34,6 +35,7 @@ MtpDrafter::~MtpDrafter() {
     if (ev_pfj_) cudaEventDestroy(ev_pfj_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    for (const void* w : exl3_blobs_) basalt::kernels::exl3n::unregister_blob(w);
     if (dense_) cudaFree(dense_);
     if (experts_) cudaFree(experts_);
     qsa_state_release(st_);

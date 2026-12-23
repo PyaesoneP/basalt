@@ -115,11 +115,12 @@ private:
 /// Where each loader reads from: the sections of the .basalt.
 struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
-    /// The EXL3 expert regions index of a v8 pack (`experts.idx`, tools/exl3_pack.py); empty otherwise.
-    FileRange experts_idx;
-    /// The EXL3 n-gram table's index (`ngram.idx`, tools/exl3_pack.py ngram): the text PleTable::open_exl3 reads, naming
-    /// the safetensors file and its rows' offset.  Empty when the PLE table is the pack's GGUF tensor.
-    FileRange ngram_idx;
+    /// A v8 (EXL3) pack's expert regions, the checkpoint's bytes (`experts.exl3`), and where each expert's is in it
+    /// (`experts.idx`, tools/convert/checkpoint_exl3.py); empty otherwise.
+    FileRange experts_exl3, experts_idx;
+    /// The n-gram table's index (`ngram.idx`): the text PleTable::open_exl3 or open_fp8 reads.  An EXL3 pack holds the
+    /// table itself in its `ngram` section, which the index names.  Empty when the PLE table is the pack's GGUF tensor.
+    FileRange ngram_idx, ngram;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;

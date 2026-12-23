@@ -2,10 +2,10 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/cpu.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string>
 #include "basalt/platform/compiler.hpp"
 #include <sstream>
@@ -229,8 +229,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
     }
     L.total = at;
-    // v8: an EXL3 pack is EXL3 in every layer (the roles make the table's last columns; the regions themselves
-    // are in the `experts.idx` section, expert_layout_load_index).
+    // v8: an EXL3 pack is EXL3 in every layer (the roles make the table's last columns; where each expert's region
+    // sits in the experts.exl3 section is the `experts.idx` section's text, expert_layout_load_index).
     if (!L.role_at.empty())
         for (int64_t l = 0; l < n_layers; ++l)
             if (!L.fmt[(size_t) l].exl3) {
@@ -241,14 +241,23 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     return true;
 }
 
-bool expert_layout_load_index(const std::string& text, std::string& err) {
+bool expert_layout_load_index(const std::string& text, const std::string& path, uint64_t regions_offset,
+                              uint64_t regions_bytes, std::string& err) {
     ExpertLayout L = g_layout;
     if (L.role_at.empty()) {
         err = "experts.idx: the expert layout is not EXL3 (an experts.idx section belongs to a v8 pack only)";
         return false;
     }
+    if (text.rfind("# basalt exl3 experts v2", 0) != 0) {
+        err = "experts.idx: not a v2 region table (its first line must be '# basalt exl3 experts v2...')";
+        return false;
+    }
+    if (path.empty() || regions_bytes == 0) {
+        err = "experts.idx: the pack has no experts.exl3 section to hold the regions";
+        return false;
+    }
     const int64_t n_layers = L.n_layers;
-    L.ext_paths.clear();   // the table stands on its own: a reload sees the files its own text names
+    L.ext_paths.assign(1, path);
     L.ext_off.assign((size_t) (n_layers * L.n_expert), ~0ull);
     L.ext_file.assign((size_t) (n_layers * L.n_expert), 0);
     std::istringstream in(text);
@@ -256,36 +265,22 @@ bool expert_layout_load_index(const std::string& text, std::string& err) {
     while (std::getline(in, ln)) {
         if (ln.empty() || ln[0] == '#') continue;
         std::istringstream is(ln);
-        if (ln[0] == 's') {   // `s i size header_len crc32(first 64 KiB) path` - one safetensors shard
-            char c;
-            unsigned long long i = 0, size = 0, hl = 0;
-            std::string crc, path;
-            if (!(is >> c >> i >> size >> hl >> crc) || i != L.ext_paths.size()) {
-                err = "experts.idx: bad line " + ln;
-                return false;
-            }
-            std::getline(is >> std::ws, path);
-            std::ifstream f(path, std::ios::binary);
-            uint64_t got_hl = 0;
-            f.seekg(0, std::ios::end);
-            const uint64_t got_size = f ? (uint64_t) f.tellg() : 0;
-            f.seekg(0);
-            if (!f || got_size != size || !f.read((char*) &got_hl, 8) || got_hl != hl) {
-                err = "experts.idx: " + path + " is missing or not the file the pack was made from (size / header)";
-                return false;
-            }
-            L.ext_paths.push_back(path);
-            continue;
-        }
-        long long l = -1, e = -1, fi = -1;   // `l e shard abs_offset` - one expert's region
+        long long l = -1, e = -1;   // `l e offset` - one expert's region, its offset in experts.exl3
         unsigned long long off = 0;
-        if (!(is >> l >> e >> fi >> off) || l < 0 || l >= n_layers || e < 0 || e >= L.n_expert || fi < 0 ||
-            fi >= (long long) L.ext_paths.size()) {
+        std::string extra;
+        if (!(is >> l >> e >> off) || (is >> extra) || l < 0 || l >= n_layers || e < 0 || e >= L.n_expert) {
             err = "experts.idx: bad line " + ln;
             return false;
         }
-        L.ext_off[(size_t) (l * L.n_expert + e)] = off;
-        L.ext_file[(size_t) (l * L.n_expert + e)] = (uint16_t) fi;
+        uint64_t end = 0;   // the region's last byte the blob reads
+        for (int r = 0; r < 3; ++r)
+            end = std::max(end, L.role_at[(size_t) (3 * l + r)] + L.role_n[(size_t) (3 * l + r)]);
+        if (off > regions_bytes || end > regions_bytes - off) {
+            err = "experts.idx: expert " + std::to_string(e) + " of layer " + std::to_string(l) +
+                  " runs past the end of the experts.exl3 section";
+            return false;
+        }
+        L.ext_off[(size_t) (l * L.n_expert + e)] = regions_offset + off;
     }
     for (size_t i = 0; i < L.ext_off.size(); ++i)
         if (L.ext_off[i] == ~0ull) {

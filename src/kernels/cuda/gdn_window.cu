@@ -17,6 +17,7 @@
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "basalt/kernels/w16_device.cuh"
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -85,7 +86,7 @@ struct RecSmemCore {
     float g[M], b[M];
 };
 
-// NJ: uint4 of bf16 per lane in an alpha/beta row (its width / 256); M: rows (rec_rows)
+// NJ: uint4 of 16-bit weights per lane in an alpha/beta row (its width / 256); M: rows (rec_rows)
 template<int NJ, int M = 8, bool SPLIT = false, bool GIN = false>
 struct RecSmem : RecSmemCore<M> {
     float oc[M][32];
@@ -103,8 +104,8 @@ struct RecSmem<NJ, M, true, true> : RecSmemCore<M> {};
 
 // alpha and beta of `head` for token t: gdn_ab_multi_unrolled_kernel's two sums, one warp, side by side over one read
 // of the token's activations (80 per lane).  The rows' weights are in shared memory.
-template<int NJ>
-__device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)[2][32 * NJ], int t, int lane, float dt,
+template<bool F16, int NJ>
+__device__ __forceinline__ void ab_pair_w(const DecRecArgs& a, const uint4 (&w_sm)[2][32 * NJ], int t, int lane, float dt,
                                         float sa, float& alpha, float& beta) {
     const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
     float u = 0.0f, v = 0.0f;
@@ -113,14 +114,14 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)
         const int j = lane + 32 * q;
         const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
         const uint4 w = w_sm[0][j], z = w_sm[1][j];
-        u = fmaf(__uint_as_float(w.x << 16), xa.x, u); u = fmaf(__uint_as_float(w.x & 0xffff0000u), xa.y, u);
-        u = fmaf(__uint_as_float(w.y << 16), xa.z, u); u = fmaf(__uint_as_float(w.y & 0xffff0000u), xa.w, u);
-        u = fmaf(__uint_as_float(w.z << 16), xb.x, u); u = fmaf(__uint_as_float(w.z & 0xffff0000u), xb.y, u);
-        u = fmaf(__uint_as_float(w.w << 16), xb.z, u); u = fmaf(__uint_as_float(w.w & 0xffff0000u), xb.w, u);
-        v = fmaf(__uint_as_float(z.x << 16), xa.x, v); v = fmaf(__uint_as_float(z.x & 0xffff0000u), xa.y, v);
-        v = fmaf(__uint_as_float(z.y << 16), xa.z, v); v = fmaf(__uint_as_float(z.y & 0xffff0000u), xa.w, v);
-        v = fmaf(__uint_as_float(z.z << 16), xb.x, v); v = fmaf(__uint_as_float(z.z & 0xffff0000u), xb.y, v);
-        v = fmaf(__uint_as_float(z.w << 16), xb.z, v); v = fmaf(__uint_as_float(z.w & 0xffff0000u), xb.w, v);
+        u = fmaf(w16_lo<F16>(w.x), xa.x, u); u = fmaf(w16_hi<F16>(w.x), xa.y, u);
+        u = fmaf(w16_lo<F16>(w.y), xa.z, u); u = fmaf(w16_hi<F16>(w.y), xa.w, u);
+        u = fmaf(w16_lo<F16>(w.z), xb.x, u); u = fmaf(w16_hi<F16>(w.z), xb.y, u);
+        u = fmaf(w16_lo<F16>(w.w), xb.z, u); u = fmaf(w16_hi<F16>(w.w), xb.w, u);
+        v = fmaf(w16_lo<F16>(z.x), xa.x, v); v = fmaf(w16_hi<F16>(z.x), xa.y, v);
+        v = fmaf(w16_lo<F16>(z.y), xa.z, v); v = fmaf(w16_hi<F16>(z.y), xa.w, v);
+        v = fmaf(w16_lo<F16>(z.z), xb.x, v); v = fmaf(w16_hi<F16>(z.z), xb.y, v);
+        v = fmaf(w16_lo<F16>(z.w), xb.z, v); v = fmaf(w16_hi<F16>(z.w), xb.w, v);
     }
     for (int o = 16; o > 0; o >>= 1) {
         u += __shfl_xor_sync(0xffffffffu, u, o);
@@ -130,6 +131,14 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)
     const float g = u + dt;
     const float sp = g > 20.0f ? g : log1pf(__expf(g));
     alpha = sp * sa;
+}
+
+// the weights' 16-bit format is the launch's (a.ab_f16), one branch for every thread
+template<int NJ>
+__device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)[2][32 * NJ], int t, int lane, float dt,
+                                        float sa, float& alpha, float& beta) {
+    if (a.ab_f16) ab_pair_w<true, NJ>(a, w_sm, t, lane, dt, sa, alpha, beta);
+    else ab_pair_w<false, NJ>(a, w_sm, t, lane, dt, sa, alpha, beta);
 }
 
 // The launch's value head `head` under the head map (gdn_window.hpp): gh the layer's value head, qh its key head, lq

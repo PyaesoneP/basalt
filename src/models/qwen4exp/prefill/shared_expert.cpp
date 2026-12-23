@@ -14,8 +14,7 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
     if (!dense_proj(m.gemm, wsu, m.mixed_h, m.mixed_bf, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
     if (!dense_proj_h(m.gemm, wsd, m.sh_h, FF, m.shared, T, v.name("ffn_down_shexp.weight"), err, m.cs)) return false;
-    if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+    if (!w16_proj(m.gemm, wgi, m.mixed_h, m.mixed_bf, m.sg, T, v.name("ffn_gate_inp_shexp.weight"), err)) return false;
     return true;
 }
 

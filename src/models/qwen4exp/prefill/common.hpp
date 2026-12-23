@@ -66,13 +66,17 @@ inline int ring_slots(size_t T) {
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
-            const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+void up_mix(Gemm& gm, const uint16_t* w_up, basalt::kernels::W16 fmt, const uint16_t* lo16, float* gated, const float* R,
+            const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
+            void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
+/// bf16_proj for a weight of either 16-bit format: an F16 weight multiplies x_h (the rows' F16 image), a BF16 one x_bf.
+bool w16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* x_h, const uint16_t* x_bf, float* Y, int64_t T,
+              const std::string& name, std::string& err, int64_t ldy = 0);
 // A dense projection as the pack stores its weight: the native GGUF blocks read the F16 rows `x16`; a BF16 tensor (a pack
 // that keeps the checkpoint's BF16) reads the BF16 rows `xbf`.
 bool dense_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* x16, const uint16_t* xbf, float* Y, int64_t T,

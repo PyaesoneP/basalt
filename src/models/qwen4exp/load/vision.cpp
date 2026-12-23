@@ -1,7 +1,47 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/w16.hpp"
+#include "basalt/kernels/exl3_native.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+namespace {
+
+// An EXL3 pack's projector matrix as FP16 rows (basalt::vision::Exl3Rebuild), by the engine's own reconstruction (the
+// one its prompt path runs EXL3 matrices with): the blob goes to the device, its rows come back.
+bool rebuild_exl3(uint32_t type, const void* trellis, const void* suh, const void* svh, int n_in, int n_out,
+                  uint16_t* dst, std::string& err) {
+    namespace x = basalt::kernels::exl3n;
+    if (!x::enabled()) { err = x::why_not(); return false; }
+    if (!x::is_type((int) type) || n_in % 128 != 0 || n_out % 128 != 0) {
+        err = "not an EXL3 matrix of 128-multiple sides";
+        return false;
+    }
+    const x::BlobLayout lay = x::blob_layout((int) type, n_in, n_out);
+    std::vector<uint8_t> host(lay.bytes);
+    x::pack_host((int) type, n_in, n_out, trellis, suh, svh, host.data());
+    void* blob = nullptr;
+    uint16_t* rows = nullptr;
+    const size_t rows_bytes = (size_t) n_in * n_out * 2;
+    bool ok = cudaMalloc(&blob, lay.bytes) == cudaSuccess && cudaMalloc((void**) &rows, rows_bytes) == cudaSuccess &&
+              cudaMemcpy(blob, host.data(), lay.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        try {
+            x::dequant_rows((int) type, blob, rows, false, n_in, n_out, 0, n_out, nullptr);
+        } catch (const std::exception& e) {
+            err = e.what();
+            ok = false;
+        }
+    }
+    ok = ok && cudaMemcpy(dst, rows, rows_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!ok && err.empty()) err = std::string("CUDA: ") + cudaGetErrorString(cudaGetLastError());
+    (void) cudaGetLastError();
+    cudaFree(rows);
+    cudaFree(blob);
+    return ok;
+}
+
+}  // namespace
 
 int vision(Context& context) {
     auto& o = *context.o;
@@ -38,14 +78,15 @@ int vision(Context& context) {
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
         if (!context.srcs->ngram_idx.empty()) {
-            // An EXL3 pack's n-gram table lives in the checkpoint's safetensors, not in the `gguf` section: the
-            // `ngram.idx` section names the file, its rows' offset and the head bias (PleTable::open_exl3).
+            // The n-gram table is not the `gguf` section's tensor: an EXL3 pack holds turboderp's table in its `ngram`
+            // section, which `ngram.idx` describes (PleTable::open_exl3); an FP8 pack's index names its shards' files.
             std::vector<uint8_t> idx;
             if (!basalt::core::read_range(context.srcs->ngram_idx, idx, err)) return fatal_start_error(err);
             const std::string text(idx.begin(), idx.end());
-            // an FP8 table (a qwen4exp pack) names its shards' files; an EXL3 table names one file
             const bool fp8 = text.rfind("basalt fp8 ngram v1", 0) == 0;
-            if (!(fp8 ? ple_table.open_fp8(text, "ngram.idx", err, pio) : ple_table.open_exl3(text, "ngram.idx", err, pio))) {
+            const basalt::core::FileRange& tab = context.srcs->ngram;
+            if (!(fp8 ? ple_table.open_fp8(text, "ngram.idx", err, pio)
+                      : ple_table.open_exl3(text, tab.path, tab.offset, tab.bytes, "ngram.idx", err, pio))) {
                 return fatal_start_error(err);
             }
         } else if (!ple_table.open(o.model, err, pio)) {
@@ -85,6 +126,7 @@ int vision(Context& context) {
         if (!wk->quantized()) {
             // a BF16 key
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
+            ss.ple.w.key_fmt = basalt::core::w16_format(*wk);
         } else if (wk->data != nullptr) {
             ss.ple.w.key_codes = (const uint8_t*) wk->data;
             ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
@@ -100,6 +142,7 @@ int vision(Context& context) {
             ss.ple.w.key_native_q8_1 = wk->native_q8_1;
         }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+        ss.ple.w.value_fmt = basalt::core::w16_format(*wv);
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
@@ -145,7 +188,7 @@ int vision(Context& context) {
         std::string verr;
         basalt::vision::Mmproj mp;
         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr) || !vis_enc.create(verr)) {
+        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, rebuild_exl3) || !vis_enc.create(verr)) {
             basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
             return 1;
         }

@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/w16.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -42,13 +43,13 @@ bool verify_detail::shared_window(int n, const float* xm, const WeightRef* wsg, 
     if (!bf16_rows(wsu, xm, N, up, FF, N, FF, n, s, err)) return false;
     basalt::kernels::shared_swiglu_f32(gate, up, gate, (int64_t) n * FF, s);
     if (!bf16_rows(wsd, gate, FF, out, N, FF, N, n, s, err)) return false;
-    if (wgi == nullptr || wgi->kind != basalt::core::WeightKind::Bf16InF32 || wgi->data == nullptr) {
-        err = "verify: the shared expert's gate is not BF16";
+    if (wgi == nullptr || !basalt::core::is_w16(*wgi) || wgi->data == nullptr) {
+        err = "verify: the shared expert's gate is not BF16 or F16";
         return false;
     }
     for (int t0 = 0; t0 < n; t0 += 8) {
         const int nt = std::min(8, n - t0);
-        basalt::kernels::bf16_gemv_fp32_mmvf_multi(xm + (size_t) t0 * N, N, (const uint16_t*) wgi->data,
+        basalt::kernels::bf16_gemv_fp32_mmvf_multi(xm + (size_t) t0 * N, N, (const uint16_t*) wgi->data, w16_format(*wgi),
                                                    gate_dot + t0, 1, N, 1, nt, s);
     }
     // the output is scaled by sigmoid(gate) here: the combine adds the shared rows as they are
@@ -94,13 +95,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 if (ple_fork) {
                     cudaEventRecord(v_.ev_fork_, cs);
                     cudaStreamWaitEvent(pside, v_.ev_fork_, 0);
-                    bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
+                    bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, ss.ple.w.value_fmt,
                                               v_.z_, N, N, N, n, pside);
                     cudaEventRecord(v_.ev_join_, pside);
                 }
                 ple_key_rows(v_.ple_, n, ss.ple.w, v_.xn_, v_.ple_q8_, cs);
                 if (ple_fork) cudaStreamWaitEvent(cs, v_.ev_join_, 0);
-                else bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
+                else bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, ss.ple.w.value_fmt,
                                                v_.z_, N, N, N, n, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify PLE multi: ") + e.what();
@@ -174,7 +175,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             DecRecArgs& ra = ma.rec;
             ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
             ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
-            ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+            ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data; ra.ab_f16 = wa->kind == WeightKind::F16InF32;
             ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
             ra.gamma = (const float*) wnm->data; ra.h = v_.h_L_ + (size_t) gi * MT * C;
             ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
@@ -266,13 +267,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
-    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0 &&
+              w_gi->kind == w_router->kind;   // the fused read takes the router's and the gate's weights as one format
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
             if (router_multi) {
                 h.w_router = (const uint16_t*) w_router->data;
+                h.router_f16 = w_router->kind == basalt::core::WeightKind::F16InF32;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
                 if (glue_on) {   // the ring's block starts with the read and follows its counts
                     h.xq = v_.nat_xq_;
@@ -306,7 +309,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
+            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, w16_format(*w_router), v_.logits_, NE, N,
                                       NE, n, cs);
             native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -355,9 +358,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // batch windows: many rows, many misses
+        if (v_.dm_->stage_src != nullptr) {   // the staged share: a layer's last few CPU misses copied to CUDA0
             ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
-            ra.stage_k = v_.dm_->stage_k;
+            ra.stage_k = v_.dm_->stage_k + l * (kDmCap + 1);
         }
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
@@ -430,7 +433,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else
-                shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
+                shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, w16_format(*wgi), v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();

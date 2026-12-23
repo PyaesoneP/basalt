@@ -75,10 +75,10 @@ bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cp
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
-// EXL3 (expert layout v8, tools/exl3_pack.py): the arena from the checkpoint's safetensors files, read in place.
+// EXL3 (expert layout v8): the arena from the pack's experts.exl3 section, the checkpoint's regions as they were.
 // Each expert's region is pread as one span - its roles are contiguous there - and its three roles placed one
-// after another, the blob the layout describes.  The caller checked the index (expert_layout_load_index opened
-// the files and verified their sizes).
+// after another, the blob the layout describes.  The caller checked the index (expert_layout_load_index checked
+// every region against the section).
 bool load_experts_extents(uint8_t* dst, const basalt::kernels::cpu::ExpertLayout& lay, int threads, std::string& err) {
     if (lay.ext_off.size() != (size_t) (lay.n_layers * lay.n_expert)) {   // the expert_layout_load_index guard
         err = "the EXL3 expert regions are not loaded (the pack's experts.idx)";

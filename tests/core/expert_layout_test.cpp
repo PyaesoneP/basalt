@@ -18,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using basalt::kernels::cpu::ExpertLayout;
 
@@ -174,49 +175,31 @@ void v8() {
     index_table();
 }
 
-// expert_layout_load_index: the shard lines are checked against the real files (size, safetensors header length),
-// the expert lines fill the table.
+// expert_layout_load_index: the v2 table's `l e offset` lines place each region in the experts.exl3 section (offsets
+// in the file are the section's plus theirs); a region past the section, a missing expert and a v1 table are refused.
 void index_table() {
     namespace c = basalt::kernels::cpu;
     std::string err;
-    const auto dir = std::filesystem::temp_directory_path() / "basalt_expert_layout_test";
-    std::filesystem::create_directories(dir);
-    std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> shards;   // path, (size, header_len)
-    for (int i = 0; i < 2; ++i) {
-        const auto p = dir / ("shard" + std::to_string(i));
-        std::ofstream f(p, std::ios::binary);
-        const uint64_t hl = 32 + 32 * (uint64_t) i, size = 2048 + 2048 * (uint64_t) i;
-        f.write((const char*) &hl, 8);
-        f.seekp((std::streamoff) (size - 1));
-        f.put(0);
-        f.close();
-        shards.push_back({p.string(), {size, hl}});
-    }
-    std::string idx = "# exl3 experts v1\n";
-    for (size_t i = 0; i < shards.size(); ++i)
-        idx += "s " + std::to_string(i) + " " + std::to_string(shards[i].second.first) + " " +
-               std::to_string(shards[i].second.second) + " 01234567 " + shards[i].first + "\n";
-    // one region per expert of the v8 layout loaded above: `l e shard abs_offset`, room for [0..856) of the region
+    constexpr uint64_t sec_off = 2u << 20, sec_bytes = 4096;
+    // one region per expert of the v8 layout loaded above, 1024 bytes apart: room for [0..856) of each
+    std::string idx = "# basalt exl3 experts v2: test\n";
     for (int64_t l = 0; l < 2; ++l)
         for (int64_t e = 0; e < 2; ++e)
-            idx += std::to_string(l) + " " + std::to_string(e) + " " + std::to_string((l * 2 + e) % 2) + " " +
-                   std::to_string(160 * (l * 2 + e)) + "\n";
-    check(c::expert_layout_load_index(idx, err) && c::expert_layout().ext_off[0] == 0 &&
-              c::expert_layout().ext_off[1] == 160 && c::expert_layout().ext_file[3] == 1 &&
-              c::expert_layout().ext_paths.size() == 2,
-          "the region table loads with its files checked" + (err.empty() ? "" : ": " + err));
-    check(!c::expert_layout_load_index("0 0 0 0\n0 1 0 160\n1 0 0 320\n1 1 0 480\n", err),
-          "a region table with no shard lines is refused" + (err.empty() ? "" : ": " + err));
-    // a shard that is not there anymore (moved model): refused with its name
-    std::string bad = idx;
-    bad.replace(bad.find("shard1"), 6, "gone11");
-    check(!c::expert_layout_load_index(bad, err) && err.find("gone11") != std::string::npos,
-          "a missing shard is refused by name" + (err.empty() ? "" : ": " + err));
-    // the same file a block shorter than the pack recorded
-    std::string short_ = idx;
-    short_.replace(short_.find("s 1 4096 "), 9, "s 1 4000 ");
-    check(!c::expert_layout_load_index(short_, err), "a shard whose size moved is refused" + (err.empty() ? "" : ": " + err));
-    std::filesystem::remove_all(dir);
+            idx += std::to_string(l) + " " + std::to_string(e) + " " + std::to_string(1024 * (l * 2 + e)) + "\n";
+    check(c::expert_layout_load_index(idx, "/pack.basalt", sec_off, sec_bytes, err) &&
+              c::expert_layout().ext_off[0] == sec_off && c::expert_layout().ext_off[3] == sec_off + 3072 &&
+              c::expert_layout().ext_file[3] == 0 && c::expert_layout().ext_paths == std::vector<std::string>{"/pack.basalt"},
+          "the region table places the regions in the section" + (err.empty() ? "" : ": " + err));
+    check(!c::expert_layout_load_index(idx, "/pack.basalt", sec_off, 3072 + 855, err) &&
+              err.find("layer 1") != std::string::npos,
+          "a region past the section's end is refused" + (err.empty() ? "" : ": " + err));
+    check(!c::expert_layout_load_index(idx.substr(0, idx.rfind("1 1 ")), "/pack.basalt", sec_off, sec_bytes, err) &&
+              err.find("missing") != std::string::npos,
+          "a table without every expert is refused" + (err.empty() ? "" : ": " + err));
+    check(!c::expert_layout_load_index("# exl3 experts v1\ns 0 4096 32 01234567 /shard0\n0 0 0 0\n", "/pack.basalt",
+                                       sec_off, sec_bytes, err),
+          "a v1 table (shard paths) is refused" + (err.empty() ? "" : ": " + err));
+    check(!c::expert_layout_load_index(idx, "", 0, 0, err), "a pack with no experts.exl3 section is refused");
 }
 }  // namespace
 

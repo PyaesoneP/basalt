@@ -37,9 +37,10 @@ basalt_test(ram_rerank_test cpu SOURCES tests/core/ram_rerank_test.cpp LIBS mode
 basalt_gpu_test(NAME ram_rerank_swap_test COMMAND ram_rerank_test swap)
 set_tests_properties(ram_rerank_swap_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 if(BASALT_EXL3)
-# turboderp's EXL3 n-gram table through PleTable's direct reads (run by hand: needs the model's index and its .rows)
+# turboderp's EXL3 n-gram table, an EXL3 pack's ngram section, through PleTable's direct reads (run by hand: needs the
+# pack and its .rows, tools/exl3_ref.py ngram-rows)
 add_executable(exl3_ngram_test tests/exl3/exl3_ngram_test.cpp)
-target_link_libraries(exl3_ngram_test PRIVATE model_qwen4exp_kernels)
+target_link_libraries(exl3_ngram_test PRIVATE model_qwen4exp_kernels core)
 endif()
 
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)

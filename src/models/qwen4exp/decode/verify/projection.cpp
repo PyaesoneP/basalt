@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/core/w16.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
@@ -33,26 +34,27 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
     }
 }
 
-bool bf16_rows_raw(const uint16_t* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
-                   int n, void* s, std::string& err) {
+bool bf16_rows_raw(const uint16_t* w, basalt::kernels::W16 fmt, const float* x, int64_t ldx, float* y, int64_t ldy,
+                   int64_t n_in, int64_t n_out, int n, void* s, std::string& err) {
     if (w == nullptr || x == nullptr || y == nullptr || n < 1 || n_in <= 0 || n_out <= 0) {
-        err = "verify: a BF16 projection without its weight, rows or outputs";
+        err = "verify: a 16-bit projection without its weight, rows or outputs";
         return false;
     }
     for (int t0 = 0; t0 < n; t0 += 8) {
         const int nt = std::min(8, n - t0);
-        basalt::kernels::bf16_gemv_fp32_mmvf_multi(x + (size_t) t0 * ldx, ldx, w, y + (size_t) t0 * ldy, ldy, n_in, n_out, nt, s);
+        basalt::kernels::bf16_gemv_fp32_mmvf_multi(x + (size_t) t0 * ldx, ldx, w, fmt, y + (size_t) t0 * ldy, ldy, n_in,
+                                                   n_out, nt, s);
     }
     return true;
 }
 
 bool bf16_rows(const WeightRef* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
                int n, void* s, std::string& err) {
-    if (w == nullptr || w->kind != WeightKind::Bf16InF32 || w->ne0 != n_in || w->ne1 != n_out) {
-        err = "verify: a projection is not the BF16 tensor of this shape";
+    if (w == nullptr || !is_w16(*w) || w->ne0 != n_in || w->ne1 != n_out) {
+        err = "verify: a projection is not the BF16 or F16 tensor of this shape";
         return false;
     }
-    return bf16_rows_raw((const uint16_t*) w->data, x, ldx, y, ldy, n_in, n_out, n, s, err);
+    return bf16_rows_raw((const uint16_t*) w->data, w16_format(*w), x, ldx, y, ldy, n_in, n_out, n, s, err);
 }
 
 // Memory bandwidth of a card from its attributes, bytes per second.

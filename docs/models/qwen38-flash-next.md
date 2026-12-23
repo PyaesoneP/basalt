@@ -73,9 +73,9 @@ The components behind them: [expert tiers](../architecture/expert-tiers.md).
 On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
 `--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)), except on an EXL3 pack: its
-experts run in verify windows, and a wider window rounds them differently, so `--spec 1` is its plain decode. The EXL3 pack's draft
-head is the output head's rows decoded from EXL3 and requantized to Q8_0 at load (about 280 MiB of VRAM), which moves the acceptance
-rate, never the text. Structured output drafts best
+experts run in verify windows, and a wider window rounds them differently, so `--spec 1` is its plain decode. The EXL3 pack drafts
+over its whole EXL3 output head (no added VRAM), or, with a draft vocabulary, over those rows requantized to Q8_0 at load (about
+280 MiB of VRAM); either moves the acceptance rate, never the text. Structured output drafts best
 and prose least.
 
 ## Parallel slots
