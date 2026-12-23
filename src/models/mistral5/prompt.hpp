@@ -16,6 +16,7 @@
 // by expert, their hidden rows kPiece pairs at a time.
 #pragma once
 
+#include "basalt/core/kv_arena.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -39,6 +40,7 @@ public:
     static constexpr int kRunRows = 4096;    ///< rows whose routed experts run together (whole chunks, one at least)
     static constexpr int kPiece = 4096;        ///< (row, slot) pairs whose hidden rows the card holds at once
     static constexpr int kStagerRing = 256;    ///< pinned blobs the stager reads ahead (half a layer)
+    static constexpr int64_t kKeepRows = 4096; ///< a group's rows that stay backed between reads
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -46,6 +48,9 @@ public:
     /// packed into `region` (region_bytes of them) when it is given: the head's memory, the head lent while a read or a
     /// checkpoint's copy uses them (hold).
     bool init(int rows, int64_t group, uint8_t* region, uint64_t region_bytes, std::string& err);
+    /// Pinned RAM for the rows of a read of `n` rows whose chunks are cut at `stops` positions (its widest group's), before
+    /// begin_read; end_read gives back what is past kKeepRows. On failure nothing has changed.
+    bool back_rows(int64_t n, size_t stops, std::string& err);
     /// A read's layer of expert slots: the VRAM tier's loan (Experts::lend), returned by end_read.
     bool begin_read(cudaStream_t st, std::string& err);
     bool end_read(cudaStream_t st, std::string& err);
@@ -134,7 +139,7 @@ private:
     int32_t* b_h_ = nullptr;        // pinned [chunks][4]
     float* sbuf_[2] = {};           // the streams buffers, chunk c in c & 1
     float* rows_h_ = nullptr;       // pinned [group][kStreams][E]: the group's rows between passes
-    bool rows_lent_ = false;
+    core::KvArena rows_ram_;        // their RAM, unless the file source lent it: as many rows as the read has (back_rows)
     cudaStream_t in_ = nullptr, out_ = nullptr, copy_ = nullptr;
     cudaEvent_t in_done_[2] = {}, out_done_[2] = {}, computed_[2] = {}, gio_ev_ = nullptr, layer_done_ = nullptr;
     std::vector<cudaEvent_t> copied_;
