@@ -130,6 +130,8 @@ public:
     long long draft_steps_skipped() const { return ds_.skipped; }
     /// Bytes of the running state.
     size_t running_bytes() const;
+    bool fit(int64_t pos, bool shrink, std::string& err);
+    int window_room(int64_t pos) const;
     /// The session's stream (the serving loop's checkpoint copies order on it).
     cudaStream_t stream() const { return stream_; }
 
@@ -146,7 +148,6 @@ private:
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
     int64_t cells_for(int64_t pos) const;
-    bool fit(int64_t pos, bool shrink, std::string& err);
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
@@ -199,7 +200,9 @@ private:
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     core::KvArena host_kv_;                   // with --kv-resident: each cache's rows past it, in RAM (the MTP's last)
+    core::KvArena idx_;                       // each cache's indexer keys, on the card (the MTP's last)
     int64_t cells_ = 0;                       // the positions the caches are backed for (fit)
+    uint64_t tier_room_ = 0, tier_idx_ = 0;   // the VRAM tier's room as it opened, and the indexer's bytes then
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;

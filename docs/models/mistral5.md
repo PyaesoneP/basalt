@@ -22,7 +22,7 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | `--spec N` | 2 or more: windows of N rows, the MTP block drafting up to N - 1 tokens (at most 3); off by default |
 | `--expert-cache N` | the VRAM tier's expert slots (default: what the card has left) |
 | `--expert-profile`, `--expert-profile-save` | the tier's routing profile: read at start, learned and saved at exit |
-| `--prefill-layer-major N` | the most prompt rows that share one copy of a layer's experts (default 32,768; 65,536 holds 3 GiB of rows in pinned RAM) |
+| `--prefill-layer-major N` | the most prompt rows that share one copy of a layer's experts (default 32,768; 65,536 pins up to 3 GiB of rows during a read) |
 | `--prefill-chunk N` | the prompt chunk's rows (default 512) |
 | `--vision` | the in-engine image encoder (the server's `vision: dynamic`) |
 
@@ -35,7 +35,7 @@ Pictures go in user turns and tool results; one in an assistant turn is refused,
 
 A position takes 6.3 KiB of caches on the card with `--spec` (5.2 KiB without), and what they leave goes to the VRAM expert
 tier, which needs 512 slots for layer-by-layer prompt reads. With `--kv-resident` only the indexer's keys (1.2 KiB a position)
-grow with the context. Decode reads a query's 2,048 chosen rows over the bus; a layer-by-layer read holds one layer's rows
+grow on the card. Decode reads a query's 2,048 chosen rows over the bus; a layer-by-layer read holds one layer's rows
 on the card at a time. At the same expert placement the output is the same with and without it. Where the card has no room
 for the prompt path's chunk buffers, they live in the head's 1.5 GiB through a read (the read never computes logits), and the
 head is read back from the pack before the next window's logits, in under 2 s. The output is the same either way. On a 12 GB
@@ -49,13 +49,21 @@ card, with `--spec 4` and vision:
 | 262,144 | 20,480 | 744 | layer by layer |
 | 524,288 | 0 | 83 | in decode windows (41 tok/s) |
 | 524,288 | 20,480 | 607 | layer by layer |
-| 1,048,576 | 1 | 683 | layer by layer, chunks in the head's memory |
+| 1,048,576 | 1 | 687, 1,031 in a short conversation | layer by layer, chunks in the head's memory |
 
 With it, a 171,418-token prompt read in 155 s at 262,144 (1,107 tok/s), and a 345,708-token one in 324 s at 524,288
 (1,067 tok/s), then decoded at 13.8 tok/s, 15.5 on a warm rerun. At 1,048,576 with `--kv-resident 1` and 64K groups, a
 999,644-token prompt read in 729 to 730 s (1,370 tok/s; 976 to 982 s with the routed experts run chunk by chunk, 1,214
 to 1,217 s before the indexer's top-k ran on a cluster of blocks a row), 147 s of it waiting on the pack's reads: the
 indexer's scores grow with the square of the length.
+
+The rows in RAM (5.1 KiB a position) and the indexer's keys take memory for the conversation, not for `--max-context`: both
+grow and shrink in steps of 65,536 positions, 328 MiB of page-locked RAM and some 75 MiB of VRAM each, in 0.1 s. RAM the
+conversation does not need stays the page cache's, VRAM the expert tier's: at `--max-context 1048576` the tier has 1,031
+slots up to 64,512 positions, 1,008 in the next step and 687 at the whole context. The slots depend on the conversation's
+length alone, so the same conversation finds the same experts on the card. When the RAM cannot be pinned within
+`--ram-reserve-mib` the request is refused and the conversation stays. A layer-by-layer read's rows (48 KiB each) are pinned
+for its length and given back after it, down to 192 MiB.
 
 ## Experts
 

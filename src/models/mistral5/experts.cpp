@@ -5,6 +5,7 @@
 #include "basalt/core/file_expert_source.hpp"
 #include "basalt/core/resident_copy.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/stager.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -97,8 +98,10 @@ struct Experts::Impl {
     std::string profile_save;
     bool save_foreign = false;   // --expert-profile-save names another model's profile: never written over
     uint64_t blob_bytes = 0;
+    int64_t least = 0;                                   // the slots once fit_card took all it may
     int64_t lend_from = -1;                              // the loan's first slot (-1: no loan)
     std::vector<Fill> lent;                              // the experts the loan took out, read back by give_back
+    std::vector<Fill> away;                              // the experts of the slots fit_card gave up, read back into them
     std::vector<Fill> filling;                           // fills in flight, published once landed
     std::thread filler;
     bool fill_ok = true;
@@ -407,6 +410,11 @@ struct Experts::Impl {
         return cudaEventRecord(fill_ev, fill_st) == cudaSuccess && ok;
     }
 
+    // The slots backed whole, with the bytes past the last that the kernels' loads reach.
+    int64_t live(int64_t slots, int64_t backed) const {
+        return slots > 0 && cache.bytes_of(slots) + (int64_t) core::ExpertCache::kReadPast > backed ? slots - 1 : slots;
+    }
+
     // The fills in flight landed: their experts into res.
     bool land(std::string& err) {
         if (filler.joinable()) filler.join();
@@ -448,7 +456,8 @@ struct Experts::Impl {
                 if (!profile.empty() || !cache.valid() || (int) admit.size() >= kAdmitPerWindow) continue;
                 if (cache.slot_of(l, e) != core::kNotResident) continue;   // (in flight)
                 const int32_t s = cache.admit(l, e);
-                if (s != core::kNotResident) admit.push_back({(int32_t) l, (int32_t) e, s});
+                if (s == core::kNotResident) continue;
+                (s < live(cache.slots(), cache.mapped_bytes()) ? admit : away).push_back({(int32_t) l, (int32_t) e, s});
             }
         }
         log_rows = log_drafts = 0;
@@ -590,9 +599,54 @@ std::unique_ptr<Experts> Experts::make(const Mistral5Model& m, float* rows, std:
     return out;
 }
 
-int64_t Experts::card_slots() const { return impl_->cache.valid() ? impl_->cache.slots() : 0; }
+int64_t Experts::card_slots() const {
+    const core::ExpertCache& c = impl_->cache;
+    return c.valid() ? impl_->live(c.slots(), c.mapped_bytes()) : 0;
+}
+int64_t Experts::least_slots() const { return impl_->least; }
 
-bool Experts::open_card(uint64_t room, std::string& err) {
+bool Experts::fit_card(uint64_t room, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.cache.valid() || !p.cache.segmented()) return true;
+    if (!p.land(err)) return false;
+    const int64_t want = (int64_t) (room - std::min(room, (uint64_t) p.stage_slots * (uint64_t) p.stage_stride));
+    const int64_t had = p.cache.mapped_bytes();
+    // (a shrink keeps whole segments: down to the last that fits)
+    const int64_t g = (int64_t) core::vmm::granularity(), keep = want / g * g;
+    if (keep < had) {
+        const int64_t slots = p.live(p.cache.slots_after_shrink(keep), keep);
+        for (size_t i = 0; i < p.res.size(); ++i)
+            if (p.res[i] >= slots) {
+                p.away.push_back({(int32_t) (i / p.n_expert), (int32_t) (i % p.n_expert), p.res[i]});
+                p.res[i] = -1;
+            }
+        if (!p.place(nullptr, err) || !p.cache.shrink(keep, err)) return false;   // (the shrink waits for the card)
+    } else if (keep > had && had < p.cache.full_bytes() + (int64_t) core::ExpertCache::kReadPast) {
+        std::string e;
+        if (!p.cache.grow(keep, e))   // another program has it: the experts stay with the CPU
+            basalt::log::warn("basalt mistral5", "the VRAM expert tier: %s", e.c_str());
+        const int64_t now = p.cache.mapped_bytes(), slots = p.live(p.cache.slots(), now);
+        // an empty slot holds finite values (ExpertCache::open)
+        if (now > had && cudaMemset(p.cache.device_slot(0) + had, 0, (size_t) (now - had)) != cudaSuccess) {
+            err = "zeroing the VRAM expert tier failed";
+            return false;
+        }
+        std::vector<Fill> back, still;
+        for (const Fill& f : p.away) (f.slot < slots ? back : still).push_back(f);
+        if (!p.fill(back) || cudaEventSynchronize(p.fill_ev) != cudaSuccess) {
+            err = "reading experts back into the VRAM tier failed";
+            return false;
+        }
+        for (const Fill& f : back) p.res[(size_t) f.layer * p.n_expert + f.expert] = f.slot;
+        p.away.swap(still);
+        if (!p.place(nullptr, err)) return false;
+    }
+    const int64_t slots = card_slots();
+    p.lend_from = slots >= p.n_expert ? slots - p.n_expert : -1;
+    return cudaDeviceSynchronize() == cudaSuccess;
+}
+
+bool Experts::open_card(uint64_t room, uint64_t elastic, std::string& err) {
     Impl& p = *impl_;
     const uint64_t stride = (p.blob_bytes + 255) / 256 * 256;
     // The staged share's slots are reserved first (the session counted them in the prompt path's room, so the
@@ -615,7 +669,9 @@ bool Experts::open_card(uint64_t room, std::string& err) {
             stage_bytes = 0;
         }
     }
-    int64_t slots = (int64_t) ((room - stage_bytes) / stride);
+    // (whole segments of the driver's granularity, the bytes the kernels read past the last slot among them)
+    const uint64_t g = std::max<uint64_t>(core::vmm::granularity(), 1), whole = (room - stage_bytes) / g * g;
+    int64_t slots = (int64_t) ((whole - std::min(whole, core::ExpertCache::kReadPast)) / stride);
     if (p.want_slots > 0) slots = std::min<int64_t>(slots, p.want_slots);   // --expert-cache N
     slots = std::min<int64_t>(slots, (int64_t) p.live_layers * p.n_expert);
     if (slots <= 0) {
@@ -623,9 +679,14 @@ bool Experts::open_card(uint64_t room, std::string& err) {
         basalt::log::warn("basalt mistral5", "no room on the card for a VRAM expert tier: every expert on the CPU");
         return true;
     }
+    p.cache.set_elastic_tail(elastic > 0 ? (int64_t) (elastic + g) : 0);
     if (!p.cache.open_sized(std::vector<int64_t>((size_t) slots, (int64_t) p.blob_bytes), p.n_layers, p.n_expert, err)) {
         err = "mistral5: the VRAM expert tier: " + err;
         return false;
+    }
+    {   // the slots left once all of `elastic` is given up
+        const int64_t keep = (int64_t) ((whole - std::min(whole, elastic)) / g * g);
+        p.least = !p.cache.segmented() || keep >= p.cache.mapped_bytes() ? slots : p.live(p.cache.slots_after_shrink(keep), keep);
     }
     p.res.assign((size_t) p.n_layers * p.n_expert, -1);
     p.lend_from = slots >= p.n_expert ? slots - p.n_expert : -1;
@@ -713,11 +774,11 @@ bool Experts::open_card(uint64_t room, std::string& err) {
         }
     }
     basalt::log::info("basalt mistral5", "VRAM expert tier: %lld slots (%.2f GiB, %.1f%% of the experts), %s; the last %d "
-                      "lent to long prompts", (long long) slots, (double) slots * stride / 1073741824.0,
+                      "lent to long prompts; %lld slots at the whole context", (long long) slots, (double) slots * stride / 1073741824.0,
                       100.0 * slots / ((double) p.live_layers * p.n_expert),
                       list.empty() ? "filled as the windows route (no profile)"
                                    : ("filled from the profile in " + std::to_string((int) (s * 1000)) + " ms").c_str(),
-                      p.lend_from >= 0 ? p.n_expert : 0);
+                      p.lend_from >= 0 ? p.n_expert : 0, (long long) p.least);
     return true;
 }
 
@@ -760,7 +821,8 @@ void Experts::save_profile(const char* why) {
     if (p.profile_save.empty() || p.save_foreign) return;
     std::vector<uint8_t> resident(p.heat.size(), 0);
     for (size_t i = 0; i < p.res.size(); ++i) resident[i] = p.res[i] >= 0;
-    for (const Fill& f : p.lent) resident[(size_t) f.layer * p.n_expert + f.expert] = 1;
+    for (const std::vector<Fill>* out : {&p.lent, &p.away})   // (slots of the tier's all the same)
+        for (const Fill& f : *out) resident[(size_t) f.layer * p.n_expert + f.expert] = 1;
     std::string e;
     const auto ranked = core::rank_learned_profile(p.n_layers, p.n_expert, resident, p.heat, p.profile);
     if (core::write_expert_profile(p.profile_save, p.n_layers, p.n_expert, ranked, e))

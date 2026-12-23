@@ -342,7 +342,13 @@ public:
         void finish() {}
         bool ok() const { return true; }
     };
-    Flow decode_begin() { return Flow::proceed; }
+    Flow decode_begin() {   // a prompt that read nothing: the caches as its position backs them
+        std::string e;
+        if (rt_.session().fit(fold_p0, true, e)) return Flow::proceed;
+        basalt::log::warn("basalt serve", "%s", e.c_str());
+        std::printf("ERR %s\n", e.c_str());
+        return Flow::next;
+    }
     void seed_tiers() {}
     void decode_state_begin() {
         draws_ = 0;
@@ -366,7 +372,7 @@ public:
     int max_verify_window() const { return std::max(1, max_window()); }
     int draft_window() {
         const int T = rt_.policy->window(conf_.data(), n_draft_);
-        return (int) std::max<int64_t>(1, std::min<int64_t>(T, runtime_.o.max_context - p));
+        return (int) std::max<int64_t>(1, std::min<int64_t>({T, runtime_.o.max_context - p, rt_.session().window_room(p)}));
     }
     void lookup_window(int&, bool&, int&) {}
     void fill_drafts(int T, bool) {
