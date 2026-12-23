@@ -27,6 +27,7 @@ from arch.qwen4exp import Qwen4ExpStored  # noqa: E402
 import checkpoint as C  # noqa: E402
 import checkpoint_exl3 as X  # noqa: E402
 import checkpoint_exl3_mtp as M  # noqa: E402
+import checkpoint_exl3_vision as XV  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 
@@ -48,6 +49,7 @@ def build(a, Job, fingerprint, die) -> None:
         experts = X.Experts(ck)
         ngram = X.NgramIndex(ck)
         mtp = M.sections(ck)
+        vision = XV.has_vision(ck) and not a.no_vision
         kv = C.model_kv(ck, S.PLE_DIM, None, a.name, ngram=ngram.vectors)
         kv.update(X.provenance(ck))
         dense = S.Dense(dense_src, False, Qwen4ExpStored())
@@ -59,7 +61,8 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
+        # scratch files beside the pack (the vision GGUF is hundreds of MB; /tmp can be RAM)
+        with tempfile.TemporaryDirectory(dir=out.parent) as tmp, multiprocessing.Pool(a.workers) as pool:
             tokenizer.extract_metadata(kv, Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (Path(tmp) / "tokenizer").iterdir() if q.is_file()):
@@ -73,6 +76,10 @@ def build(a, Job, fingerprint, die) -> None:
                 raise S.ConvertError(f"experts.exl3 is {w.entries[-1][2]} B, the regions make {experts.region_total}")
             job.file("ngram", ngram.path)
             job.bytes("ngram.idx", ngram.text.encode("utf-8"))
+            if vision:   # the vision tower as the encoder's clip GGUF
+                mp = Path(tmp) / "mmproj.gguf"
+                XV.write(ck, mp, a.name or "Qwen3.8-Flash-Next")
+                job.file("vision/mmproj", mp)
             if mtp is not None:   # the drafter (a checkpoint without an MTP layer has none)
                 job.chunks("mtp/dense", mtp.dense_chunks())
                 job.bytes("mtp/dense.index", mtp.index_text)
@@ -107,7 +114,7 @@ def build(a, Job, fingerprint, die) -> None:
                                 "mtp": mtp.records if mtp is not None else []},
                 "license": A.for_architecture("qwen4exp").license(kv),
                 "mtp": mtp.describe() if mtp is not None else None,
-                "vision": None,
+                "vision": XV.describe(ck) if vision else None,
                 "checkpoint": {**X.describe(ck, experts, ngram, config_sha),
                                "dense": {"from": {f: srcs.count(f) for f in sorted(set(srcs))},
                                          "transforms": {k: C.METHODS[k] for k in used}}},

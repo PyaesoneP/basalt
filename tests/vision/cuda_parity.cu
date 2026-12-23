@@ -104,7 +104,7 @@ __half to_half(float f) { return __float2half_rn(f); }
 void test_attention() {
     for (const int Dh : {72}) {   // the tower's heads, padded to 80
         const int DPh = 80, W = H * Dh;
-        std::printf("attention (fp16 q,k,v, 16 heads x %d, full, bf16 out)\n", Dh);
+        std::printf("attention (fp16 q,k,v, 16 heads x %d, full, bf16 out; fp16 out for an EXL3 projector)\n", Dh);
         const float scale_log2 = (1.0f / std::sqrt((float) Dh)) * 1.4426950408889634f;
         for (int n : {1, 5, 64, 100, 1000, 4096}) {
             std::vector<__half> q((size_t) H * n * DPh, to_half(0)), k = q, v = q;
@@ -119,21 +119,22 @@ void test_attention() {
                     }
             __half *dq = dev(q), *dk = dev(k), *dv = dev(v);
             __nv_bfloat16* dout = dev_empty<__nv_bfloat16>((size_t) n * W);
-            launch_attention(dq, dk, dv, dout, n, 0, n, Dh, scale_log2, 0);
+            launch_attention(dq, dk, dv, dout, false, n, 0, n, Dh, scale_log2, 0);
             CHECK(cudaDeviceSynchronize());
             const auto o1 = host(dout, (size_t) n * W);
-            launch_attention(dq, dk, dv, dout, n, 0, n, Dh, scale_log2, 0);
+            launch_attention(dq, dk, dv, dout, false, n, 0, n, Dh, scale_log2, 0);
             CHECK(cudaDeviceSynchronize());
             bool same = std::memcmp(o1.data(), host(dout, (size_t) n * W).data(), o1.size() * 2) == 0;
             // a range of the queries gives the rows the whole run gives
             if (n >= 100) {
                 const int a = 37, b = n - 5;
-                launch_attention(dq, dk, dv, dout, n, a, b, Dh, scale_log2, 0);
+                launch_attention(dq, dk, dv, dout, false, n, a, b, Dh, scale_log2, 0);
                 CHECK(cudaDeviceSynchronize());
                 same = same && std::memcmp(&o1[(size_t) a * W], host(dout, (size_t) (b - a) * W).data(), (size_t) (b - a) * W * 2) == 0;
             }
             // host reference on a sample of rows (all rows up to 64, else 64 spread rows)
             std::vector<double> got, ref;
+            std::vector<size_t> at;   // the sampled outputs, for the fp16 form
             const int rows = std::min(n, 64);
             for (int ri = 0; ri < rows; ++ri) {
                 const int t = n <= 64 ? ri : (int) ((int64_t) ri * (n - 1) / (rows - 1));
@@ -153,6 +154,7 @@ void test_attention() {
                         for (int u = 0; u < n; ++u) acc += sc[u] * vd[((size_t) h * n + u) * Dh + d];
                         ref.push_back(acc / sum);
                         got.push_back(__bfloat162float(o1[(size_t) t * W + h * Dh + d]));
+                        at.push_back((size_t) t * W + h * Dh + d);
                     }
                 }
             }
@@ -160,13 +162,24 @@ void test_attention() {
             std::snprintf(name, sizeof name, "n=%d%s", n, same ? "" : " (not repeatable)");
             verdict(name, rel_l2(got, ref), 4e-3);
             if (!same) ++g_fail;
+            {
+                __half* d16 = dev_empty<__half>((size_t) n * W);
+                launch_attention(dq, dk, dv, d16, true, n, 0, n, Dh, scale_log2, 0);
+                CHECK(cudaDeviceSynchronize());
+                const auto o16 = host(d16, (size_t) n * W);
+                std::vector<double> g16;
+                for (size_t i : at) g16.push_back(__half2float(o16[i]));
+                std::snprintf(name, sizeof name, "n=%d fp16 out", n);
+                verdict(name, rel_l2(g16, ref), 1e-3);
+                cudaFree(d16);
+            }
             cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
         }
         for (int n : {1024, 4096, 16384}) {
             std::vector<__half> z((size_t) H * n * DPh, to_half(0.5f));
             __half *dq = dev(z), *dk = dev(z), *dv = dev(z);
             __nv_bfloat16* dout = dev_empty<__nv_bfloat16>((size_t) n * W);
-            const double ms = time_ms([&] { launch_attention(dq, dk, dv, dout, n, 0, n, Dh, scale_log2, 0); }, 5);
+            const double ms = time_ms([&] { launch_attention(dq, dk, dv, dout, false, n, 0, n, Dh, scale_log2, 0); }, 5);
             const double flops = 4.0 * n * (double) n * Dh * H;
             std::printf("  bench attention n=%-6d %9.1f us/call  %6.1f TFLOP/s (16 heads x %d)\n", n, ms * 1e3,
                         flops / (ms * 1e-3) / 1e12, Dh);
@@ -182,7 +195,7 @@ void test_layernorm() {
     for (auto& v : w) v += 1.f;
     float *dx = dev(x), *dw = dev(w), *db = dev(b);
     __nv_bfloat16* dy = dev_empty<__nv_bfloat16>((size_t) n * E);
-    launch_layernorm(dx, dw, db, dy, n, E, 1e-6f, 0);
+    launch_layernorm(dx, dw, db, dy, false, n, E, 1e-6f, 0);
     CHECK(cudaDeviceSynchronize());
     const auto y = host(dy, (size_t) n * E);
     std::vector<double> got, ref;
@@ -198,9 +211,19 @@ void test_layernorm() {
         }
     }
     verdict("37 rows", rel_l2(got, ref), 4e-3);
+    {
+        __half* d16 = dev_empty<__half>((size_t) n * E);
+        launch_layernorm(dx, dw, db, d16, true, n, E, 1e-6f, 0);
+        CHECK(cudaDeviceSynchronize());
+        const auto y16 = host(d16, (size_t) n * E);
+        std::vector<double> g16;
+        for (const __half& v : y16) g16.push_back(__half2float(v));
+        verdict("37 rows, fp16 out", rel_l2(g16, ref), 1e-3);
+        cudaFree(d16);
+    }
     // a row alone gives the same bits as inside the batch
     __nv_bfloat16* d1 = dev_empty<__nv_bfloat16>(E);
-    launch_layernorm(dx + (size_t) 20 * E, dw, db, d1, 1, E, 1e-6f, 0);
+    launch_layernorm(dx + (size_t) 20 * E, dw, db, d1, false, 1, E, 1e-6f, 0);
     CHECK(cudaDeviceSynchronize());
     const bool same = std::memcmp(host(d1, E).data(), &y[(size_t) 20 * E], E * 2) == 0;
     std::printf("  row 20 alone equals row 20 in the batch: %s\n", same ? "yes" : "NO");
@@ -209,7 +232,7 @@ void test_layernorm() {
     std::vector<float> xb((size_t) big * E, 1.f);
     float* dxb = dev(xb);
     __nv_bfloat16* dyb = dev_empty<__nv_bfloat16>((size_t) big * E);
-    const double ms = time_ms([&] { launch_layernorm(dxb, dw, db, dyb, big, E, 1e-6f, 0); });
+    const double ms = time_ms([&] { launch_layernorm(dxb, dw, db, dyb, false, big, E, 1e-6f, 0); });
     const double gb = (double) big * E * (4 + 2) / 1e9;
     std::printf("  bench layernorm n=%d %9.1f us/call  %6.0f GB/s\n", big, ms * 1e3, gb / (ms * 1e-3));
     cudaFree(dxb); cudaFree(dyb); cudaFree(d1); cudaFree(dy); cudaFree(dx); cudaFree(dw); cudaFree(db);
@@ -308,7 +331,7 @@ void test_elementwise() {
     float *dg = dev(g), *db = dev(b), *dx = dev(x0);
     __nv_bfloat16* dy = dev_empty<__nv_bfloat16>((size_t) n * cols);
     launch_bias_residual(dx, dg, db, n, cols, 0);
-    launch_bias_gelu(dg, db, dy, n, cols, 0);
+    launch_bias_gelu(dg, db, dy, false, n, cols, 0);
     CHECK(cudaDeviceSynchronize());
     const auto x = host(dx, (size_t) n * cols);
     const auto y = host(dy, (size_t) n * cols);
@@ -321,11 +344,21 @@ void test_elementwise() {
     }
     verdict("bias + residual", rel_l2(a1, r1), 1e-6);
     verdict("bias + gelu (bf16 out)", rel_l2(a2, r2), 4e-3);
+    {
+        __half* d16 = dev_empty<__half>((size_t) n * cols);
+        launch_bias_gelu(dg, db, d16, true, n, cols, 0);
+        CHECK(cudaDeviceSynchronize());
+        const auto y16 = host(d16, (size_t) n * cols);
+        std::vector<double> g16;
+        for (const __half& v : y16) g16.push_back(__half2float(v));
+        verdict("bias + gelu (fp16 out)", rel_l2(g16, r2), 1e-3);
+        cudaFree(d16);
+    }
     const int big = 16384;
     std::vector<float> gb((size_t) big * cols, 1.f);
     float* dgb = dev(gb);
     __nv_bfloat16* dyb = dev_empty<__nv_bfloat16>((size_t) big * cols);
-    const double ms = time_ms([&] { launch_bias_gelu(dgb, db, dyb, big, cols, 0); });
+    const double ms = time_ms([&] { launch_bias_gelu(dgb, db, dyb, false, big, cols, 0); });
     std::printf("  bench bias+gelu n=%d x %d %9.1f us/call  %6.0f GB/s\n", big, cols, ms * 1e3, (double) big * cols * 6 / 1e9 / (ms * 1e-3));
 }
 

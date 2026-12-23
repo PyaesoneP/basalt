@@ -76,20 +76,34 @@ constexpr size_t kBlasWorkspace = 32u << 20;
 
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
-// A projector tensor's values as F32: an F32 tensor (ggml type 0) as it is, or a BF16 one (type 30, the checkpoint's dtype)
-// widened, which is exact: a BF16 value is the high half of its F32. False when the type or the element count differs.
-bool f32_values(const TensorRef& t, int64_t count, float* dst) {
-    if (t.elems() != count) return false;
+// A projector tensor's first `count` values as F32: an F32 tensor (ggml type 0) as it is, or a BF16 (type 30) or F16
+// (type 1, an EXL3 pack's) one widened, which is exact.  The tensor holds `stored` values (count when negative).  False
+// when the type or the element count differs.
+bool f32_values(const TensorRef& t, int64_t count, float* dst, int64_t stored = -1) {
+    if (t.elems() != (stored < 0 ? count : stored) || count > t.elems()) return false;
     if (t.type == 0) {
         std::memcpy(dst, t.data, (size_t) count * sizeof(float));
         return true;
     }
-    if (t.type != 30) return false;
     const auto* src = (const uint16_t*) t.data;
+    if (t.type == 1) {
+        for (int64_t i = 0; i < count; ++i) dst[i] = __half2float(__ushort_as_half(src[i]));
+        return true;
+    }
+    if (t.type != 30) return false;
     for (int64_t i = 0; i < count; ++i) {
         const uint32_t bits = (uint32_t) src[i] << 16;
         std::memcpy(dst + i, &bits, sizeof bits);
     }
+    return true;
+}
+
+// Whether F16 values [from, to) of a tensor are all zero (either sign).
+bool f16_zero(const TensorRef& t, int64_t from, int64_t to) {
+    if (t.type != 1 || t.elems() < to) return false;
+    const auto* v = (const uint16_t*) t.data;
+    for (int64_t i = from; i < to; ++i)
+        if ((v[i] & 0x7fffu) != 0) return false;
     return true;
 }
 
@@ -102,9 +116,10 @@ struct CudaEncoder::Impl {
     };
     struct Layer {
         float *ln1w, *ln1b, *ln2w, *ln2b, *bqkv, *bo, *bup, *bdown;
-        __nv_bfloat16 *wqkv, *wo, *wup, *wdown;
+        void *wqkv, *wo, *wup, *wdown;   // 16-bit: BF16, or FP16 when f16
     };
     int layers = 0, proj = 0, nmax = 0;
+    bool f16 = false;   // the projector's matrices are EXL3, reconstructed as FP16: the products run in FP16
     float eps = 1e-6f;
     // the tower's width, MLP width, head width and its padded row in q, k and v
     static constexpr int E = 1152, F = 4304, D = 72, DP = 80;
@@ -124,10 +139,10 @@ struct CudaEncoder::Impl {
     size_t arena_size = 0;
     std::vector<Layer> L;
     float *wpatch = nullptr, *wpatch2 = nullptr, *bpatch = nullptr, *pos = nullptr, *postw = nullptr, *postb = nullptr, *bm0 = nullptr, *bm2 = nullptr;
-    __nv_bfloat16 *wm0 = nullptr, *wm2 = nullptr;
+    void *wm0 = nullptr, *wm2 = nullptr;
     // work buffers (nmax patches)
     float *d_patches = nullptr, *x = nullptr, *g = nullptr, *rope = nullptr, *d_out = nullptr;
-    __nv_bfloat16* act = nullptr;
+    void* act = nullptr;   // the product inputs: BF16, or FP16 when f16
     __half *qh = nullptr, *kh = nullptr, *vh = nullptr;
 
     struct StreamSyncOnFail {
@@ -178,9 +193,11 @@ struct CudaEncoder::Impl {
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    // in the projector's 16-bit type (BF16, or FP16 when f16)
+    bool gemm16(const void* X, const void* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
+        const cudaDataType t = f16 ? CUDA_R_16F : CUDA_R_16BF;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, t, K, X, t, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
@@ -211,11 +228,19 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage(const Mmproj& m, bool pinned, std::string& e, const Exl3Rebuild& rebuild) {
         const Hparams& h = m.hp();
         if (h.embd != E || h.heads != H || h.ffn != F || h.patch != 16 || h.merge != 2 || h.layers < 1) {
             e = "unexpected projector hyper-parameters";
             return false;
+        }
+        {
+            const TensorRef* q0 = m.find("v.blk.0.attn_q.weight");
+            f16 = q0 && is_exl3(q0->type);
+            if (f16 && !rebuild) {
+                e = "the projector's matrices are EXL3, and this program has no kernels to reconstruct them (the engine has)";
+                return false;
+            }
         }
         layers = h.layers;
         proj = h.proj;
@@ -276,6 +301,30 @@ struct CudaEncoder::Impl {
             }
         };
         auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
+        // an EXL3 matrix (ne [n_in, n_out]) reconstructed as FP16 rows: rows [0, rows) of its n_out, each its first
+        // `cols` of n_in values
+        std::vector<uint16_t> rows16;
+        auto exl3 = [&](size_t off, const std::string& stem, int64_t n_in, int64_t n_out, int64_t rows, int64_t cols) {
+            if (!ok) return;
+            const TensorRef* t = m.find(stem + ".weight");
+            const TensorRef* su = m.find(stem + ".exl3_suh");
+            const TensorRef* sv = m.find(stem + ".exl3_svh");
+            if (!t || !is_exl3(t->type) || t->ne.size() != 2 || t->ne[0] != n_in || t->ne[1] != n_out || !su ||
+                su->type != 1 || su->elems() != n_in || !sv || sv->type != 1 || sv->elems() != n_out) {
+                er = "the projector has no EXL3 matrix " + stem + " of " + std::to_string(n_in) + " x " +
+                     std::to_string(n_out) + " with its F16 scales";
+                ok = false;
+                return;
+            }
+            rows16.resize((size_t) n_in * n_out);
+            if (!rebuild(t->type, t->data, su->data, sv->data, (int) n_in, (int) n_out, rows16.data(), er)) {
+                er = stem + ": " + er;
+                ok = false;
+                return;
+            }
+            auto* d = (uint16_t*) (image + off);
+            for (int64_t r = 0; r < rows; ++r) std::memcpy(d + r * cols, rows16.data() + r * n_in, (size_t) cols * 2);
+        };
         {
             // the two temporal taps are summed (an image is two equal frames); a video group's taps stay apart
             std::vector<float> tap0((size_t) E * 768), tap1((size_t) E * 768);
@@ -301,9 +350,44 @@ struct CudaEncoder::Impl {
         f32(o_postb, "v.post_ln.bias", E);
         f32(o_bm0, "mm.0.bias", 4 * E);
         f32(o_bm2, "mm.2.bias", proj);
-        b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
-        b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
-        for (int l = 0; ok && l < layers; ++l) {
+        if (f16) {
+            exl3(o_wm0, "mm.0", 4 * E, 4 * E, 4 * E, 4 * E);
+            exl3(o_wm2, "mm.2", 4 * E, proj, proj, 4 * E);
+        } else {
+            b16(o_wm0, "mm.0.weight", (int64_t) 4 * E * 4 * E);
+            b16(o_wm2, "mm.2.weight", (int64_t) 4 * E * proj);
+        }
+        for (int l = 0; ok && f16 && l < layers; ++l) {
+            // an EXL3 projector: q, k and v apart (stacked here into the fused rows), the MLP width maybe padded past F.
+            // The padding rows of ffn_up have svh and bias 0, so their outputs, their GELU and their part of ffn_down
+            // are exactly 0: they are dropped, and checked to be so.
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            const LayerOff& y = LO[l];
+            const TensorRef* up = m.find(p + "ffn_up.weight");
+            const int64_t pf = up && up->ne.size() == 2 ? up->ne[1] : 0;
+            const TensorRef* upv = m.find(p + "ffn_up.exl3_svh");
+            const TensorRef* upb = m.find(p + "ffn_up.bias");
+            if (pf < F || !upv || !upb || !f16_zero(*upv, F, pf) || !f16_zero(*upb, F, pf)) {
+                er = p + "ffn_up: its width " + std::to_string(pf) + " is not F (" + std::to_string(F) +
+                     ") or F padded with zero rows";
+                ok = false;
+                break;
+            }
+            f32(y.ln1w, p + "ln1.weight", E); f32(y.ln1b, p + "ln1.bias", E);
+            f32(y.ln2w, p + "ln2.weight", E); f32(y.ln2b, p + "ln2.bias", E);
+            f32(y.bo, p + "attn_out.bias", E);
+            if (!f32_values(*upb, F, (float*) (image + y.bup), pf)) { er = p + "ffn_up.bias"; ok = false; }
+            f32(y.bdown, p + "ffn_down.bias", E);
+            const char* qkv[3] = {"attn_q", "attn_k", "attn_v"};
+            for (int j = 0; j < 3; ++j) {
+                f32(y.bqkv + (size_t) j * E * 4, p + qkv[j] + ".bias", E);
+                exl3(y.wqkv + (size_t) j * E * E * 2, p + qkv[j], E, E, E, E);
+            }
+            exl3(y.wo, p + "attn_out", E, E, E, E);
+            exl3(y.wup, p + "ffn_up", E, pf, F, E);
+            exl3(y.wdown, p + "ffn_down", pf, E, E, F);
+        }
+        for (int l = 0; ok && !f16 && l < layers; ++l) {
             const std::string p = "v.blk." + std::to_string(l) + ".";
             const LayerOff& y = LO[l];
             f32(y.ln1w, p + "ln1.weight", E); f32(y.ln1b, p + "ln1.bias", E);
@@ -352,20 +436,20 @@ struct CudaEncoder::Impl {
         auto at = [&](size_t off) { return arena + off; };
         wpatch = (float*) at(o_wpatch); wpatch2 = (float*) at(o_wpatch2); bpatch = (float*) at(o_bpatch); pos = (float*) at(o_pos);
         postw = (float*) at(o_postw); postb = (float*) at(o_postb); bm0 = (float*) at(o_bm0); bm2 = (float*) at(o_bm2);
-        wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
+        wm0 = at(o_wm0); wm2 = at(o_wm2);
         L.resize(layers);
         for (int l = 0; l < layers; ++l) {
             const LayerOff& o = LO[l];
             Layer& y = L[l];
             y.ln1w = (float*) at(o.ln1w); y.ln1b = (float*) at(o.ln1b); y.ln2w = (float*) at(o.ln2w); y.ln2b = (float*) at(o.ln2b);
             y.bqkv = (float*) at(o.bqkv); y.bo = (float*) at(o.bo); y.bup = (float*) at(o.bup); y.bdown = (float*) at(o.bdown);
-            y.wqkv = (__nv_bfloat16*) at(o.wqkv); y.wo = (__nv_bfloat16*) at(o.wo);
-            y.wup = (__nv_bfloat16*) at(o.wup); y.wdown = (__nv_bfloat16*) at(o.wdown);
+            y.wqkv = at(o.wqkv); y.wo = at(o.wo);
+            y.wup = at(o.wup); y.wdown = at(o.wdown);
         }
         size_t cur = wbytes;
         auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
         d_patches = (float*) next(w.patches); x = (float*) next(w.x); g = (float*) next(w.g);
-        act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
+        act = next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
@@ -390,7 +474,7 @@ struct CudaEncoder::Impl {
         nmax = 0;
     }
 
-    bool init(const Mmproj& m, int max_tokens, std::string& e) {
+    bool init(const Mmproj& m, int max_tokens, std::string& e, const Exl3Rebuild& rebuild) {
         if (max_tokens <= 0 || max_tokens > INT_MAX / 4) { e = "invalid max_tokens"; return false; }
         if (own) {
             const basalt::core::OnDevice od(device);
@@ -398,7 +482,7 @@ struct CudaEncoder::Impl {
             cudaFree(own);
             own = nullptr;
         }
-        if (!stage(m, false, e)) return false;
+        if (!stage(m, false, e, rebuild)) return false;
         if (!create(e)) { release_image(); return false; }
         const basalt::core::OnDevice od(device);
         void* base = nullptr;
@@ -446,9 +530,10 @@ struct CudaEncoder::Impl {
             std::vector<float> h(count);
             if (!bf) CK(cudaMemcpy(h.data(), dev, count * 4, cudaMemcpyDeviceToHost));
             else {
-                std::vector<__nv_bfloat16> b(count);
+                std::vector<uint16_t> b(count);
                 CK(cudaMemcpy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < count; ++i) h[i] = __bfloat162float(b[i]);
+                for (size_t i = 0; i < count; ++i)
+                    h[i] = f16 ? __half2float(__ushort_as_half(b[i])) : __bfloat162float(__ushort_as_bfloat16(b[i]));
             }
             tap(name, h.data(), count);
             return true;
@@ -463,25 +548,25 @@ struct CudaEncoder::Impl {
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
             const Layer& y = L[l];
-            launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
+            launch_layernorm(x, y.ln1w, y.ln1b, act, f16, n, E, eps, stream);
+            if (!gemm16(act, y.wqkv, g, n, 3 * E, E)) return false;
             launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
+            launch_attention(qh, kh, vh, act, f16, n, 0, n, D, scale_log2, stream);
+            if (!gemm16(act, y.wo, g, n, E, E)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
-            launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
-            launch_bias_gelu(g, y.bup, act, n, F, stream);
-            if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
+            launch_layernorm(x, y.ln2w, y.ln2b, act, f16, n, E, eps, stream);
+            if (!gemm16(act, y.wup, g, n, F, E)) return false;
+            launch_bias_gelu(g, y.bup, act, f16, n, F, stream);
+            if (!gemm16(act, y.wdown, g, n, E, F)) return false;
             launch_bias_residual(x, g, y.bdown, n, E, stream);
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
-        launch_layernorm(x, postw, postb, act, n, E, eps, stream);
+        launch_layernorm(x, postw, postb, act, f16, n, E, eps, stream);
         if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
-        launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+        if (!gemm16(act, wm0, g, m, 4 * E, 4 * E)) return false;
+        launch_bias_gelu(g, bm0, act, f16, m, 4 * E, stream);
+        if (!gemm16(act, wm2, g, m, proj, 4 * E)) return false;
         launch_bias_copy(g, bm2, d_out, m, proj, stream);
         out.resize((size_t) m * proj);
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
@@ -496,8 +581,8 @@ struct CudaEncoder::Impl {
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() = default;
 
-bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
-    if (impl_->init(mp, max_tokens, err)) return true;
+bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err, const Exl3Rebuild& rebuild) {
+    if (impl_->init(mp, max_tokens, err, rebuild)) return true;
     if (err.empty()) err = impl_->err;
     return false;
 }
@@ -506,7 +591,9 @@ bool CudaEncoder::encode(const std::vector<float>& patches, Size canvas, std::ve
     return impl_->run(patches, canvas, out, tap);
 }
 
-bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
+bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err, const Exl3Rebuild& rebuild) {
+    return impl_->stage(mp, pinned, err, rebuild);
+}
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }

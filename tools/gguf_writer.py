@@ -22,6 +22,8 @@ from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 # writable ggml_type ids, matching GGML_TYPES in gguf_reader.py
 TYPE_IDS = {"F32": 0, "F16": 1, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "IQ2_XXS": 16, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20,
             "MXFP4": 39, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43}
+# EXL3 matrices (exllamav3 trellis): type 160 + K2, named EXL3_<K> (EXL3_<K>H for a half-integer K), as gguf_reader.py
+TYPE_IDS.update({f"EXL3_{k2 // 2}" + ("H" if k2 % 2 else ""): 160 + k2 for k2 in (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16)})
 DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,

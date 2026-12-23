@@ -110,8 +110,36 @@ def checkpoint_tensors(second_shard_layers):
             for proj, (k, n) in (("down_proj", (FF, H)), ("gate_proj", (H, FF)), ("up_proj", (H, FF))):
                 exl3(target, f"{p}mlp.experts.{e}.{proj}", k, n, 10)
     mtp_tensors(first)
+    vision_tensors(first)
     return first, second
 
+
+VE, VF, VD = 128, 256, 2   # the vision tower's width, MLP width and depth
+
+
+def vision_tensors(t):
+    """The vision tower as turboderp stores it: EXL3 projections (K 6) with F16 biases, F16 norms and patch embedding,
+    BF16 position table, and the fused BF16 qkv copy exllamav3 does not run."""
+    v = "model.visual."
+    for l in range(VD):
+        b = f"{v}blocks.{l}."
+        for stem, (k, n) in (("attn.q_proj", (VE, VE)), ("attn.k_proj", (VE, VE)), ("attn.v_proj", (VE, VE)),
+                             ("attn.proj", (VE, VE)), ("mlp.linear_fc1", (VE, VF)), ("mlp.linear_fc2", (VF, VE))):
+            exl3(t, b + stem, k, n, 12)
+            plain(t, b + stem + ".bias", "F16", (n,))
+        plain(t, b + "attn.qkv.weight", "BF16", (3 * VE, VE))
+        plain(t, b + "attn.qkv.bias", "BF16", (3 * VE,))
+        for nm in ("norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"):
+            plain(t, b + nm, "F16", (VE,))
+    exl3(t, v + "merger.linear_fc1", 4 * VE, 4 * VE, 12)
+    plain(t, v + "merger.linear_fc1.bias", "F16", (4 * VE,))
+    exl3(t, v + "merger.linear_fc2", 4 * VE, H, 12)
+    plain(t, v + "merger.linear_fc2.bias", "F16", (H,))
+    plain(t, v + "merger.norm.weight", "F16", (VE,))
+    plain(t, v + "merger.norm.bias", "F16", (VE,))
+    plain(t, v + "patch_embed.proj.weight", "F16", (VE, 3, 2, 16, 16))
+    plain(t, v + "patch_embed.proj.bias", "F16", (VE,))
+    plain(t, v + "pos_embed.weight", "BF16", (64, VE))
 
 
 def mtp_tensors(t):
@@ -217,7 +245,11 @@ def build_checkpoint(d: Path) -> Path:
           "hc_count": HC, "hc_lowrank": HC_LR, "indexer_n_heads": 4, "indexer_head_dim": 128,
           "indexer_budget": 512, "indexer_compress_ratio": 4, "ple_conv_kernel_size": 4, "eos_token_id": 1,
           "ngram_size": 3, "heads_per_ngram": 8, "bos_token_id": 0}
-    config = {"model_type": "qwen4_exp", "text_config": tc, "image_token_id": 9,
+    # the stored MLP is wider than the config's, as turboderp pads it
+    vc = {"hidden_size": VE, "intermediate_size": VF - 16, "depth": VD, "num_heads": 2, "patch_size": 16,
+          "temporal_patch_size": 2, "spatial_merge_size": 2, "out_hidden_size": H, "hidden_act": "gelu_pytorch_tanh"}
+    (d / "preprocessor_config.json").write_text(json.dumps({"image_mean": [0.5] * 3, "image_std": [0.5] * 3}))
+    config = {"model_type": "qwen4_exp", "text_config": tc, "vision_config": vc, "image_token_id": 9,
               "quantization_config": {"quant_method": "exl3", "version": "1.4.4", "bits": 5.05, "head_bits": 6,
                                       "vision_bits": 6, "mtp_bits": 5, "codebook": "mul1"}}
     (d / "config.json").write_text(json.dumps(config))
@@ -447,7 +479,7 @@ class BuildTest(CheckpointFixture):
         super().setUpClass()
         cls.out = Path(cls.tmp.name) / "exl3.basalt"
         XP.build(argparse.Namespace(out=str(cls.out), checkpoint=str(cls.dir), name="synthetic", workers=2,
-                                    force=False, no_vision=True), CV.Job, CV.fingerprint, CV.die)
+                                    force=False, no_vision=False), CV.Job, CV.fingerprint, CV.die)
         cls.m = ModelFile(str(cls.out))
         cls.meta = json.loads(cls.m.read("meta"))
 
@@ -580,6 +612,44 @@ class BuildTest(CheckpointFixture):
             self.assertIn(name, rows)
         self.assertEqual(self.meta["mtp"]["experts"], NE)
         self.assertEqual(len(self.meta["conversions"]["mtp"]), 9)   # the nine norms, +1 in F32
+
+    def test_vision_tower_is_the_checkpoint_tensors(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from gguf_reader import GGUFFile
+        off, size = self.m.section("vision/mmproj")
+        p = Path(self.tmp.name) / "mmproj.gguf"
+        with open(self.out, "rb") as f:
+            f.seek(off)
+            p.write_bytes(f.read(size))
+        g = GGUFFile(p)
+        t = {x.name: x for x in g.tensors}
+        blob = p.read_bytes()
+
+        def data(n):
+            x = t[n]
+            nb = x.expected_bytes()
+            return blob[g.data_start + x.offset:g.data_start + x.offset + nb]
+        raw = lambda n: self.ck.raw(n).tobytes()
+        v = "model.visual."
+        self.assertEqual(g.metadata["clip.projector_type"], "qwen3vl_merger")
+        self.assertEqual(g.metadata["clip.vision.block_count"], VD)
+        for l in range(VD):
+            b, c = f"{v}blocks.{l}.", f"v.blk.{l}."
+            for stem, dst in (("attn.q_proj", "attn_q"), ("attn.v_proj", "attn_v"), ("mlp.linear_fc2", "ffn_down")):
+                self.assertEqual(t[c + dst + ".weight"].type_name, "EXL3_6")
+                self.assertEqual(data(c + dst + ".weight"), raw(b + stem + ".trellis"))
+                self.assertEqual(data(c + dst + ".exl3_suh"), raw(b + stem + ".suh"))
+                self.assertEqual(data(c + dst + ".exl3_svh"), raw(b + stem + ".svh"))
+                self.assertEqual(data(c + dst + ".bias"), raw(b + stem + ".bias"))
+            self.assertEqual(data(c + "ln2.bias"), raw(b + "norm2.bias"))
+            self.assertNotIn(c + "attn_qkv.weight", t)
+        self.assertEqual(data("mm.2.weight"), raw(v + "merger.linear_fc2.trellis"))
+        self.assertEqual(data("v.post_ln.weight"), raw(v + "merger.norm.weight"))
+        self.assertEqual(data("v.position_embd.weight"), raw(v + "pos_embed.weight"))
+        pw = self.ck.raw(v + "patch_embed.proj.weight").view("<f2").reshape(VE, 3, 2, 16, 16)
+        self.assertEqual(data("v.patch_embd.weight"), np.ascontiguousarray(pw[:, :, 0]).tobytes())
+        self.assertEqual(data("v.patch_embd.weight.1"), np.ascontiguousarray(pw[:, :, 1]).tobytes())
+        self.assertEqual(self.meta["vision"]["projector"], "qwen3vl_merger")
 
     def test_with_sections_from_an_exl3_checkpoint_is_refused(self):
         argv = sys.argv
