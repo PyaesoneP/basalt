@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <random>
 #include <string>
 #include <thread>
@@ -192,13 +193,15 @@ int main(int argc, char** argv) {
     };
     int bad = check("one list", false);
 
-    if (bench) {   // a decode layer: 15 experts, 2 tokens each, at a few worker counts (the parts' cut moves with them)
-        const int n = 15, nt = 2, reps = 50;
+    // a decode layer of 15 experts, 2 tokens each, at a few worker counts (the parts' cut moves with them); then the
+    // experts read late, alone or a few together, at every worker
+    const auto time_layer = [&](int n, std::initializer_list<int> worker_counts, int reps) {
+        const int nt = 2;
         std::vector<std::vector<float>> got((size_t) n * nt, std::vector<float>(H));
         std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
         uint64_t bytes = 0;
         for (int e = 0; e < n; ++e) bytes += experts[(size_t) (e % (int) experts.size())].blob.size();
-        for (int wk : {2, 4, 8, W}) {
+        for (int wk : worker_counts) {
             pool.set_active_workers(wk);
             std::vector<double> us;
             for (int r = 0; r < reps; ++r) {
@@ -220,6 +223,11 @@ int main(int argc, char** argv) {
             std::printf("  %d experts x %d tokens, %d workers + host: median %.1f us (%.1f GB/s over the experts' bytes)\n", n, nt,
                         wk, med, med > 0 ? (double) bytes / med / 1e3 : 0.0);
         }
+        pool.set_active_workers(W);
+    };
+    if (bench) {
+        time_layer(15, {2, 4, 8, W}, 50);
+        for (int n : {1, 2, 4, 8, 12}) time_layer(n, {W}, 400);
     }
     // The grouped cut (split_by_groups, mode 9): a worker takes its L3 group's band range first.  Most machines report
     // one L3 group; split its processors in half so the path runs here too (the pinning may be refused: then it is

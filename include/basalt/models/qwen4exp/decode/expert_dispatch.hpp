@@ -134,7 +134,7 @@ struct ExpertDispatch {
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// the run section split: blob_wait stalls (a staged blob's read not done yet) against the pool's own execution
     double ms_readwait = 0, ms_poolrun = 0;
-    int64_t n_waits = 0, n_waited = 0;   ///< blob_wait calls, and of those the ones that actually blocked
+    int64_t n_waits = 0, n_waited = 0;   ///< batches of blobs run as their reads landed, and of those the ones that waited for one
     int64_t n_fills = 0;                 ///< blobs of these layers a file read had to produce (pending)
     double fill_mb = 0;                  ///< their bytes, the blob size of the layer read
     std::vector<float> ram_heat;   ///< the RAM copy's re-rank: routed entries per (layer, expert), halved per request
