@@ -40,6 +40,24 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (!bf16 && (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                   !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err)))
         return false;
+    // the indexer's projections as the pack stores them: an EXL3 checkpoint's native matrices on the q8_1 rows (the
+    // attention's are native then too, so the rows are quantized), or 16-bit ones on the fp32 rows, all n at once or
+    // one row at a time
+    if ((wik->native_data == nullptr) != (wiq->native_data == nullptr) || (wik->native_data != nullptr && bf16)) {
+        err = v.name("indexer.*_proj.weight") + ": native indexer projections need each other and a native attention";
+        return false;
+    }
+    auto idx_proj = [&](const WeightRef* w, float* y, int64_t n_out, bool rows, cudaStream_t q) {
+        if (w->native_data) {
+            dense_proj(0, w->native_type, w->native_data, v_.xq_, y, (int) N, (int) n_out, n, q);
+        } else if (rows) {
+            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w->data, w16_format(*w), y, n_out, N, n_out, n, q);
+        } else {
+            for (int t = 0; t < T; ++t)
+                bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) w->data, w16_format(*w), y + t * n_out, (int) N,
+                                    (int) n_out, q);
+        }
+    };
     // a projection of the mixed rows into n_out columns of y
     auto in_proj = [&](int tag, const WeightRef* w, float* y, int64_t n_out, cudaStream_t q) {
         if (bf16) return bf16_rows(w, xm, N, y, n_out, N, n_out, n, q, err);
@@ -115,8 +133,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, w16_format(*wik), idx_raw, ID, N, ID,
-                                      n, v_.qs_[2]);
+            idx_proj(wik, idx_raw, ID, true, v_.qs_[2]);
         }
         {
             QsaDecKvPost ia = kv_post_args();
@@ -126,8 +143,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_,
-                                      IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+            idx_proj(wiq, v_.qidx_, IQ * ID, true, v_.qs_[1]);
         }
         {
             PdlScope pz(pdl, true);
@@ -168,9 +184,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
         if (!read_q8 && !bf16) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, w16_format(*wik), idx_raw, ID, N, ID, n, cs);
-        else for (int t = 0; t < T; ++t)
-            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, w16_format(*wik), idx_raw + t * ID, (int) N, (int) ID, cs);
+        idx_proj(wik, idx_raw, ID, qb, cs);
         stamp(l, 7);
         if (!in_proj(32, wk, v_.kcur_, NKV * HD, cs) || !in_proj(32, wv, v_.vcur_, NKV * HD, cs)) return false;
     }
@@ -217,15 +231,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     {
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         if (!in_proj(8, wq, v_.qfull_, NH * 2 * HD, cs)) return false;
-        if ((fused_pre || fused_q4) && (qb || fused_q4))
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_,
-                                      IQ * ID, N, IQ * ID, n, cs);
+        if ((fused_pre || fused_q4) && (qb || fused_q4)) idx_proj(wiq, v_.qidx_, IQ * ID, true, cs);
     }
     if (fused_pre || fused_q4) {   // the query split, norms, RoPEs (and the rotation, for q4_0) in one launch
         if (qb || fused_q4) {}   // the indexer query projection ran above
-        else for (int t = 0; t < T; ++t)
-            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_ + t * IQ * ID, (int) N,
-                                (int) (IQ * ID), cs);
+        else idx_proj(wiq, v_.qidx_, IQ * ID, false, cs);
         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
     } else if (qb) {
         if (cudaMemcpy2DAsync(v_.qcur_, (size_t) HD * 4, v_.qfull_, (size_t) HD * 2 * 4,

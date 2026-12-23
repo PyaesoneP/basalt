@@ -45,6 +45,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
 }
 bool w16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* x_h, const uint16_t* x_bf, float* Y, int64_t T,
               const std::string& name, std::string& err, int64_t ldy) {
+    if (w->native_data) return native_proj(gm, w, x_h, Y, T, name, err, ldy);   // an EXL3 checkpoint's indexer
     if (!core::is_w16(*w) || !w->data) { err = "prefill: " + name + " is not a resident BF16 or F16 tensor"; return false; }
     const basalt::kernels::W16 fmt = core::w16_format(*w);
     gm.w16_w(fmt == basalt::kernels::W16::F16 ? x_h : x_bf, (const uint16_t*) w->data, fmt, Y, T, w->ne1 > 0 ? w->ne1 : 1,

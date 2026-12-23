@@ -307,7 +307,11 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         const basalt::kernels::QsaShapes qs = shapes_of(g);
         const int64_t NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads, ID = g.idx_key_dim;
         dense_proj(8, wq->native_type, wq->native_data, a->xq, a->qfull, (int) N, (int) (NH * 2 * HD), n, s);
-        bf16_gemv_fp32_mmvf_multi(a->mixed, N, (const uint16_t*) wiq->data, w16_format(*wiq), a->qidx, IQ * ID, N, IQ * ID, n, s);
+        if (wiq->native_data != nullptr)   // an EXL3 checkpoint's indexer, on the q8_1 rows the query read
+            dense_proj(0, wiq->native_type, wiq->native_data, a->xq, a->qidx, (int) N, (int) (IQ * ID), n, s);
+        else
+            bf16_gemv_fp32_mmvf_multi(a->mixed, N, (const uint16_t*) wiq->data, w16_format(*wiq), a->qidx, IQ * ID, N, IQ * ID,
+                                      n, s);
         QsaDecQPost qp;
         qp.q_full = a->qfull; qp.qcur = a->qcur; qp.pos_q = pos_;
         qp.q_norm = (const float*) wqn->data; qp.q_idx = a->qidx; qp.pos_i = pos_ + (size_t) max_t_ * (NH + NKV);
