@@ -65,6 +65,14 @@ length alone, so the same conversation finds the same experts on the card. When 
 `--ram-reserve-mib` the request is refused and the conversation stays. A layer-by-layer read's rows (48 KiB each) are pinned
 for its length and given back after it, down to 192 MiB.
 
+On four Hermes requests of 34K to 47K tokens at `--max-context 1048576 --kv-resident 1 --spec 4` (two sessions each, GPU
+power limit 130 W), against the same engine with both reserved for the whole context:
+
+| Memory for | Decode | Major faults a token | Expert tier hit rate | A turn's 1.8K / 5.6K new tokens read in |
+| --- | --- | --- | --- | --- |
+| the conversation | 18.7 and 19.3 tok/s | 76–151 | 20–26% | 11.3–11.8 s / 11.6–12.3 s |
+| the whole context | 11.2 and 12.0 tok/s | 208–295 | 12–13% | 14.1 s / 14.4–16.7 s |
+
 ## Experts
 
 - **VRAM:** what the card has left after the dense weights, the KV cache and the prompt path holds experts, filled from routing as
