@@ -14,11 +14,11 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/options.hpp"
 
 #include <algorithm>
-#include <sys/resource.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -279,14 +279,12 @@ struct Experts::Impl {
         const cpu::NativeFmt& f = cpu::expert_layout().fmt[(size_t) layer];
         for (int r = 0; r < rows; ++r)
             if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        rusage ru0{}, ru1{};
-        getrusage(RUSAGE_SELF, &ru0);
+        const int64_t mf0 = platform::process_use().hard_faults;
         pool->start_split_multi_native(f, jobs.data(), nj);
         pool->finish_split_multi_native();
-        getrusage(RUSAGE_SELF, &ru1);
+        const int64_t mf = platform::process_use().hard_faults - mf0;
         const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count();
         pool_ns.fetch_add(ns, std::memory_order_relaxed);
-        const int64_t mf = (int64_t) (ru1.ru_majflt - ru0.ru_majflt);
         if (mf > 0) {
             fault_visits.fetch_add(1, std::memory_order_relaxed);
             fault_ns.fetch_add(ns, std::memory_order_relaxed);

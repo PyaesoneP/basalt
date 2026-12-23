@@ -6,12 +6,11 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/stager.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
-
-#include <sys/mman.h>
 
 #include <cublas_v2.h>
 
@@ -229,7 +228,6 @@ void PromptPath::stager_start(int l) {
     // its missing pages are asked of the drive at once (their runs alone, all the layer's together) and the stager
     // copies it from the mapping, waiting only on those; a blob held in RAM is copied from there too. The OS file
     // cache holds pages, not experts: most of its experts are partly there.
-    const size_t pg = 4096;
     for (int e = 0; e < m_.geo().n_expert; ++e) {
         int fd = -1;
         uint64_t off = 0;
@@ -237,21 +235,10 @@ void PromptPath::stager_start(int l) {
         const uint8_t* b = file ? src.mapped_blob(l, e) : src.blob(l, e);
         prefill::Stager::Job j = prefill::make_job(src, l, e, b, bb);
         if (file && b != nullptr) {
-            const uintptr_t a0 = (uintptr_t) b & ~(pg - 1);
-            const size_t np = ((uintptr_t) b + bb - a0 + pg - 1) / pg;
-            resident_.resize(np);
-            size_t have = 0;
-            if (mincore((void*) a0, np * pg, resident_.data()) == 0)
-                for (size_t i = 0; i < np; ++i) have += resident_[i] & 1u;
-            if (have * 2 >= np) {
-                for (size_t i = 0; i < np && have < np;) {
-                    if (resident_[i] & 1u) { ++i; continue; }
-                    size_t k = i;
-                    while (k < np && !(resident_[k] & 1u)) ++k;
-                    (void) madvise((void*) (a0 + i * pg), (k - i) * pg, MADV_WILLNEED);
-                    missing_ += (int64_t) (k - i);
-                    i = k;
-                }
+            const platform::CachedPages c = platform::cached_pages(b, bb, resident_);
+            if (c.cached * 2 >= c.pages) {
+                platform::prefetch_missing(b, resident_);
+                missing_ += (int64_t) (c.pages - c.cached);
                 j.fd = -1, j.off = 0;   // the mapping's bytes, from RAM
                 ++cached_;
             }
