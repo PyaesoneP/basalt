@@ -109,7 +109,45 @@ def checkpoint_tensors(second_shard_layers):
             # the file order of a region: down first, then gate and up (as the checkpoint stores it)
             for proj, (k, n) in (("down_proj", (FF, H)), ("gate_proj", (H, FF)), ("up_proj", (H, FF))):
                 exl3(target, f"{p}mlp.experts.{e}.{proj}", k, n, 10)
+    mtp_tensors(first)
     return first, second
+
+
+
+def mtp_tensors(t):
+    """The checkpoint's MTP layer, named as turboderp's: EXL3 projections and experts (K 4), F16 router, gates and
+    hyper-connection matrices, BF16 and F16 norms."""
+    m = "mtp."
+    p = m + "layers.0."
+    plain(t, m + "pre_fc_norm_hidden.weight", "F16", (HC_DIM,))
+    plain(t, m + "pre_fc_norm_embedding.weight", "BF16", (H,))
+    exl3(t, m + "fc_hidden", H, H, 12)
+    exl3(t, m + "fc_embedding", H, H, 12)
+    for e in range(NE):
+        for proj, (k, n) in (("down_proj", (FF, H)), ("gate_proj", (H, FF)), ("up_proj", (H, FF))):
+            exl3(t, f"{p}mlp.experts.{e}.{proj}", k, n, 8)
+    exl3(t, p + "mlp.shared_expert.gate_proj", H, FF, 8)
+    exl3(t, p + "mlp.shared_expert.up_proj", H, FF, 8)
+    exl3(t, p + "mlp.shared_expert.down_proj", FF, H, 8)
+    plain(t, p + "mlp.shared_expert_gate.weight", "F16", (1, H))
+    plain(t, p + "mlp.gate.weight", "F16", (NE, H))
+    for hc in ("attn", "mlp"):
+        plain(t, p + f"{hc}_hyper_connection.input_mix_weight_down.weight", "F16", (HC_LR, HC_DIM))
+        plain(t, p + f"{hc}_hyper_connection.input_mix_weight_up.weight", "F16", (HC_DIM, HC_LR))
+        plain(t, p + f"{hc}_hyper_connection.block_inject_weight.weight", "F16", (HC, HC_DIM))
+        plain(t, p + f"{hc}_hyper_connection.hc_norm.weight", "F16", (HC_DIM,))
+    exl3(t, p + "self_attn.indexer.index_qk_proj", H, QK_ROWS + 128, 8)
+    plain(t, p + "self_attn.indexer.k_layernorm.weight", "BF16", (128,))
+    plain(t, p + "self_attn.indexer.q_layernorm.weight", "BF16", (128,))
+    exl3(t, p + "self_attn.q_proj", H, 256, 16)
+    exl3(t, p + "self_attn.k_proj", H, 128, 16)
+    exl3(t, p + "self_attn.v_proj", H, 128, 16)
+    exl3(t, p + "self_attn.o_proj", 128, H, 16)
+    plain(t, p + "self_attn.q_norm.weight", "BF16", (64,))
+    plain(t, p + "self_attn.k_norm.weight", "BF16", (64,))
+    plain(t, m + "hyper_connection_mixer.input_mix_weight_down.weight", "F16", (HC_LR, HC_DIM))
+    plain(t, m + "hyper_connection_mixer.input_mix_weight_up.weight", "F16", (HC_DIM, HC_LR))
+    plain(t, m + "hyper_connection_mixer.hc_norm.weight", "F16", (HC_DIM,))
 
 
 def write_safetensors(path, tensors):
@@ -473,6 +511,75 @@ class BuildTest(CheckpointFixture):
         self.assertEqual(self.tensor_bytes("blk.0.ffn_gate_shexp.exl3_svh"),
                          self.ck.raw("model.language_model.layers.0.mlp.shared_expert.gate_proj.svh").tobytes())
         self.assertEqual(self.tensor_bytes("token_embd.weight"), self.ck.raw(L + "embed_tokens.weight").tobytes())
+
+    def mtp_rows(self):
+        rows = {}
+        for line in self.section_bytes("mtp/dense.index").decode().splitlines():
+            if line.startswith("#"):
+                continue
+            f = line.split()
+            rows[f[0]] = (f[1], int(f[2]), int(f[3]), int(f[4]), int(f[5]))
+        return rows
+
+    @staticmethod
+    def blob(raw, base):
+        """An EXL3 matrix's device blob built here from the raw tensors: trellis | suh | svh, each from a 256 B boundary."""
+        a = lambda n: (n + 255) // 256 * 256
+        tr, suh, svh = (raw(base + x).tobytes() for x in (".trellis", ".suh", ".svh"))
+        return tr + bytes(a(len(tr)) - len(tr)) + suh + bytes(a(len(suh)) - len(suh)) + svh + bytes(a(len(svh)) - len(svh))
+
+    def test_drafter_sections_hold_the_checkpoint_layer(self):
+        for want in ("mtp/dense", "mtp/dense.index", "mtp/experts"):
+            self.assertIn(want, self.m.names())
+        rows = self.mtp_rows()
+        moff, _ = self.m.section("mtp/dense")
+        raw = self.ck.raw
+
+        def at(name):
+            kind, r, c, off, nb = rows[name]
+            self.assertEqual(off % 256, 0, name)
+            with open(self.out, "rb") as f:
+                f.seek(moff + off)
+                return f.read(nb)
+
+        p = "mtp.layers.0."
+        # EXL3 projections: the device blob of the stored trellis and scales; rows are outputs
+        for name, src in (("fc_hidden.weight", "mtp.fc_hidden"), ("self_attn.q_proj.weight", p + "self_attn.q_proj"),
+                          ("mlp.shared_expert.down_proj.weight", p + "mlp.shared_expert.down_proj"),
+                          ("self_attn.indexer.index_qk_proj.weight", p + "self_attn.indexer.index_qk_proj")):
+            self.assertEqual(at(name), self.blob(raw, src), name)
+        self.assertEqual(rows["self_attn.q_proj.weight"][:3], ("exl3_176", 256, H))
+        self.assertEqual(rows["mlp.shared_expert.down_proj.weight"][:3], ("exl3_168", H, FF))
+        # 16-bit matrices and rows as stored
+        for name in ("mlp.gate.weight", "mlp.shared_expert_gate.weight", "attn_hyper_connection.block_inject_weight.weight",
+                     "mlp_hyper_connection.input_mix_weight_down.weight"):
+            self.assertEqual(rows[name][0], "f16", name)
+            self.assertEqual(at(name), raw(p + name).tobytes(), name)
+        self.assertEqual(at("hyper_connection_mixer.input_mix_weight_up.weight"),
+                         raw("mtp.hyper_connection_mixer.input_mix_weight_up.weight").tobytes())
+        # norms: F32 of 1 + the stored value
+        for name, src, dt in (("pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_hidden.weight", "<f2"),
+                              ("self_attn.q_norm.weight", p + "self_attn.q_norm.weight", "bf16"),
+                              ("mlp_hyper_connection.hc_norm.weight", p + "mlp_hyper_connection.hc_norm.weight", "<f2")):
+            b = raw(src)
+            v = (b.view("<u2").astype(np.uint32) << 16).view(np.float32) if dt == "bf16" else b.view("<f2").astype(np.float32)
+            self.assertEqual(rows[name][0], "f32", name)
+            self.assertEqual(np.frombuffer(at(name), "<f4").tolist(), [float(np.float32(1) + x) for x in v], name)
+        # the experts: in id order, gate | up | down device blobs each
+        kind, ff, n_embd, _, blob = rows["experts"]
+        self.assertEqual((kind, ff, n_embd), ("exl3_168", FF, H))
+        want = [b"".join(self.blob(raw, f"{p}mlp.experts.{e}.{pr}") for pr in ("gate_proj", "up_proj", "down_proj"))
+                for e in range(NE)]
+        self.assertEqual(len(want[0]), blob)
+        self.assertTrue(self.same_bytes("mtp/experts", want))
+        # every name the engine's drafter reads, and the hyper-connection copies the engine adopts
+        for name in ("fc_embedding.weight", "pre_fc_norm_embedding.weight", "self_attn.k_proj.weight",
+                     "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.k_norm.weight",
+                     "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight",
+                     "attn_hyper_connection.hc_norm.weight", "hyper_connection_mixer.hc_norm.weight"):
+            self.assertIn(name, rows)
+        self.assertEqual(self.meta["mtp"]["experts"], NE)
+        self.assertEqual(len(self.meta["conversions"]["mtp"]), 9)   # the nine norms, +1 in F32
 
     def test_with_sections_from_an_exl3_checkpoint_is_refused(self):
         argv = sys.argv

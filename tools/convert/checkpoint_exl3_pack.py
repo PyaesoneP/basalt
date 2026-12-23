@@ -2,9 +2,10 @@
 
 Every tensor the checkpoint's model runs is in the pack as the checkpoint stores it: the EXL3 linears as their
 trellis, suh and svh; the routed experts as their checkpoint regions (experts.exl3); the n-gram table as its file
-(ngram); the F16, BF16 and F32 tensors in their own dtype. The only changes are exact moves: GDN value-head rows and
-whole trellis tiles in the GGUF order, and the indexer's fused q/k projection split on a Hadamard block. The RMSNorm's
-+1 and A's -exp(A_log) are left to the engine. The tokenizer and metadata come from the checkpoint's files. The pack
+(ngram); the drafter's layer from its own tensors (checkpoint_exl3_mtp.py); the F16, BF16 and F32 tensors in their own
+dtype. The only changes are exact moves: GDN value-head rows and whole trellis tiles in the GGUF order, and the indexer's
+fused q/k projection split on a Hadamard block. The main model's RMSNorm +1 and A's -exp(A_log) are left to the engine;
+the drafter's norms carry the +1 as F32 (the same exact sum). The tokenizer and metadata come from the checkpoint's files. The pack
 names no file outside itself.
 
     build(args, Job, fingerprint, die)   # args: checkpoint, out, name, workers, force, no_vision
@@ -25,6 +26,7 @@ import arch as A  # noqa: E402
 from arch.qwen4exp import Qwen4ExpStored  # noqa: E402
 import checkpoint as C  # noqa: E402
 import checkpoint_exl3 as X  # noqa: E402
+import checkpoint_exl3_mtp as M  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 
@@ -45,6 +47,7 @@ def build(a, Job, fingerprint, die) -> None:
         dense_src = C.CheckpointDense(ck)
         experts = X.Experts(ck)
         ngram = X.NgramIndex(ck)
+        mtp = M.sections(ck)
         kv = C.model_kv(ck, S.PLE_DIM, None, a.name, ngram=ngram.vectors)
         kv.update(X.provenance(ck))
         dense = S.Dense(dense_src, False, Qwen4ExpStored())
@@ -70,6 +73,10 @@ def build(a, Job, fingerprint, die) -> None:
                 raise S.ConvertError(f"experts.exl3 is {w.entries[-1][2]} B, the regions make {experts.region_total}")
             job.file("ngram", ngram.path)
             job.bytes("ngram.idx", ngram.text.encode("utf-8"))
+            if mtp is not None:   # the drafter (a checkpoint without an MTP layer has none)
+                job.chunks("mtp/dense", mtp.dense_chunks())
+                job.bytes("mtp/dense.index", mtp.index_text)
+                job.chunks("mtp/experts", mtp.expert_chunks())
             t = time.time()
             items = dense_src.gguf_items()
             parts, names = [], []
@@ -96,9 +103,10 @@ def build(a, Job, fingerprint, die) -> None:
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck_files],
                 "gguf_kv": kv,
                 "tensors": tens,
-                "conversions": {"lossless": True, "compat_bf16": False, "tensors": list(dense_src.records.values())},
+                "conversions": {"lossless": True, "compat_bf16": False, "tensors": list(dense_src.records.values()),
+                                "mtp": mtp.records if mtp is not None else []},
                 "license": A.for_architecture("qwen4exp").license(kv),
-                "mtp": None,
+                "mtp": mtp.describe() if mtp is not None else None,
                 "vision": None,
                 "checkpoint": {**X.describe(ck, experts, ngram, config_sha),
                                "dense": {"from": {f: srcs.count(f) for f in sorted(set(srcs))},

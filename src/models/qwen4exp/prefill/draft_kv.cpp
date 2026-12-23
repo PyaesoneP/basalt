@@ -36,17 +36,23 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
+    using Mat = core::MtpDrafter::Mat;
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
-    const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
+    const Mat w_fe = mtp.tensor_mat("fc_embedding.weight");
     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
-    const void* w_fh = mtp.tensor_q8("fc_hidden.weight");
+    const Mat w_fh = mtp.tensor_mat("fc_hidden.weight");
     const float* w_hn = mtp.tensor_f32("attn_hyper_connection.hc_norm.weight");
-    const uint16_t* w_dn = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_down.weight");
-    const uint16_t* w_up = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_up.weight");
-    const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
-    const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
+    // the hyper-connection matrices in their stored format (BF16, or an EXL3 checkpoint's F16): the read's 16-bit rows
+    // follow it, as the prompt path's layers do (prefill/layer.cpp)
+    basalt::kernels::W16 hf = basalt::kernels::W16::Bf16, hf_up = basalt::kernels::W16::Bf16;
+    const uint16_t* w_dn = mtp.tensor_w16("attn_hyper_connection.input_mix_weight_down.weight", &hf);
+    const uint16_t* w_up = mtp.tensor_w16("attn_hyper_connection.input_mix_weight_up.weight", &hf_up);
+    const Mat w_k = mtp.tensor_mat("self_attn.k_proj.weight");
+    const Mat w_v = mtp.tensor_mat("self_attn.v_proj.weight");
     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
-    if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn) return false;
+    if (!w_ne || !w_fe.w || !w_nh || !w_fh.w || !w_hn || !w_dn || !w_up || !w_k.w || !w_v.w || !w_kn || hf != hf_up)
+        return false;
+    const bool hc_f16 = hf == basalt::kernels::W16::F16;
     const core::NativeEmbed* nemb = core::native_embed();
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
     if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
@@ -59,7 +65,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // mixed_h, K and V (KV each), the token id
     // the drafter's Q8_0 matrices through Q8_1 x Q8_0 MMQ - its own pass's integer dot products (mmvq), so its K/V
     // stay close to what the drafter computes itself
-    const bool q8 = mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);
+    const bool q8 = mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV) && w_fe.type == kQ8_0 &&
+                    w_fh.type == kQ8_0 && w_k.type == kQ8_0 && w_v.type == kQ8_0;
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
@@ -98,13 +105,14 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
         mmq::iota(ident, B * g.hc, m.cs);
     }
-    // y[rows, n_out] = x[rows, k] . w^T for a Q8_0 matrix: MMQ from the FP32 rows (bounds slot 0: rows, 1: rows*hc)
-    auto proj = [&](const float* x, const uint16_t* x16, const void* w, float* y, int64_t rows, int64_t n_out,
+    // y[rows, n_out] = x[rows, k] . w^T: a Q8_0 matrix by MMQ from the FP32 rows (bounds slot 0: rows, 1: rows*hc), or
+    // the native GEMM on the F16 rows (an EXL3 checkpoint's matrices, their registered blobs dequantized)
+    auto proj = [&](const float* x, const uint16_t* x16, const Mat& w, float* y, int64_t rows, int64_t n_out,
                     int64_t k, int slot) {
-        if (!q8) { m.gemm.native(x16, kQ8_0, w, y, rows, n_out, k); return; }
+        if (!q8) { m.gemm.native(x16, w.type, w.w, y, rows, n_out, k); return; }
         mmq::quantize(x, nullptr, xq, kQ8_0, k, k, rows, m.cs);
         mmq::Product p;
-        p.w = w; p.type = kQ8_0; p.w_rows = n_out; p.w_cols = k; p.expert_bytes = mmq::matrix_bytes(kQ8_0, n_out, k);
+        p.w = w.w; p.type = kQ8_0; p.w_rows = n_out; p.w_cols = k; p.expert_bytes = mmq::matrix_bytes(kQ8_0, n_out, k);
         p.n = 1; p.xq = xq; p.bounds = bnd + 2 * slot; p.ids = ident; p.total_rows = rows; p.max_rows = rows;
         p.dst = y; p.ld_dst = n_out;
         m.mmq_ctx->run(p, m.cs);
@@ -145,10 +153,10 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
         basalt::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
-        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, false, nb, m.cs);
-        m.gemm.bf16_w(xn16, w_dn, lo, nb, LR, HCN);
-        gr_silu(lo, lo16, false, nb, m.cs);
-        up_mix(m.gemm, w_up, basalt::kernels::W16::Bf16, lo16, gated, Rm, grs, w_hn, mixed, nullptr, mixed_h, nb, m.cs);
+        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, hc_f16, nb, m.cs);
+        m.gemm.w16_w(xn16, w_dn, hf, lo, nb, LR, HCN);
+        gr_silu(lo, lo16, hc_f16, nb, m.cs);
+        up_mix(m.gemm, w_up, hf, lo16, gated, Rm, grs, w_hn, mixed, nullptr, mixed_h, nb, m.cs);
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
