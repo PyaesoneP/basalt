@@ -8,8 +8,6 @@
       "gpu": "0",
       "spec": 0,
       "prefill-cpu-share": 0,
-      "expert-profile": "/home/pyaesonep/q4moe-port/data/qwen4moe-40x256.prof",
-      "expert-profile-save": "/home/pyaesonep/.cache/basalt/qwen4moe-40x256-learned.prof",
       "max-context": 262144,
       "kv": "int8",
       "kv-resident": 32768,
@@ -49,7 +47,6 @@
   },
   "engine": {
     "fit-max-tokens": true,
-    "expert-profile-save": "/home/pyaesonep/.cache/basalt/qwen4exp-48x512-exl3-418-learned.prof",
     "expert-profile-save-every": 10
   }
 }

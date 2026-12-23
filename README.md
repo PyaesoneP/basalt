@@ -26,7 +26,7 @@ pip install -r requirements.txt
 ```
 
 A pack is built from the model's checkpoint with `tools/convert/convert.py` ([model file](docs/model-file.md)). Put the settings in
-`basalt_config.json`:
+`basalt_config.json`, which git ignores (`basalt_config.example.json` is a two-model starting point):
 
 ```json
 {
