@@ -6,7 +6,7 @@
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint EXL3_DIR --out MODEL.basalt --compat-bf16 [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint EXL3_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
 Inputs
@@ -39,15 +39,13 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --dense-q8-0       Q8_0 projections instead of Q6_K (the 8-bit dense variant)
   The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
 
-From an EXL3 (exllamav3) checkpoint (--sections-from with --checkpoint; tools/convert/checkpoint_exl3.py)
+From an EXL3 (exllamav3) checkpoint (--checkpoint alone; tools/convert/checkpoint_exl3_pack.py)
   --checkpoint DIR   turboderp's EXL3 Qwen3.8-Flash-Next checkpoint: config.json with quantization_config quant_method exl3,
-                     the model-NNNNN-of-NNNNN shards and ngram_embedding.safetensors. Every linear stays EXL3 in the gguf
-                     section; the routed experts (experts.layout v8, experts.idx) and the n-gram table (ngram.idx) are read
-                     in place from the checkpoint's files, which the pack names by absolute path, so the checkpoint must stay
-                     where it is. The token embedding stays BF16.
-  --compat-bf16      required: the indexer's projections are decoded to BF16, and an F16 tensor the engine reads as BF16
-                     (the router, the hyper-connections, ...) is rounded to nearest-even; each conversion goes to meta.conversions
-  The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
+                     the model-NNNNN-of-NNNNN shards, ngram_embedding.safetensors and the tokenizer files. Lossless and
+                     self-contained: every linear stays EXL3 (trellis, suh, svh), every expert region and the n-gram file
+                     are copied into the pack byte for byte, and the F16, BF16 and F32 tensors keep their dtype; the only
+                     changes are exact moves (value-head rows, whole trellis tiles, the indexer's q/k split on a Hadamard
+                     block). The drafter and the vision tower come from the checkpoint the same way.
 
 From Qwen's Qwen4-MoE checkpoint (no --sections-from; tools/convert/checkpoint_qwen4moe.py)
   --checkpoint DIR   a checkpoint whose config.json says model_type qwen4_moe: the whole pack from DIR
@@ -466,7 +464,6 @@ def from_checkpoint(a) -> None:
     checkpoint's files); drafter and vision are copied from BASE byte for byte."""
     import multiprocessing
     import checkpoint as C
-    import checkpoint_exl3 as X
     out, src = Path(a.out), Path(a.sections_from)
     partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
@@ -478,20 +475,10 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
-        exl3 = X.is_exl3(ck.config)
-        if exl3 and a.dense_q8_0:
-            die("--dense-q8-0 does not apply to an EXL3 checkpoint, whose projections stay EXL3")
         dense_src = C.CheckpointDense(ck, q6k, compat_bf16=a.compat_bf16)
-        if exl3:
-            experts = X.Experts(ck)
-            ngram = X.NgramIndex(ck)
-            ple = None
-            kv = C.model_kv(ck, S.PLE_DIM, None, a.name, ngram=ngram.vectors)
-            kv.update(X.provenance(ck))
-        else:
-            experts = C.CheckpointExperts(ck)
-            ple = C.ple_table(ck)
-            kv = C.model_kv(ck, S.PLE_DIM, 18 if q6k else 7, a.name)
+        experts = C.CheckpointExperts(ck)
+        ple = C.ple_table(ck)
+        kv = C.model_kv(ck, S.PLE_DIM, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except S.ConvertError as e:
         die(str(e))
@@ -517,13 +504,8 @@ def from_checkpoint(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            if exl3:
-                job.bytes("experts.layout", experts.layout_text().encode("utf-8"))
-                job.bytes("experts.idx", experts.index_text().encode("utf-8"))
-                job.bytes("ngram.idx", ngram.text.encode("utf-8"))
-            else:
-                job.chunks("experts", experts.chunks(pool))
-                job.bytes("experts.layout", experts.layout_text())
+            job.chunks("experts", experts.chunks(pool))
+            job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             items = dense_src.gguf_items()
             parts, names = [], []
@@ -531,13 +513,10 @@ def from_checkpoint(a) -> None:
                 names.append(n)
                 if info.type_name in ("Q8_0", "Q6_K"):
                     parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
-                elif info.type_name.startswith("EXL3_") or n in dense_src.extra:
-                    parts.append(dense_src.gguf_part(n))
                 else:
                     parts.append(dense_src.copy_part(n) or dense_src.bytes(n).tobytes())
-            if not exl3:
-                parts.append(Stream(ple.nbytes, ple.chunks(pool)))
-                names.append("per_layer_token_embd.weight")
+            parts.append(Stream(ple.nbytes, ple.chunks(pool)))
+            names.append("per_layer_token_embd.weight")
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip(names, offs))
@@ -565,10 +544,9 @@ def from_checkpoint(a) -> None:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
                         "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in items}
-            if not exl3:
-                tens["per_layer_token_embd.weight"] = {"type": "Q8_0", "type_id": 8, "shape": [S.PLE_DIM, ple.rows],
-                                                      "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
-            ck_files = sorted(set(ck.shards) | set(ngram.paths if exl3 else ple.paths))
+            tens["per_layer_token_embd.weight"] = {"type": "Q8_0", "type_id": 8, "shape": [S.PLE_DIM, ple.rows],
+                                                  "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
+            ck_files = sorted(set(ck.shards) | set(ple.paths))
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name"),
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -576,8 +554,7 @@ def from_checkpoint(a) -> None:
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck_files],
                 "gguf_kv": kv,
                 "tensors": tens,
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": list(dense_src.records.values())} if exl3 else
-                               {"compat_bf16": False, "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}]},
+                "conversions": {"compat_bf16": False, "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}]},
                 "license": model_license(kv),
             }
             for k in ("mtp", "vision"):
@@ -590,25 +567,19 @@ def from_checkpoint(a) -> None:
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
                              "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}
             config_sha = hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest()
-            if exl3:
-                meta["checkpoint"] = {**X.describe(ck, experts, ngram, config_sha),
-                                      "dense": {"from": {f: srcs.count(f) for f in sorted(set(srcs))},
-                                                "transforms": {k: C.METHODS[k] for k in used}},
-                                      "sections_from": sections_from}
-            else:
-                meta["checkpoint"] = {
-                    "dir": Path(a.checkpoint).name, "config_sha256": config_sha,
-                    "experts": {"format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
-                                + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
-                                + "), weight_scale_2 (FP32); input_scale unused",
-                                "repack": "codes and scales unchanged, nibbles moved into 64-value blocks",
-                                "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
-                    "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
-                              "q6_k_method": "least-squares 16-value group scales, 8-bit group scales, fp16 super-scale",
-                              "q8_0_method": "ggml reference rounding",
-                              "from": {f: srcs.count(f) for f in sorted(set(srcs))},
-                              "transforms": {k: C.METHODS[k] for k in used}},
-                    "sections_from": sections_from}
+            meta["checkpoint"] = {
+                "dir": Path(a.checkpoint).name, "config_sha256": config_sha,
+                "experts": {"format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
+                            + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
+                            + "), weight_scale_2 (FP32); input_scale unused",
+                            "repack": "codes and scales unchanged, nibbles moved into 64-value blocks",
+                            "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
+                "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
+                          "q6_k_method": "least-squares 16-value group scales, 8-bit group scales, fp16 super-scale",
+                          "q8_0_method": "ggml reference rounding",
+                          "from": {f: srcs.count(f) for f in sorted(set(srcs))},
+                          "transforms": {k: C.METHODS[k] for k in used}},
+                "sections_from": sections_from}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -704,6 +675,13 @@ def requant_dense(a) -> None:
           f" max BF16-to-Q8_0 distance {plan.worst:.3f} steps -> {out}")
 
 
+def checkpoint_is_exl3(d: Path) -> bool:
+    try:
+        return (json.loads((d / "config.json").read_text()).get("quantization_config") or {}).get("quant_method") == "exl3"
+    except (OSError, ValueError):
+        return False
+
+
 def checkpoint_model_type(d: Path) -> str | None:
     """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
     cfg = d / "config.json"
@@ -763,18 +741,24 @@ def main():
                      "--workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
+        if checkpoint_is_exl3(Path(a.checkpoint)):
+            ap.error("an EXL3 checkpoint makes a whole pack alone: --checkpoint without --sections-from")
         if a.mtp_dense and not Path(a.mtp_dense).is_file():
             ap.error(f"missing input: {a.mtp_dense}")
         from_checkpoint(a)
         return
     if a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run:
-            ap.error("--checkpoint without --sections-from takes only --out, --name, --workers and --force")
+            ap.error("--checkpoint without --sections-from takes only --out, --name, --no-vision, --workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
+        if checkpoint_is_exl3(Path(a.checkpoint)):
+            import checkpoint_exl3_pack as XP
+            XP.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) != "qwen4_moe":
-            ap.error("--checkpoint without --sections-from takes a qwen4_moe checkpoint; an NVFP4 or EXL3 one takes "
-                     "--sections-from BASE.basalt (its tokenizer, drafter and vision come from BASE)")
+            ap.error("--checkpoint without --sections-from takes a qwen4_moe or an EXL3 checkpoint; an NVFP4 one takes "
+                     "--sections-from BASE.basalt (its drafter and vision come from BASE)")
         import checkpoint_qwen4moe as Q4
         Q4.build(a, Job, fingerprint, die)
         return

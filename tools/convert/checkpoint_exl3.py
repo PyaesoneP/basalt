@@ -5,17 +5,19 @@ and `<base>.svh` (FP16 [k] and [n]) and `<base>.mul1` (the codebook, which must 
 tensors keep their Flash-Next names and forms (checkpoint.py); what this module adds is the EXL3 part of the pack:
 
   experts.layout v8  each layer's blob is [gate | up | down], each role's suh, svh, mul1 and trellis contiguous as the
-                     checkpoint stores them; the experts stay in the checkpoint's shards
-  experts.idx        those shards (size, header length, crc32 of the first 64 KiB, absolute path) and each expert's region
-  ngram.idx          turboderp's n-gram table in place (exl3_ngram_trellis v1): its file, rows, bias and head offsets
+                     checkpoint stores them
+  experts.exl3       every expert's region of the checkpoint (its twelve tensors), byte for byte, layer by layer
+  experts.idx        v2: each region's offset in experts.exl3
+  ngram              ngram_embedding.safetensors, whole
+  ngram.idx          v2: turboderp's n-gram table (exl3_ngram_trellis v1) in the ngram section: rows, bias, head offsets
+
+The pack holds everything: it names no file outside itself.
 """
 from __future__ import annotations
 
 import pathlib
 import re
-import struct
 import sys
-import zlib
 
 import numpy as np
 
@@ -27,6 +29,7 @@ import model_sections as S  # noqa: E402
 EXL3_TYPE_BASE = 160                          # the type id of an EXL3 matrix is 160 + K2
 K2_ENGINE = (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16)   # the K2 values the engine's kernels read (exl3n::is_type)
 TILE = 16
+HADAMARD = 128                                # the rotation mixes 128 consecutive channels (exl3_ref.hadamard128)
 ROLES = ("gate", "up", "down")
 ROLE_PROJ = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}
 PART_DTYPE = {"suh": "F16", "svh": "F16", "mul1": "I32", "trellis": "I16"}
@@ -170,7 +173,7 @@ class Experts:
         ranges[2] = (ds, dn + pad)
         if any(offs[i] % 4 for i in (2, 5, 8)):
             raise S.ConvertError(f"layer {L}: a trellis is not 4-byte aligned in the blob")
-        return {"layer": L, "k2": k2, "ext": ext, "blob": at + pad, "offs": offs,
+        return {"layer": L, "k2": k2, "ext": ext, "blob": at + pad, "offs": offs, "region": size,
                 "ranges": [c for rg in ranges for c in rg]}
 
     def layout_text(self) -> str:
@@ -188,21 +191,36 @@ class Experts:
         return head + "".join(r + "\n" for r in rows)
 
     def index_text(self) -> str:
-        """experts.idx: `s i size header_len crc32 path` per shard, then `l e shard abs_offset` per expert region."""
-        shards = sorted({p for l in self.layers for p, _ in l["ext"]})
-        sid = {p: i for i, p in enumerate(shards)}
-        lines = ["# basalt exl3 experts v1: `s i size header_len crc32(first 64 KiB) path` per shard, then "
-                 "`l e shard abs_offset` per expert region"]
-        for p in shards:
-            with open(p, "rb") as f:
-                header_len = struct.unpack("<Q", f.read(8))[0]
-                f.seek(0)
-                crc = zlib.crc32(f.read(64 << 10))
-            lines.append(f"s {sid[p]} {p.stat().st_size} {header_len} {crc:08x} {p}")
+        """experts.idx v2: `l e offset` per expert region, the offset in the pack's experts.exl3 section (regions_chunks'
+        order: layer by layer, expert by expert)."""
+        lines = ["# basalt exl3 experts v2: the regions are in the experts.exl3 section; `l e offset` per expert region"]
+        at = 0
         for l in self.layers:
-            for e, (p, off) in enumerate(l["ext"]):
-                lines.append(f"{l['layer']} {e} {sid[p]} {off}")
+            for e in range(self.n_expert):
+                lines.append(f"{l['layer']} {e} {at}")
+                at += l["region"]
+        self.region_total = at
         return "\n".join(lines) + "\n"
+
+    def regions_chunks(self, step: int = 64 << 20):
+        """The experts.exl3 section: every expert's region as the checkpoint stores it, in index_text's order."""
+        files = {}
+        try:
+            for l in self.layers:
+                n = l["region"]
+                for p, off in l["ext"]:
+                    f = files.get(p) or files.setdefault(p, open(p, "rb"))
+                    f.seek(off)
+                    left = n
+                    while left:
+                        b = f.read(min(step, left))
+                        if not b:
+                            raise S.ConvertError(f"{p}: ends inside an expert region at {off}")
+                        left -= len(b)
+                        yield b
+        finally:
+            for f in files.values():
+                f.close()
 
     def k2_values(self) -> list[int]:
         return sorted({l["k2"] for l in self.layers})
@@ -267,8 +285,9 @@ class NgramIndex:
 
     @property
     def text(self) -> str:
-        return ("basalt exl3 ngram v1\n"
-                f"path {self.path}\nsize {self.path.stat().st_size}\nK {self.K}\nrows {self.rows}\n"
+        """ngram.idx v2: the table in the pack's ngram section (the checkpoint's file whole), offsets in that section."""
+        return ("basalt exl3 ngram v2\n"
+                f"section ngram\nsize {self.path.stat().st_size}\nK {self.K}\nrows {self.rows}\n"
                 f"row_bytes {self.rb}\ntable_offset {self.table_off}\nbias_offset {self.bias_off}\n"
                 "head_offsets " + " ".join(map(str, PLE_HEAD_OFFSETS)) + "\n")
 
@@ -286,7 +305,7 @@ def describe(ck, experts: Experts, ngram: NgramIndex, config_sha256: str) -> dic
     return {"dir": ck.dir.name, "config_sha256": config_sha256, "format": "exl3",
             "exl3": {"version": qc.get("version"), "bits": qc.get("bits"), "head_bits": qc.get("head_bits"),
                      "vision_bits": qc.get("vision_bits"), "codebook": "mul1"},
-            "experts": {"format": "exl3", "in_place": True, "k2": experts.k2_values(), "count": experts.n_expert,
-                        "layers": experts.n_layers, "source": "the checkpoint's shards (experts.idx)"},
-            "ngram": {"format": "exl3_ngram_trellis", "K": ngram.K, "rows": ngram.rows, "in_place": True,
-                      "source": ngram.path.name}}
+            "experts": {"format": "exl3", "k2": experts.k2_values(), "count": experts.n_expert,
+                        "layers": experts.n_layers, "source": "each expert's checkpoint region, byte for byte (experts.exl3)"},
+            "ngram": {"format": "exl3_ngram_trellis", "K": ngram.K, "rows": ngram.rows,
+                      "source": ngram.path.name + ", byte for byte (ngram)"}}

@@ -22,11 +22,11 @@ struct ExpertLayout {
     int version = 0;                      ///< the layout header's version (0 = none given)
     uint64_t max_blob = 0;
     uint64_t total = 0;                   ///< the experts section's size
-    /// EXL3 packs (expert layout v8, tools/exl3_pack.py): the experts stay in the checkpoint's safetensors files.
-    /// Expert (l, e) is the region at ext_off[l * n_expert + e] of file ext_paths[ext_file[...]], and the blob is its
-    /// three roles' ranges [role_at[3l+r], +role_n[3l+r)) (gate / up / down) one after another.  The v8 text's last
-    /// columns fill the role ranges; the `experts.idx` section's text fills the rest (expert_layout_load_index).
-    /// Empty otherwise.
+    /// EXL3 packs (expert layout v8): each expert is its checkpoint region, copied into the pack's experts.exl3 section.
+    /// Expert (l, e) is the region at ext_off[l * n_expert + e] of file ext_paths[ext_file[...]] (the pack), and the
+    /// blob is its three roles' ranges [role_at[3l+r], +role_n[3l+r)) (gate / up / down) one after another.  The v8
+    /// text's last columns fill the role ranges; the `experts.idx` section's text fills the rest
+    /// (expert_layout_load_index).  Empty otherwise.
     std::vector<std::string> ext_paths;
     std::vector<uint64_t> ext_off;
     std::vector<uint16_t> ext_file;
@@ -77,9 +77,11 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                              int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f);
 /// The newest layout version this engine reads.
 inline constexpr int kExpertLayoutVersion = 8;   // v6: NVFP4 scale tail; v7: up_type; v8: EXL3 part offsets and roles
-/// The `experts.idx` section's text of a v8 (EXL3) pack, after expert_layout_load_text: `s i size header_len crc path`
-/// per safetensors shard, then `l e shard abs_offset` per expert region (tools/exl3_pack.py).  A pack that needs it
-/// and lacks it never loads (expert_layout_load_text leaves the extents empty; the loader asks).
-bool expert_layout_load_index(const std::string& text, std::string& err);
+/// The `experts.idx` section's text of a v8 (EXL3) pack, after expert_layout_load_text: a `# basalt exl3 experts v2`
+/// header, then `l e offset` per expert region, the offset in the pack's `experts.exl3` section, which is
+/// [regions_offset, + regions_bytes) of the file `path` (tools/convert/checkpoint_exl3.py).  A pack that needs it and
+/// lacks it never loads (expert_layout_load_text leaves the extents empty; the loader asks).
+bool expert_layout_load_index(const std::string& text, const std::string& path, uint64_t regions_offset,
+                              uint64_t regions_bytes, std::string& err);
 
 }  // namespace basalt::kernels::cpu

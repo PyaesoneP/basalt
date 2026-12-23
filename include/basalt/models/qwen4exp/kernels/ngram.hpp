@@ -190,14 +190,13 @@ public:
     /// is 192 bytes.  Reading at 0 would silently decode the header plus 192 bytes of shifted rows - still
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
-    ///
-    /// A standalone EXL3 n-gram index (`<ngram_embedding.safetensors>.basalt`) is accepted here too: its first line
-    /// names it, and `open_exl3` below reads the table in place.
     bool open(const std::string& gguf_path, std::string& err);
-    /// Opens turboderp's EXL3 n-gram table from its index text (`ngram.idx` in a pack, or a standalone index file;
-    /// tools/exl3_pack.py ngram writes it).  `source` names the text in error messages ("ngram.idx" or the index's
-    /// path).  Direct reads only: the rows come through PleReader as any table's.
-    bool open_exl3(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
+    /// Opens turboderp's EXL3 n-gram table from an EXL3 pack: `index_text` is its `ngram.idx` section ("basalt exl3
+    /// ngram v2", tools/convert/checkpoint_exl3.py), and the table is its `ngram` section, [section_offset,
+    /// + section_bytes) of the file `path` - the checkpoint's file whole, whose offsets the index gives.  `source` names
+    /// the text in error messages.  Direct reads only: the rows come through PleReader as any table's.
+    bool open_exl3(const std::string& index_text, const std::string& path, uint64_t section_offset,
+                   uint64_t section_bytes, const std::string& source, std::string& err, const PleIoOptions& io);
     /// Opens the FP8 n-gram table from its index text (`ngram.idx` of a qwen4exp pack, tools/convert/checkpoint_qwen4exp.py):
     /// "basalt fp8 ngram v1", the row count, the scale, the hash vectors (mult, head_offsets, head_vocab_sizes) and one
     /// `seg <rows> <offset> <size> <path>` line per run of shards in a file. In Direct mode (the default) each file gets

@@ -38,14 +38,15 @@ int vision(Context& context) {
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
         if (!context.srcs->ngram_idx.empty()) {
-            // An EXL3 pack's n-gram table lives in the checkpoint's safetensors, not in the `gguf` section: the
-            // `ngram.idx` section names the file, its rows' offset and the head bias (PleTable::open_exl3).
+            // The n-gram table is not the `gguf` section's tensor: an EXL3 pack holds turboderp's table in its `ngram`
+            // section, which `ngram.idx` describes (PleTable::open_exl3); an FP8 pack's index names its shards' files.
             std::vector<uint8_t> idx;
             if (!basalt::core::read_range(context.srcs->ngram_idx, idx, err)) return fatal_start_error(err);
             const std::string text(idx.begin(), idx.end());
-            // an FP8 table (a qwen4exp pack) names its shards' files; an EXL3 table names one file
             const bool fp8 = text.rfind("basalt fp8 ngram v1", 0) == 0;
-            if (!(fp8 ? ple_table.open_fp8(text, "ngram.idx", err, pio) : ple_table.open_exl3(text, "ngram.idx", err, pio))) {
+            const basalt::core::FileRange& tab = context.srcs->ngram;
+            if (!(fp8 ? ple_table.open_fp8(text, "ngram.idx", err, pio)
+                      : ple_table.open_exl3(text, tab.path, tab.offset, tab.bytes, "ngram.idx", err, pio))) {
                 return fatal_start_error(err);
             }
         } else if (!ple_table.open(o.model, err, pio)) {

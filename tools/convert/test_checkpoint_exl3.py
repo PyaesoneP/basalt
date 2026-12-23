@@ -1,4 +1,4 @@
-"""Tests for the EXL3 path (checkpoint_exl3.py, the EXL3 tensors of checkpoint.py, from_checkpoint in convert.py) on a
+"""Tests for the EXL3 path (checkpoint_exl3.py, the EXL3 tensors of checkpoint.py, checkpoint_exl3_pack.py) on a
 small synthetic EXL3 checkpoint.  Its n-gram table has the engine's 320001536 rows; the file is sparse, so it costs no
 disk space.
 
@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checkpoint as C  # noqa: E402
 import checkpoint_exl3 as X  # noqa: E402
+import checkpoint_exl3_pack as XP  # noqa: E402
+from arch.qwen4exp import Qwen4ExpStored  # noqa: E402
 import convert as CV  # noqa: E402
 import exl3_ref as R  # noqa: E402
 import model_sections as S  # noqa: E402
@@ -204,8 +206,8 @@ class CheckpointFixture(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def dense(self, compat=True):
-        return C.CheckpointDense(self.ck, True, compat_bf16=compat)
+    def dense(self):
+        return C.CheckpointDense(self.ck)
 
 
 class LinearsTest(CheckpointFixture):
@@ -242,21 +244,35 @@ class LinearsTest(CheckpointFixture):
 
 
 class ValuesTest(CheckpointFixture):
-    def test_f16_sources_are_refused_without_compat_and_rounded_with_it(self):
-        with self.assertRaisesRegex(S.ConvertError, "use --compat-bf16"):
-            self.dense(compat=False)
-        d = self.dense(compat=True)
-        bits = np.frombuffer(d.bytes("blk.0.ffn_gate_inp.weight").tobytes(), dtype="<u2")
-        got = (bits.astype(np.uint32) << 16).view(np.float32)
-        x = self.ck.values("model.language_model.layers.0.mlp.gate.weight").reshape(-1)
-        self.assertLessEqual(float(np.max(np.abs(got - x) / np.maximum(np.abs(x), 1e-30))), 2.0 ** -8)
-        self.assertEqual(d.records["blk.0.ffn_gate_inp.weight"]["src_type"], "F16")
-        self.assertFalse(d.records["blk.0.ffn_gate_inp.weight"]["exact"])
+    def test_float_tensors_keep_their_dtype_and_bytes(self):
+        d = self.dense()
+        for name, src in (("blk.0.ffn_gate_inp.weight", "layers.0.mlp.gate.weight"),
+                          ("blk.0.hc_attn_down.weight", "layers.0.attn_hyper_connection.input_mix_weight_down.weight"),
+                          ("blk.0.hc_attn_norm.weight", "layers.0.attn_hyper_connection.hc_norm.weight"),
+                          ("blk.1.ple_value.weight", "layers.1.ple.value_proj.weight"),
+                          ("output_hc_norm.weight", "hyper_connection_mixer.hc_norm.weight")):
+            t = d.tensors[name]
+            self.assertEqual(t.type_name, "F16", name)
+            self.assertEqual(d.bytes(name).tobytes(), self.ck.raw(L + src).tobytes(), name)
+        for name, src in (("blk.0.ssm_norm.weight", "layers.0.linear_attn.norm.weight"),
+                          ("blk.1.attn_q_norm.weight", "layers.1.self_attn.q_norm.weight")):
+            self.assertEqual(d.tensors[name].type_name, "BF16", name)
+            self.assertEqual(d.bytes(name).tobytes(), self.ck.raw(L + src).tobytes(), name)
+        self.assertEqual(d.records, {})
 
-    def test_bf16_rounding_is_to_nearest_even(self):
-        x = np.array([1.0, 1.0 + 2.0 ** -8, 1.0 + 3 * 2.0 ** -8, -3 * 2.0 ** -9], np.float32)
-        got = (C.bf16_bits(x).astype(np.uint32) << 16).view(np.float32)
-        self.assertEqual(got.tolist(), [1.0, 1.0, 1.0 + 2.0 ** -6, -3 * 2.0 ** -9])
+    def test_norms_and_a_are_left_to_the_engine(self):
+        d = self.dense()
+        self.assertEqual(d.tensors["blk.1.attn_q_norm.weight"].how, "id")
+        self.assertEqual(d.tensors["blk.0.ssm_a"].how, "heads")
+        a = d.values("blk.0.ssm_a")
+        want = self.ck.values(L + "layers.0.linear_attn.A_log")[S.gdn_block_source(48)]
+        self.assertTrue(np.array_equal(a, want))
+
+    def test_value_head_rows_move_whole(self):
+        d = self.dense()
+        got = np.frombuffer(d.bytes("blk.0.ssm_alpha.weight").tobytes(), "<u2").reshape(48, H)
+        src = self.ck.raw(L + "layers.0.linear_attn.in_proj_a.weight").view("<u2").reshape(48, H)
+        self.assertTrue(np.array_equal(got, src[S.gdn_block_source(48)]))
 
     def test_token_embedding_is_served_from_gguf_not_the_dense_pool(self):
         d = self.dense()
@@ -264,20 +280,25 @@ class ValuesTest(CheckpointFixture):
         self.assertTrue(t.served)
         self.assertEqual((t.type_name, t.ne), ("BF16", [H, V]))
         self.assertEqual(d.copy_part("token_embd.weight")[2], 2 * H * V)
-        dn = S.Dense(d, False)
+        dn = S.Dense(d, False, Qwen4ExpStored())
         for _ in dn.chunks():
             pass
         row = [r for r in dn.rows if r[0] == "token_embd.weight"][0]
         self.assertEqual((row[1], row[2], row[6]), ("0", "0", "0"))            # a native row: no dense bytes
 
-    def test_the_indexer_split_is_the_decoded_matrix(self):
+    def test_the_indexer_split_is_two_exl3_matrices_of_the_same_values(self):
         d = self.dense()
         lin = d.tensors["blk.1.indexer.q_proj.weight"].qsrc["lin"]
         W = R.reconstruct(lin.trellis(), lin.scale("suh"), lin.scale("svh"))
-        q = d.values("blk.1.indexer.q_proj.weight")
-        self.assertEqual(q.shape, (QK_ROWS, H))
-        self.assertLess(float(np.abs(q - W[:, :QK_ROWS].T).max()), 1e-6)
-        self.assertEqual(d.sources["blk.1.indexer.q_proj.weight"], "exl3")
+        for nm, (c0, c1) in (("indexer.q_proj", (0, QK_ROWS)), ("indexer.k_proj", (QK_ROWS, QK_ROWS + 128))):
+            t = d.tensors[f"blk.1.{nm}.weight"]
+            self.assertEqual((t.type_name, t.ne), ("EXL3_5", [H, c1 - c0]))
+            tr = np.frombuffer(d.gguf_part(f"blk.1.{nm}.weight"), "<i2").reshape(H // 16, (c1 - c0) // 16, 80)
+            suh = np.frombuffer(d.gguf_part(f"blk.1.{nm}.exl3_suh"), "<f2").astype(np.float32)
+            svh = np.frombuffer(d.gguf_part(f"blk.1.{nm}.exl3_svh"), "<f2").astype(np.float32)
+            self.assertEqual(svh.size, c1 - c0)
+            self.assertTrue(np.array_equal(tr, lin.trellis()[:, c0 // 16:c1 // 16]))
+            self.assertLess(float(np.abs(R.reconstruct(tr, suh, svh) - W[:, c0:c1]).max()), 1e-12, nm)
 
 
 class ExpertsTest(CheckpointFixture):
@@ -314,20 +335,18 @@ class ExpertsTest(CheckpointFixture):
             want = self.ck.raw(f"model.language_model.layers.0.mlp.experts.0.{role}.suh")
             self.assertEqual(region[:want.size].tobytes(), want.tobytes(), role)
 
-    def test_index_lists_shards_and_regions(self):
+    def test_index_and_regions_are_the_checkpoint_regions(self):
         lines = self.ex.index_text().splitlines()
-        shard_lines = [ln for ln in lines if ln.startswith("s ")]
-        region_lines = [ln for ln in lines if ln and not ln.startswith(("#", "s "))]
-        self.assertEqual(len(shard_lines), 2)
-        self.assertEqual(len(region_lines), NL * NE)
-        for ln in shard_lines:
-            _, i, size, header_len, crc, path = ln.split(" ", 5)
-            with open(path, "rb") as f:               # the head of the shard only
-                raw = f.read(64 << 10)
-            self.assertTrue(Path(path).is_absolute())
-            self.assertEqual(int(size), Path(path).stat().st_size)
-            self.assertEqual(int(header_len), struct.unpack("<Q", raw[:8])[0])
-            self.assertEqual(crc, f"{zlib.crc32(raw):08x}")
+        self.assertTrue(lines[0].startswith("# basalt exl3 experts v2"))
+        rows = [tuple(map(int, ln.split())) for ln in lines[1:]]
+        self.assertEqual(len(rows), NL * NE)
+        data = b"".join(self.ex.regions_chunks(step=1000))
+        self.assertEqual(len(data), self.ex.region_total)
+        for l, e, off in rows:
+            layer = self.ex.layers[l]
+            path, start = layer["ext"][e]
+            want = Path(path).read_bytes()[start:start + layer["region"]]
+            self.assertEqual(data[off:off + layer["region"]], want, (l, e))
 
     def test_missing_expert_tensor_is_refused(self):
         partial = types.SimpleNamespace(text=self.ck.text, t=dict(self.ck.t))
@@ -351,8 +370,8 @@ class NgramTest(unittest.TestCase):
             trellis = head["model.language_model.layers.1.ple.ple_embedding.ngram_embedding.trellis"]
             self.assertEqual(ng.table_off, 8 + header_len + trellis["data_offsets"][0])
             lines = ng.text.splitlines()
-            self.assertEqual(lines[0], "basalt exl3 ngram v1")
-            self.assertEqual(lines[1], f"path {(d / 'ngram_embedding.safetensors').resolve()}")
+            self.assertEqual(lines[0], "basalt exl3 ngram v2")
+            self.assertEqual(lines[1], "section ngram")
             self.assertEqual(lines[2], f"size {os.path.getsize(d / 'ngram_embedding.safetensors')}")
             self.assertEqual(lines[5], "row_bytes 122")
             self.assertEqual(lines[6], f"table_offset {ng.table_off}")
@@ -382,78 +401,82 @@ class NgramTest(unittest.TestCase):
                     X.NgramIndex(C.Checkpoint(d))
 
 
-class FromCheckpointTest(CheckpointFixture):
-    """convert.from_checkpoint writes an EXL3 pack from the checkpoint and a BASE pack's sections."""
+class BuildTest(CheckpointFixture):
+    """checkpoint_exl3_pack.build writes a whole, self-contained pack from the checkpoint alone."""
 
-    def base_pack(self, path: Path) -> Path:
-        tokens = C.tokenizer_kv(self.ck)["tokenizer.ggml.tokens"]
-        meta = {"format": "basalt", "version": 2, "name": "base", "gguf_kv": {"tokenizer.ggml.tokens": tokens},
-                "tensors": {}, "mtp": None, "vision": None, "converter": {}, "sources": []}
-        w = ModelWriter(str(path))
-        w.add_bytes("experts.layout", f"# experts v5: layer gu_type d_type offset blob_bytes (n_expert {NE}, total 0)\n"
-                    "0 0 0 0 0\n1 0 0 0 0\n".encode())
-        w.add_bytes("meta", json.dumps(meta).encode())
-        w.close()
-        return path
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.out = Path(cls.tmp.name) / "exl3.basalt"
+        XP.build(argparse.Namespace(out=str(cls.out), checkpoint=str(cls.dir), name="synthetic", workers=2,
+                                    force=False, no_vision=True), CV.Job, CV.fingerprint, CV.die)
+        cls.m = ModelFile(str(cls.out))
+        cls.meta = json.loads(cls.m.read("meta"))
 
-    def args(self, base, out, compat):
-        return argparse.Namespace(out=str(out), sections_from=str(base), checkpoint=str(self.dir), dense_q8_0=False,
-                                  compat_bf16=compat, name="synthetic", workers=2, force=False, mtp_dense=None,
-                                  stream_shards=False)
+    def section_bytes(self, name):
+        """A small section's bytes (the index texts); large ones go through same_bytes."""
+        off, size = self.m.section(name)
+        self.assertLess(size, 64 << 20, name)
+        with open(self.out, "rb") as f:
+            f.seek(off)
+            return f.read(size)
 
-    def test_pack_sections_metadata_and_tensors(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = self.base_pack(Path(tmp) / "base.basalt")
-            out = Path(tmp) / "exl3.basalt"
-            CV.from_checkpoint(self.args(base, out, compat=True))
-            m = ModelFile(str(out))
-            names = m.names()
-            for want in ("dense", "dense.index", "experts.layout", "experts.idx", "ngram.idx", "gguf", "hc8", "meta"):
-                self.assertIn(want, names)
-            self.assertNotIn("experts", names)                                 # the experts stay in the checkpoint
-            meta = json.loads(m.read("meta"))
-            self.assertEqual(meta["checkpoint"]["format"], "exl3")
-            self.assertEqual(meta["tensors"]["blk.0.attn_qkv.weight"]["type"], "EXL3_5")
-            self.assertEqual(meta["tensors"]["blk.0.attn_qkv.weight"]["type_id"], 170)
-            self.assertEqual(meta["tensors"]["blk.0.attn_qkv.exl3_suh"]["type"], "F16")
-            self.assertEqual(meta["tensors"]["token_embd.weight"]["type"], "BF16")
-            self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
-            self.assertNotIn("general.file_type", meta["gguf_kv"])
-            self.assertEqual(meta["gguf_kv"]["basalt.exl3.codebook"], "mul1")
-            self.assertTrue(any(r["src_type"] == "F16" for r in meta["conversions"]["tensors"]))
-            layout = m.read("experts.layout").decode().splitlines()
-            self.assertIn(f"(n_expert {NE},", layout[0])
-            self.assertEqual(len(layout) - 1, NL)
-            idx = m.read("experts.idx").decode().splitlines()
-            self.assertEqual(sum(1 for ln in idx if ln.startswith("s ")), 2)
-            ngram = m.read("ngram.idx").decode().splitlines()
-            self.assertEqual(ngram[0], "basalt exl3 ngram v1")
-            self.assertEqual(ngram[4], "rows 320001536")
+    def tensor_bytes(self, name):
+        t = self.meta["tensors"][name]
+        gguf_off, _ = self.m.section("gguf")
+        with open(self.out, "rb") as f:
+            f.seek(gguf_off + t["offset"])
+            return f.read(t["bytes"])
 
-    def test_an_unreordered_trellis_is_the_checkpoint_bytes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = self.base_pack(Path(tmp) / "base.basalt")
-            out = Path(tmp) / "exl3.basalt"
-            CV.from_checkpoint(self.args(base, out, compat=True))
-            m = ModelFile(str(out))
-            meta = json.loads(m.read("meta"))
-            t = meta["tensors"]["blk.0.ffn_gate_shexp.weight"]
-            gguf_off, _ = m.section("gguf")
-            want = self.ck.raw("model.language_model.layers.0.mlp.shared_expert.gate_proj.trellis").tobytes()
-            self.assertEqual(t["bytes"], len(want))
-            with open(out, "rb") as f:
-                f.seek(gguf_off + t["offset"])
-                self.assertEqual(f.read(t["bytes"]), want)
+    def test_sections_and_metadata(self):
+        names = self.m.names()
+        for want in ("dense", "dense.index", "experts.layout", "experts.idx", "experts.exl3", "ngram", "ngram.idx",
+                     "gguf", "hc8", "meta", "tokenizer/tokenizer.json"):
+            self.assertIn(want, names)
+        self.assertNotIn("experts", names)
+        meta = self.meta
+        self.assertEqual(meta["checkpoint"]["format"], "exl3")
+        self.assertTrue(meta["conversions"]["lossless"])
+        self.assertEqual(meta["conversions"]["tensors"], [])
+        self.assertEqual(meta["tensors"]["blk.0.attn_qkv.weight"]["type"], "EXL3_5")
+        self.assertEqual(meta["tensors"]["blk.0.ffn_gate_inp.weight"]["type"], "F16")
+        self.assertEqual(meta["gguf_kv"]["basalt.exl3.codebook"], "mul1")
+        self.assertNotIn(str(self.dir), self.section_bytes("experts.idx").decode() + self.section_bytes("ngram.idx").decode())
 
-    def test_without_compat_bf16_the_conversion_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = self.base_pack(Path(tmp) / "base.basalt")
-            with self.assertRaises(SystemExit):
-                CV.from_checkpoint(self.args(base, Path(tmp) / "x.basalt", compat=False))
+    def same_bytes(self, name, chunks):
+        """The section equals the concatenated chunks, compared 8 MiB at a time (a section can be tens of GiB)."""
+        off, size = self.m.section(name)
+        n = 0
+        with open(self.out, "rb") as f:
+            f.seek(off)
+            for want in chunks:
+                for i in range(0, len(want), 8 << 20):
+                    w = want[i:i + (8 << 20)]
+                    if f.read(len(w)) != w:
+                        return False
+                    n += len(w)
+        return n == size
 
-    def test_checkpoint_alone_is_refused(self):
+    def file_chunks(self, path):
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(8 << 20), b""):
+                yield b
+
+    def test_experts_and_ngram_are_byte_copies(self):
+        ex = X.Experts(self.ck)
+        self.assertTrue(self.same_bytes("experts.exl3", ex.regions_chunks()))
+        self.assertTrue(self.same_bytes("ngram", self.file_chunks(X.NgramIndex(self.ck).path)))
+
+    def test_tensors_are_the_checkpoint_bytes(self):
+        want = self.ck.raw("model.language_model.layers.0.mlp.shared_expert.gate_proj.trellis").tobytes()
+        self.assertEqual(self.tensor_bytes("blk.0.ffn_gate_shexp.weight"), want)
+        self.assertEqual(self.tensor_bytes("blk.0.ffn_gate_shexp.exl3_svh"),
+                         self.ck.raw("model.language_model.layers.0.mlp.shared_expert.gate_proj.svh").tobytes())
+        self.assertEqual(self.tensor_bytes("token_embd.weight"), self.ck.raw(L + "embed_tokens.weight").tobytes())
+
+    def test_with_sections_from_an_exl3_checkpoint_is_refused(self):
         argv = sys.argv
-        sys.argv = ["convert.py", "--checkpoint", str(self.dir), "--out", "/tmp/unused.basalt"]
+        sys.argv = ["convert.py", "--sections-from", str(self.out), "--checkpoint", str(self.dir), "--out", "/tmp/x"]
         try:
             with self.assertRaises(SystemExit):
                 CV.main()

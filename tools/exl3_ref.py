@@ -17,6 +17,8 @@ The format, as the engine's kernels read it (include/basalt/kernels/vendor/exl3/
 So the plain weight is W = diag(suh) Hk W' Hn diag(svh) (k x n, y = x W).
 
     python tools/exl3_ref.py selftest
+    python tools/exl3_ref.py fixtures <dir>          matrices for the kernel parity tests
+    python tools/exl3_ref.py ngram-rows <pack>       <pack>.rows for tests/exl3/exl3_ngram_test.cpp
 """
 from __future__ import annotations
 
@@ -260,6 +262,33 @@ def ngram_rows(packed: np.ndarray, K: int) -> np.ndarray:
     return table()[states & 0xFFFF].astype(np.float32) * scale[:, None]
 
 
+def write_ngram_rows(pack: str, n: int = 64, seed: int = 7) -> str:
+    """`<pack>.rows` for tests/exl3/exl3_ngram_test.cpp: a row id, then its 160 values (ngram_rows plus its head's FP16
+    bias), one line per row, for each head's first row, the table's last row and n others at random.  Reads only those
+    rows of the pack's ngram section (ngram.idx v2, tools/convert/checkpoint_exl3.py)."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from model_file import ModelFile
+    m = ModelFile(pack)
+    idx = dict(line.split(" ", 1) for line in m.read("ngram.idx").decode().splitlines()[1:] if " " in line)
+    K, rows, rb = int(idx["K"]), int(idx["rows"]), int(idx["row_bytes"])
+    heads = [int(v) for v in idx["head_offsets"].split()]
+    sec_off, _ = m.section(idx["section"].strip())
+    dim = (rb - 2) * 8 // K
+    with open(pack, "rb") as f:
+        f.seek(sec_off + int(idx["bias_offset"]))
+        bias = np.frombuffer(f.read(len(heads) * dim * 2), dtype="<f2").astype(np.float32).reshape(len(heads), dim)
+        rng = np.random.default_rng(seed)
+        ids = sorted(set(heads + [rows - 1] + [int(v) for v in rng.integers(0, rows, n)]))
+        out = pack + ".rows"
+        with open(out, "w") as o:
+            for r in ids:
+                f.seek(sec_off + int(idx["table_offset"]) + r * rb)
+                v = ngram_rows(np.frombuffer(f.read(rb), dtype="<i2")[None, :], K)[0]
+                v = v + bias[max(h for h in range(len(heads)) if heads[h] <= r)]
+                o.write("%d %s\n" % (r, " ".join("%.9g" % x for x in v)))
+    return out
+
+
 # --------------------------------------------------------------------------- fixtures
 def code_of_k2(k2: int) -> int:
     """The engine's K code (include/basalt/kernels/vendor/exl3/exl3.hpp code_of_k2): K for even K2, 10 + KA for K = KA + 1/2."""
@@ -316,5 +345,8 @@ if __name__ == "__main__":
         for k2 in (2, 3, 4, 5, 6, 7, 8, 10, 12, 16):
             write_fixture(d / ("k2_%02d.bin" % k2), 512, 256, k2, seed=100 + k2)
         print("fixtures: wrote %s" % d)
+        raise SystemExit(0)
+    if len(sys.argv) > 2 and sys.argv[1] == "ngram-rows":     # ngram-rows <pack.basalt>: the n-gram test's reference
+        print("ngram-rows: wrote %s" % write_ngram_rows(sys.argv[2]))
         raise SystemExit(0)
     print(__doc__)

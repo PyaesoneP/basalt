@@ -66,18 +66,18 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --check
 
 - **Linears:** every projection stays EXL3 in the `gguf` section, as its trellis (type 160 + 2K) with `<name>.exl3_suh` and
   `<name>.exl3_svh` beside it. A GDN projection's reordered axis moves in whole 16-value tiles.
-- **Experts:** read in place from the checkpoint's shards. `experts.layout` v8 gives each layer's blob (gate, up and down, each
-  role's suh, svh, mul1 and trellis); `experts.idx` names the shards (size, header length, CRC-32 of the first 64 KiB, absolute
-  path) and each expert's region in them.
-- **N-gram table:** read in place from the checkpoint's `ngram_embedding.safetensors`; `ngram.idx` names its file, rows, bias
-  and head offsets.
+- **Experts:** each expert's region of the checkpoint, byte for byte, in the `experts.exl3` section. `experts.layout` v8 gives
+  each layer's blob (gate, up and down, each role's suh, svh, mul1 and trellis); `experts.idx` (v2) gives each expert's region
+  offset in `experts.exl3`.
+- **N-gram table:** the checkpoint's `ngram_embedding.safetensors`, whole, in the `ngram` section; `ngram.idx` (v2) gives its
+  rows', bias's and head offsets in that section.
 - **Token embedding:** BF16, as the checkpoint stores it.
 - **Rounding:** `--compat-bf16` is required. The indexer's fused projection is decoded to BF16, and an F16 tensor the engine reads
   as BF16 (the router, the hyper-connections, the GDN a and b rows) is rounded to nearest-even. `meta.conversions` records each one.
 
-The pack names the checkpoint's files by absolute path, so the checkpoint stays where it is. A start whose experts fit in RAM
+The pack holds everything it runs from, so the checkpoint can be deleted once it is made. A start whose experts fit in RAM
 copies them into the resident expert arena, as other packs do. Otherwise, and with `--mmap-experts`, each expert is read from
-those files as it is used: a blob is assembled from its three ranges. With an expert profile, the RAM takes the hottest experts
+the `experts.exl3` section as it is used: a blob is assembled from its three ranges. With an expert profile, the RAM takes the hottest experts
 that fit beside the GPU cache.
 With the application cache (`--direct-cache-gib`), that RAM copy then follows the conversation: before each request, the experts
 the last requests routed most and the cache holds whole replace the copy's coldest ones, at most 1 GiB of copies per request and

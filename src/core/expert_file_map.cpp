@@ -205,8 +205,7 @@ bool ExpertFileMap::open_extents(std::string& err) {
                 }
             }
     }
-    basalt::log::info("basalt generate", "EXL3 experts read in place from %zu safetensors files (experts.idx)",
-                      lay.ext_paths.size());
+    basalt::log::info("basalt generate", "EXL3 experts read in place from the pack's experts.exl3 section (experts.idx)");
     return true;
 }
 

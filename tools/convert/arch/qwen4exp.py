@@ -56,3 +56,9 @@ class Qwen4Exp(Arch):
 
 
 register(Qwen4Exp())
+
+
+class Qwen4ExpStored(Qwen4Exp):
+    """Flash-Next with every dense tensor as its source stores it (the lossless EXL3 pack): F16, BF16 and F32 rows keep
+    their dtype, and the engine reads each in that form."""
+    form_table: dict[str, str] = {}
