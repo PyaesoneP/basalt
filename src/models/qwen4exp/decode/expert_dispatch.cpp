@@ -420,8 +420,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     const auto c3 = std::chrono::steady_clock::now();
     if (njobs > 0) {
-        // the jobs whose blobs are in memory first, started while the reads run; then the read ones as they land, every
-        // one there in one batch (every job's rows are its own: the order and the batches change no bits)
+        // the jobs whose blobs are in memory first, started while the reads run; then the read ones, each run with
+        // those read after it already (every job's rows are its own: the order and the batches change no bits)
         const NativeFmt& f = lay.fmt[(size_t) d.layers];
         if (d.jobs_run.size() < (size_t) njobs) d.jobs_run.resize(d.jobs_multi.size());
         int q_of[kMaxWindowEntries], nr = 0;
@@ -439,24 +439,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         } else {
             if (ready > 0) d.pool->start_split_multi_native(f, d.jobs_run.data(), ready);
             for (int at = ready; at < njobs;) {
-                int end = at;
-                const auto take = [&] {
-                    for (int q = end; q < njobs; ++q)
-                        if (d.src->blob_ready(q_of[q])) {
-                            std::swap(q_of[q], q_of[end]);
-                            std::swap(d.jobs_run[(size_t) q], d.jobs_run[(size_t) end++]);
-                        }
-                };
-                take();
+                if (!d.src->blob_ready(q_of[at])) ++d.n_waited;
+                const auto w0 = nw();
+                d.src->blob_wait(q_of[at]);
+                const auto w1 = nw();
+                d.ms_readwait += el(w0, w1);
                 ++d.n_waits;
-                if (end == at) {
-                    ++d.n_waited;
-                    const auto w0 = nw();
-                    d.src->blob_wait(q_of[at]);
-                    d.ms_readwait += el(w0, nw());
-                    ++end;   // (the one waited for)
-                    take();
-                }
+                int end = at + 1;
+                while (end < njobs && d.src->blob_ready(q_of[end])) ++end;
                 const auto p0 = nw();
                 if (at == ready && ready > 0) d.pool->finish_split_multi_native();
                 d.pool->run_split_multi_native(f, d.jobs_run.data() + at, end - at);
