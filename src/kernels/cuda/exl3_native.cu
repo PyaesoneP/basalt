@@ -157,23 +157,11 @@ void dequant_expert_f16(int t, const size_t (&suh)[3], const size_t (&svh)[3], c
         m.k = k, m.n = n, m.K = code_of(t), m.cb = 2;
         return m;
     };
-    // gate and up into a scratch each, then interleaved row by row (a strided copy)
-    static thread_local uint16_t* tmp = nullptr;
-    static thread_local size_t tmp_n = 0;
-    const size_t need = (size_t) n_ff * n_embd;
-    if (tmp_n < need) {
-        if (tmp) cudaFree(tmp);
-        if (cudaMalloc(&tmp, need * 2) != cudaSuccess) throw std::runtime_error("exl3: expert scratch");
-        tmp_n = need;
-    }
-    const size_t row = (size_t) n_embd * 2;
-    for (int r = 0; r < 2; ++r) {
-        x3::reconstruct_rows(part(r, n_embd, n_ff), tmp, false, s);
-        if (cudaMemcpy2DAsync((char*) gu16 + (size_t) r * row, 2 * row, tmp, row, row, (size_t) n_ff,
-                              cudaMemcpyDeviceToDevice, s) != cudaSuccess)
-            throw std::runtime_error("exl3: interleave copy");
-    }
-    x3::reconstruct_rows(part(2, n_ff, n_embd), d16, false, s);
+    // one launch: gate and up into every other row, and down
+    const x3::Mat m[3] = {part(0, n_embd, n_ff), part(1, n_embd, n_ff), part(2, n_ff, n_embd)};
+    uint16_t* const dst[3] = {gu16, gu16 + n_embd, d16};
+    const size_t ldd[3] = {(size_t) 2 * n_embd, (size_t) 2 * n_embd, (size_t) n_ff};
+    x3::reconstruct_set(m, dst, ldd, 3, s);
 }
 void dequant_rows_any(const void* w, uint16_t* dst, bool bf16, int64_t r0, int64_t nr, int64_t n_in, void* stream) {
     int t = 0, k = 0, n = 0;

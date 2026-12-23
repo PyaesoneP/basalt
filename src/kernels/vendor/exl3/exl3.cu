@@ -931,17 +931,15 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K>) persist_experts_kernel(const Persist
 }
 
 // ---------------------------------------------------------------- reconstruction
-// grid (n / 128, k / 128): the 128 x 128 block of W = diag(suh) H W' H diag(svh), written transposed (dst[c][r])
+constexpr int kReconP = kCols + 2;   // a block's padded row in shared memory (halves)
+// the 128 x 128 block (kb, nb) of W = diag(suh) H W' H diag(svh), written transposed (dst[c][r], ldd values a row)
 template <int K, int cb>
-__global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __restrict__ tr, int ld,
-                                                              const uint16_t* __restrict__ suh,
-                                                              const uint16_t* __restrict__ svh, int k, uint16_t* dst,
-                                                              bool bf16) {
+__device__ __forceinline__ void recon_block(const uint32_t* __restrict__ tr, int ld, const uint16_t* __restrict__ suh,
+                                            const uint16_t* __restrict__ svh, size_t ldd, uint16_t* dst, bool bf16, int nb,
+                                            int kb, __half* tile) {
     constexpr int W = kW<K>;
-    constexpr int P = kCols + 2;   // padded row (halves)
-    __shared__ __half tile[kCols * P];
+    constexpr int P = kReconP;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int nb = blockIdx.x, kb = blockIdx.y;
     // decode: warp w takes the 16-row slices w (8 tiles each)
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
@@ -974,7 +972,7 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
         for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[(lane * 4 + i) * P + c]);
         had128(v, lane);
         const float sv = h2f(svh[nb * kCols + c]);
-        uint16_t* d = dst + (size_t) (nb * kCols + c) * k + kb * kCols + lane * 4;
+        uint16_t* d = dst + (size_t) (nb * kCols + c) * ldd + kb * kCols + lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float w = v[i] * sv * h2f(suh[kb * kCols + lane * 4 + i]);
@@ -986,6 +984,37 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
             }
         }
     }
+}
+
+// grid (n / 128, k / 128): one matrix
+template <int K, int cb>
+__global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __restrict__ tr, int ld,
+                                                              const uint16_t* __restrict__ suh,
+                                                              const uint16_t* __restrict__ svh, int k, uint16_t* dst,
+                                                              bool bf16) {
+    __shared__ __half tile[kCols * kReconP];
+    recon_block<K, cb>(tr, ld, suh, svh, (size_t) k, dst, bf16, blockIdx.x, blockIdx.y, tile);
+}
+
+// grid (the parts' blocks): the parts' matrices one after another
+struct ReconPart {
+    const uint32_t* tr;
+    const uint16_t *suh, *svh;
+    uint16_t* dst;
+    size_t ldd;
+    int ld, nbs, end;   // tiles a trellis row, blocks along the outputs, the first block after this part's
+};
+struct ReconSet {
+    ReconPart p[kReconSet];
+};
+template <int K, int cb>
+__global__ void __launch_bounds__(kThreads) recon_set_kernel(ReconSet a) {
+    __shared__ __half tile[kCols * kReconP];
+    int i = 0, b = blockIdx.x;
+    while (b >= a.p[i].end) ++i;
+    if (i > 0) b -= a.p[i - 1].end;
+    const ReconPart& p = a.p[i];
+    recon_block<K, cb>(p.tr, p.ld, p.suh, p.svh, p.ldd, p.dst, false, b % p.nbs, b / p.nbs, tile);
 }
 
 // grid (n / 128, k / 16): W' row-major, one tile per warp
@@ -1391,6 +1420,11 @@ template <int K, int cb> struct RunRows {
     static void run(const Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
         basalt_exl3_launch(recon_rows_kernel<K, cb>, dim3((unsigned) (m.n / kCols), (unsigned) (m.k / kCols)), kThreads, 0, s, 
             m.trellis, m.ld > 0 ? m.ld : m.n / 16, m.suh, m.svh, m.k, dst, bf16);
+    }
+};
+template <int K, int cb> struct RunSet {
+    static void run(const ReconSet& a, int blocks, cudaStream_t s) {
+        basalt_exl3_launch(recon_set_kernel<K, cb>, dim3((unsigned) blocks), kThreads, 0, s, a);
     }
 };
 #if !defined(BASALT_USE_HIP)
@@ -1927,6 +1961,23 @@ void reconstruct_rows(const Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
         return;
     }
     launch_check("reconstruct_rows");
+}
+
+void reconstruct_set(const Mat* m, uint16_t* const* dst, const size_t* ldd, int n, cudaStream_t s) {
+    ReconSet a{};
+    int blocks = 0;
+    bool ok = n >= 1 && n <= kReconSet;
+    for (int i = 0; ok && i < n; ++i) {
+        ok = supported(m[i]) && m[i].K == m[0].K && m[i].cb == m[0].cb;
+        blocks += (m[i].n / kCols) * (m[i].k / kCols);
+        a.p[i] = {m[i].trellis, m[i].suh, m[i].svh, dst[i], ldd[i], m[i].ld > 0 ? m[i].ld : m[i].n / 16, m[i].n / kCols, blocks};
+    }
+    if (!ok || !dispatch<RunSet>(m[0].K, m[0].cb, a, blocks, s)) {
+        std::fprintf(stderr, "exl3 reconstruct_set: unsupported matrices\n");
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    launch_check("reconstruct_set");
 }
 
 void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s) {
