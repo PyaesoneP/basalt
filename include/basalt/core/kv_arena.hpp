@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/decode/kv_arena.hpp - the elastic KV pools of one QSA layer.
+// include/basalt/core/kv_arena.hpp - elastic KV pools: arrays that grow and shrink together, one row or page a cell.
 //
 // Each pool array (K and V codes, their scales) gets an address range sized for the whole context, but only the
 // pages in use are backed by VRAM.  The addresses never move, so the captured graphs and every kernel argument that

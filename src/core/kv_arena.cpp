@@ -1,5 +1,5 @@
-// src/models/qwen4exp/decode/kv_arena.cpp - the elastic KV pools.  Read the header first.
-#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+// src/core/kv_arena.cpp - the elastic KV pools.  Read the header first.
+#include "basalt/core/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
