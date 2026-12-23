@@ -243,6 +243,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     std::string err;
+    // (a read in parts: backed for the whole of it at once)
+    if (!fit(r.pos + std::max(r.n_tokens, r.total_tokens), true, err)) return {model::Status::Refused, "mistral5: " + err};
     stale_ = true;   // until the read is in
     for (Snap& s : snaps_) s.at = -1;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
