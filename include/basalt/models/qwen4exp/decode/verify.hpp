@@ -701,6 +701,7 @@ private:
         void *wqkv0 = nullptr, *wz0 = nullptr, *wo0 = nullptr;   // CUDA0: its heads' packed qkv/z rows, out columns
         float *conv_w = nullptr, *dt = nullptr, *ssm_a = nullptr, *gamma = nullptr;
         uint16_t *wa = nullptr, *wb = nullptr;
+        bool ab_f16 = false;   // wa and wb are F16 (an EXL3 checkpoint's), not BF16
         int tq = -1, tz = -1, to = -1;
     };
     int gs_nk0_ = 0, gs_dev_ = -1;

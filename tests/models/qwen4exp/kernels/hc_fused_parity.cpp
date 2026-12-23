@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
             }
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
-                K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
+                K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, K::W16::Bf16, x.logits, NE, N, NE, T, s);
                 K::native_router_top10_multi(x.logits, x.ids, x.w, T, s);
             }
         } else {
@@ -528,7 +528,7 @@ int main(int argc, char** argv) {
             K::NativeSharedWeights nw;
             nw.gate_type = 14; nw.gate_data = dwg; nw.up_type = 14; nw.up_data = dwu8; nw.down_type = 8; nw.down_data = dwdn;
             nw.q8_1 = dxqn;
-            K::shared_expert_multi(T, x.mix, nw, dwgi, dga, dupb, dgl, dold, N, FF, s);
+            K::shared_expert_multi(T, x.mix, nw, dwgi, K::W16::Bf16, dga, dupb, dgl, dold, N, FF, s);
             nw.q8_1 = dxqs;
             cudaEventRecord(evf, s);
             cudaStreamWaitEvent(s2, evf, 0);

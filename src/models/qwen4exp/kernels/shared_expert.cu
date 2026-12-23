@@ -101,7 +101,7 @@ constexpr bool fused_swiglu_q81_enabled() { return true; }
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
-                         const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
+                         const uint16_t* gate_inp_bf16, W16 gate_inp_fmt, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream) {
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
@@ -113,11 +113,11 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
-        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, gate_inp_fmt, g, 1, n_embd, 1, n_tok, stream);
         launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
                    dim3(THREADS), 0, cs, out, g, (int) n_embd);
     } else {
-        bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+        bf16_gemv_fp32_mmvf(x, gate_inp_bf16, gate_inp_fmt, g, n_embd, 1, stream);
         sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
             out, g, (int) n_embd);
     }
@@ -157,7 +157,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    const uint8_t* gate_codes, const float* gate_scales, const float* gate_off,
                    const SForm& up_form, const uint8_t* up_codes, const float* up_scales, const float* up_off,
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
-                   const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
+                   const float* down_off, const uint16_t* gate_inp_bf16, W16 gate_inp_fmt, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
                    const NativeSharedWeights* native) {
     if (n_embd <= 0 || n_ff <= 0) return;
@@ -251,7 +251,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 
     // the per-token scalar gate, then the multiply.  Note the gate is computed from `x`, the ORIGINAL hidden
     // state, not from anything the expert produced.  The dot is the FP32-activation BF16 MMVF.
-    bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
+    bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, gate_inp_fmt, g, n_embd, 1, stream);
     sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
 
     if (stream == nullptr) {

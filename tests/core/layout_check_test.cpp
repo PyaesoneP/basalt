@@ -14,7 +14,7 @@ struct WeightTableFixture {
         r.ne1 = ne1;
         r.elements = ne0 * ne1;
         r.kind = kind;
-        r.bytes = (uint64_t) r.elements * (kind == WeightKind::Bf16InF32 ? 2u : 4u);
+        r.bytes = (uint64_t) r.elements * (kind == WeightKind::Bf16InF32 || kind == WeightKind::F16InF32 ? 2u : 4u);
         t.table_[name] = r;
     }
     static void erase(WeightTable& t, const std::string& name) { t.table_.erase(name); }
@@ -60,8 +60,9 @@ static void build(WeightTable& t, const ModelGeometry& g) {
             m("attn_gate.weight", g.n_embd, g.ssm_value_dim);
             m("ssm_out.weight", g.ssm_value_dim, g.n_embd);
             m("ssm_conv1d.weight", g.ssm_d_conv, g.ssm_conv_channels);
-            m("ssm_alpha.weight", g.n_embd, g.ssm_v_heads);
-            m("ssm_beta.weight", g.n_embd, g.ssm_v_heads);
+            // the GDN gates are 16-bit in every pack (the gate kernels read nothing else)
+            WeightTableFixture::put(t, p + "ssm_alpha.weight", g.n_embd, g.ssm_v_heads, WeightKind::Bf16InF32);
+            WeightTableFixture::put(t, p + "ssm_beta.weight", g.n_embd, g.ssm_v_heads, WeightKind::Bf16InF32);
             v("ssm_a", g.ssm_v_heads, WeightKind::F32);
             v("ssm_dt.bias", g.ssm_v_heads, WeightKind::F32);
             v("ssm_norm.weight", g.ssm_state_size, WeightKind::F32);
@@ -94,6 +95,22 @@ int main() {
     r->kind = WeightKind::F32;
     check(!check_all(t, g, err) && err.find("ffn_gate_inp_shexp") != std::string::npos, "a wrong form passed");
     r->kind = WeightKind::Bf16InF32;
+
+    // an EXL3 checkpoint's pack: F16 vectors beside BF16 ones (all widened to F32 at load), an F16 scalar gate and F16
+    // GDN gates pass; alpha and beta in two formats do not (the gate kernels take one)
+    WeightTableFixture::row(t, "blk.0.hc_attn_norm.weight")->kind = WeightKind::F16InF32;
+    WeightTableFixture::row(t, "blk.0.ssm_a")->kind = WeightKind::Bf16InF32;
+    WeightTableFixture::row(t, "blk.0.ffn_gate_inp_shexp.weight")->kind = WeightKind::F16InF32;
+    WeightTableFixture::row(t, "blk.0.ssm_alpha.weight")->kind = WeightKind::F16InF32;
+    WeightTableFixture::row(t, "blk.0.ssm_beta.weight")->kind = WeightKind::F16InF32;
+    check(check_all(t, g, err), "an EXL3 pack's F16 and BF16 rows were refused");
+    WeightTableFixture::row(t, "blk.0.ssm_beta.weight")->kind = WeightKind::Bf16InF32;
+    check(!check_all(t, g, err) && err.find("ssm_alpha") != std::string::npos, "alpha and beta in two formats passed");
+    WeightTableFixture::row(t, "blk.0.ssm_alpha.weight")->kind = WeightKind::Bf16InF32;
+    WeightTableFixture::row(t, "blk.0.ssm_beta.weight")->kind = WeightKind::Bf16InF32;
+    WeightTableFixture::row(t, "blk.0.hc_attn_norm.weight")->kind = WeightKind::F32;
+    WeightTableFixture::row(t, "blk.0.ssm_a")->kind = WeightKind::F32;
+    WeightTableFixture::row(t, "blk.0.ffn_gate_inp_shexp.weight")->kind = WeightKind::Bf16InF32;
 
     // a missing tensor
     WeightRef saved = *WeightTableFixture::row(t, "blk.20.ssm_a");

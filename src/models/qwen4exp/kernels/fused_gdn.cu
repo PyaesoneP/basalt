@@ -1,6 +1,8 @@
 // src/models/qwen4exp/kernels/fused_gdn.cu - see include/basalt/models/qwen4exp/kernels/fused_gdn.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 
+#include "basalt/kernels/w16_device.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -93,6 +95,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     h[c] = y;
 }
 
+template <bool F16>
 __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                      const uint16_t* __restrict__ wb, const float* __restrict__ dt,
                                                      const float* __restrict__ ssm_a, float* __restrict__ gate,
@@ -107,10 +110,10 @@ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x
         const uint4 wv = __ldg(w4 + j);
         const float4 xa = *reinterpret_cast<const float4*>(x + j * 8);
         const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
-        acc = fmaf(__uint_as_float(wv.x << 16), xa.x, acc); acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, acc);
-        acc = fmaf(__uint_as_float(wv.y << 16), xa.z, acc); acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, acc);
-        acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc); acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
-        acc = fmaf(__uint_as_float(wv.w << 16), xb.z, acc); acc = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, acc);
+        acc = fmaf(w16_lo<F16>(wv.x), xa.x, acc); acc = fmaf(w16_hi<F16>(wv.x), xa.y, acc);
+        acc = fmaf(w16_lo<F16>(wv.y), xa.z, acc); acc = fmaf(w16_hi<F16>(wv.y), xa.w, acc);
+        acc = fmaf(w16_lo<F16>(wv.z), xb.x, acc); acc = fmaf(w16_hi<F16>(wv.z), xb.y, acc);
+        acc = fmaf(w16_lo<F16>(wv.w), xb.z, acc); acc = fmaf(w16_hi<F16>(wv.w), xb.w, acc);
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane != 0) return;
@@ -136,14 +139,17 @@ void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, fl
     if (e != cudaSuccess) { basalt::log::error("basalt", "fused_gdn_conv_l2: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
-void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, void* stream) {
+void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, W16 fmt, const float* dt,
+                  const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, void* stream) {
     if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta || n_embd % 8 != 0 || h_v <= 0) {
         basalt::log::error("basalt", "fused_gdn_ab: invalid arguments");
         std::exit(1);
     }
-    gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
-                                                                                     beta, n_embd, h_v);
+    const dim3 grid((unsigned) ((2 * h_v + 7) / 8));
+    if (fmt == W16::F16)
+        gdn_ab_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+    else
+        gdn_ab_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "fused_gdn_ab: %s", cudaGetErrorString(e)); std::exit(1); }
 }

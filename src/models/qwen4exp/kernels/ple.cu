@@ -146,7 +146,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
     // ---- key = grouped_norm(ple_key @ emb). A GGUF-native key follows the Q8_1 MMVQ; the S2 key the Q8_0 path.
     if (w.key_bf16 != nullptr) {
-        bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, stream);
+        bf16_gemv_fp32_mmvf(emb, w.key_bf16, w.key_fmt, d_key, n_embd, hc_dim, stream);
     } else if (native_key) {
         native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, stream);
         native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1,
@@ -155,7 +155,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
-    bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
+    bf16_gemv_fp32_mmvf(emb, w.value_bf16, w.value_fmt, d_value, n_embd, n_embd, stream);
 
     // The key norm has a distinct destination; temporary query storage is reused for the normalized gated values
     // after the gate consumes it.
@@ -203,7 +203,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void* q8_1, void* stream) {
     if (!emb || !key || !stream || T < 1 || T > 8) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..8");
     if (w.key_bf16 != nullptr) {
-        bf16_gemv_fp32_mmvf_multi(emb, ng_n_embd(), w.key_bf16, key, ng_hc_dim(), ng_n_embd(), ng_hc_dim(), T, stream);
+        bf16_gemv_fp32_mmvf_multi(emb, ng_n_embd(), w.key_bf16, w.key_fmt, key, ng_hc_dim(), ng_n_embd(), ng_hc_dim(), T, stream);
         return;
     }
     if (!w.key_native_data || !q8_1 || !native_mmvq_multi_exact() ||

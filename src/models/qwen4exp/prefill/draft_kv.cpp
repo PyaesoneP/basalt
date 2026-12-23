@@ -145,10 +145,10 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
         basalt::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
-        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+        gr_norm_rs(Rm, w_hn, EPS, grs, xn16, false, nb, m.cs);
         m.gemm.bf16_w(xn16, w_dn, lo, nb, LR, HCN);
-        gr_silu(lo, lo16, nb, m.cs);
-        up_mix(m.gemm, w_up, lo16, gated, Rm, grs, w_hn, mixed, nullptr, mixed_h, nb, m.cs);
+        gr_silu(lo, lo16, false, nb, m.cs);
+        up_mix(m.gemm, w_up, basalt::kernels::W16::Bf16, lo16, gated, Rm, grs, w_hn, mixed, nullptr, mixed_h, nb, m.cs);
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);

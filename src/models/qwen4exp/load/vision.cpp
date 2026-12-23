@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/w16.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -86,6 +87,7 @@ int vision(Context& context) {
         if (!wk->quantized()) {
             // a BF16 key
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
+            ss.ple.w.key_fmt = basalt::core::w16_format(*wk);
         } else if (wk->data != nullptr) {
             ss.ple.w.key_codes = (const uint8_t*) wk->data;
             ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
@@ -101,6 +103,7 @@ int vision(Context& context) {
             ss.ple.w.key_native_q8_1 = wk->native_q8_1;
         }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+        ss.ple.w.value_fmt = basalt::core::w16_format(*wv);
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;

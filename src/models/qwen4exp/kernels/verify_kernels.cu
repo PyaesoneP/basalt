@@ -7,6 +7,7 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/w16_device.cuh"
 #include "basalt/core/draft_cum.hpp"
 
 #include <cuda_runtime.h>
@@ -95,7 +96,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
 
 
 
-template <int MAX_T = kVerifyMaxT>
+template <int MAX_T, bool F16>
 __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
@@ -119,10 +120,10 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
             const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
             const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
             float a = acc[t];
-            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a); a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
-            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a); a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
-            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a); a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
-            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a); a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
+            a = fmaf(w16_lo<F16>(wv.x), xa.x, a); a = fmaf(w16_hi<F16>(wv.x), xa.y, a);
+            a = fmaf(w16_lo<F16>(wv.y), xa.z, a); a = fmaf(w16_hi<F16>(wv.y), xa.w, a);
+            a = fmaf(w16_lo<F16>(wv.z), xb.x, a); a = fmaf(w16_hi<F16>(wv.z), xb.y, a);
+            a = fmaf(w16_lo<F16>(wv.w), xb.z, a); a = fmaf(w16_hi<F16>(wv.w), xb.w, a);
             acc[t] = a;
         }
     }
@@ -144,7 +145,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
 
 // gdn_ab_multi_kernel for rows of exactly 32 * NJ uint4: every weight load issued before the sums and the token loop
 // unrolled, so a warp waits for memory once instead of once per step.  The same sums in the same order: the same bits.
-template <int MAX_T, int NJ>
+template <int MAX_T, int NJ, bool F16>
 __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                                    const uint16_t* __restrict__ wb,
                                                                    const float* __restrict__ dt,
@@ -173,10 +174,10 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
                 const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
                 const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
                 float a = acc[t];
-                a = fmaf(__uint_as_float(wv[q].x << 16), xa.x, a); a = fmaf(__uint_as_float(wv[q].x & 0xffff0000u), xa.y, a);
-                a = fmaf(__uint_as_float(wv[q].y << 16), xa.z, a); a = fmaf(__uint_as_float(wv[q].y & 0xffff0000u), xa.w, a);
-                a = fmaf(__uint_as_float(wv[q].z << 16), xb.x, a); a = fmaf(__uint_as_float(wv[q].z & 0xffff0000u), xb.y, a);
-                a = fmaf(__uint_as_float(wv[q].w << 16), xb.z, a); a = fmaf(__uint_as_float(wv[q].w & 0xffff0000u), xb.w, a);
+                a = fmaf(w16_lo<F16>(wv[q].x), xa.x, a); a = fmaf(w16_hi<F16>(wv[q].x), xa.y, a);
+                a = fmaf(w16_lo<F16>(wv[q].y), xa.z, a); a = fmaf(w16_hi<F16>(wv[q].y), xa.w, a);
+                a = fmaf(w16_lo<F16>(wv[q].z), xb.x, a); a = fmaf(w16_hi<F16>(wv[q].z), xb.y, a);
+                a = fmaf(w16_lo<F16>(wv[q].w), xb.z, a); a = fmaf(w16_hi<F16>(wv[q].w), xb.w, a);
                 acc[t] = a;
             }
         }
@@ -1005,30 +1006,28 @@ bool gdn_commit_lazy_none(CommitCtl* ctl) {
 }
 
 
-void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, W16 fmt, const float* dt,
+                  const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
         std::exit(1);
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+    const bool f16 = fmt == W16::F16;
+#define GDN_AB(KERNEL) launch_pdl(KERNEL, dim3(blocks), dim3(64), 0, (cudaStream_t) stream, \
+                                  x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok)
+#define GDN_AB_F(K, ...) do { if (f16) GDN_AB((K<__VA_ARGS__, true>)); else GDN_AB((K<__VA_ARGS__, false>)); } while (0)
     if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
-        if (n_tok <= 4)
-            launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-        else if (n_tok <= 6)
-            launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-        else
-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        if (n_tok <= 4) GDN_AB_F(gdn_ab_multi_unrolled_kernel, 4, 10);
+        else if (n_tok <= 6) GDN_AB_F(gdn_ab_multi_unrolled_kernel, 6, 10);
+        else GDN_AB_F(gdn_ab_multi_unrolled_kernel, kVerifyMaxT, 10);
     } else if (n_tok <= 4) {
-        launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        GDN_AB_F(gdn_ab_multi_kernel, 4);
     } else {
-        launch_pdl(gdn_ab_multi_kernel<kVerifyMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        GDN_AB_F(gdn_ab_multi_kernel, kVerifyMaxT);
     }
+#undef GDN_AB_F
+#undef GDN_AB
     check("gdn_ab_multi");
 }
 

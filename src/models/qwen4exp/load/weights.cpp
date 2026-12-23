@@ -1,3 +1,4 @@
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -48,9 +49,9 @@ bool ends_with_name(const std::string& name, const char* suffix) {
            name[name.size() - s.size() - 1] == '.';
 }
 
-// BF16 bits to F32 (exact), then the row's arithmetic in double, rounded once to F32 (the converter's own rule).
-float widen_value(uint16_t bits, Widen mode) {
-    const float w = __builtin_bit_cast(float, (uint32_t) bits << 16);
+// BF16 or F16 bits to F32 (exact), then the row's arithmetic in double, rounded once to F32 (the converter's own rule).
+float widen_value(uint16_t bits, bool f16, Widen mode) {
+    const float w = f16 ? basalt::kernels::f32_from_f16(bits) : __builtin_bit_cast(float, (uint32_t) bits << 16);
     switch (mode) {
         case Widen::PlusOne: return 1.0f + w;
         case Widen::NegExp: return (float) (-std::exp((double) w));
@@ -73,14 +74,19 @@ bool widen_pack_vectors(const basalt::core::PackFiles& pack, basalt::core::Weigh
         std::string name;
         int file = 0, kind = 0;
         unsigned long long src_off = 0, src_bytes = 0;
-        if (!(f >> name >> file >> kind >> src_off >> src_bytes) || kind != 4) continue;   // 4: BF16 in the pack
+        // 4: BF16 in the pack, 5: F16 (an EXL3 checkpoint's)
+        if (!(f >> name >> file >> kind >> src_off >> src_bytes) || (kind != 4 && kind != 5)) continue;
+        const bool f16 = kind == 5;
+        // the PLE conv kernel reads an F16 conv1d as stored (load/vision.cpp)
+        if (f16 && ends_with_name(name, "ple_conv1d.weight")) continue;
         const WidenRule* rule = nullptr;
         for (const WidenRule& r : kWidenRules)
             if (ends_with_name(name, r.suffix)) rule = &r;
         if (rule == nullptr) continue;
         const basalt::core::WeightRef* row = wt.find(name);
-        if (row == nullptr || row->kind != basalt::core::WeightKind::Bf16InF32 || row->elements * 2 != (int64_t) src_bytes) {
-            err = "widen: " + name + " is not the BF16 row it should be";
+        const basalt::core::WeightKind want = f16 ? basalt::core::WeightKind::F16InF32 : basalt::core::WeightKind::Bf16InF32;
+        if (row == nullptr || row->kind != want || row->elements * 2 != (int64_t) src_bytes) {
+            err = "widen: " + name + " is not the 16-bit row it should be";
             return false;
         }
         if (file < 0 || file >= 4 || pack.files[file].path.empty()) { err = "widen: " + name + ": no pack file"; return false; }
@@ -93,7 +99,7 @@ bool widen_pack_vectors(const basalt::core::PackFiles& pack, basalt::core::Weigh
             return false;
         }
         std::vector<float> f32(bf.size());
-        for (size_t i = 0; i < bf.size(); ++i) f32[i] = widen_value(bf[i], rule->mode);
+        for (size_t i = 0; i < bf.size(); ++i) f32[i] = widen_value(bf[i], f16, rule->mode);
         void* dev = nullptr;
         if (cudaMalloc(&dev, f32.size() * sizeof(float)) != cudaSuccess ||
             cudaMemcpy(dev, f32.data(), f32.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -191,10 +197,10 @@ int weights(Context& context) {
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);
     }
-    // a pack that keeps the checkpoint's BF16 vectors (as its hc_attn_norm is): those the readers take as F32 are widened
-    // once on the device (exact)
+    // a pack that keeps the checkpoint's 16-bit vectors, as its hc_attn_norm shows (BF16, or an EXL3 checkpoint's F16,
+    // whose other vectors mix BF16 and F16): those the readers take as F32 are widened once on the device (exact)
     if (const basalt::core::WeightRef* hn = wt.find("blk.0.hc_attn_norm.weight");
-        hn != nullptr && hn->kind == basalt::core::WeightKind::Bf16InF32 && !widen_pack_vectors(pack_files, wt, err)) {
+        hn != nullptr && basalt::core::is_w16(*hn) && !widen_pack_vectors(pack_files, wt, err)) {
         return fatal_start_error(err);
     }
     basalt::log::info("basalt generate", "%llu MiB of weights from %s laid out in %.1f s (%zu tensors "

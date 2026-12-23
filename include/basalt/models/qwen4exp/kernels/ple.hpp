@@ -23,6 +23,8 @@
 // [2560, n] with ne0 = 2560 fast, which IS the reference's row-major orientation.
 #pragma once
 
+#include "basalt/kernels/bf16_gemv.hpp"
+
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -34,7 +36,8 @@ namespace basalt::kernels {
 ///                            (including `s2_gemv_q8`) takes scales as F32 - so the LOADER widens them once,
 ///                            as it already must for the experts.  Recorded because "the manifest says fp16"
 ///                            and "the kernel wants float" is a silent 2x-read if nobody says which wins.
-///   value_bf16               `ple_value.weight` BF16 as raw bits, [n_embd, n_embd]
+///   value_bf16               `ple_value.weight` 16-bit as raw bits (value_fmt: BF16, or an EXL3 checkpoint's F16),
+///                            [n_embd, n_embd]
 ///   norm_key/query/conv      F32 [hc_dim], NO (1+w) folding - as for `ssm_norm`
 ///   conv1d_f16 / conv1d_f32  `ple_conv1d.weight` as stored: F16, or F32 (the loader widened a BF16 pack's), one of
 ///                            the two set; GGML-NATIVE `kW[k + kern*c]`
@@ -42,6 +45,7 @@ struct PleWeights {
     const uint8_t* key_codes = nullptr;    // hc_dim * (n_embd/4) bytes
     const float* key_scales = nullptr;     // hc_dim * (n_embd/64) floats
     const uint16_t* value_bf16 = nullptr;  // n_embd * n_embd
+    W16 value_fmt = W16::Bf16;
     const float* norm_key = nullptr;       // hc_dim
     const float* norm_query = nullptr;     // hc_dim
     const float* norm_conv = nullptr;      // hc_dim
@@ -56,9 +60,10 @@ struct PleWeights {
     const void* key_native_data = nullptr;
     int key_native_type = -1;
     void* key_native_q8_1 = nullptr;
-    /// The IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
-    /// replaces both key paths above.
+    /// The IQ model files keep `ple_key` in BF16, an EXL3 checkpoint's pack in F16 (key_fmt) ([n_embd, hc_dim],
+    /// `w[o*n_embd+i]`); when set it replaces both key paths above.
     const uint16_t* key_bf16 = nullptr;
+    W16 key_fmt = W16::Bf16;
 };
 
 /// Everything the block produces, in the order the oracle writes it.  Any pointer may be

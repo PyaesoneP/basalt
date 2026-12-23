@@ -10,6 +10,8 @@
 // the stage must then read a prompt with the main card's bits.
 #pragma once
 
+#include "basalt/kernels/bf16_gemv.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -41,6 +43,10 @@ public:
     /// `bf16`, or, when W is an 8-bit copy standing for a BF16 matrix that is not
     /// in VRAM (hc_fused.hpp), the same product with W's row slices dequantized to BF16 in the scratch.
     void bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
+    /// `bf16_w` for a 16-bit matrix of either format: X holds the rows in `fmt` (BF16 or F16), and an 8-bit copy
+    /// standing for W is dequantized to `fmt`.
+    void w16_w(const uint16_t* X, const uint16_t* W, basalt::kernels::W16 fmt, float* Y, int64_t T, int64_t N, int64_t K,
+               int64_t ldy = 0);
 
     /// W [N, K] as BF16 rows for a kernel of the caller's own, the values `bf16_w` multiplies by: W itself, or its 8-bit
     /// copy dequantized into the scratch (valid until the next product that uses the scratch).  nullptr: the

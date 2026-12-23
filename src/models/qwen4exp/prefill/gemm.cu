@@ -291,6 +291,12 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
 }
 
 void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    w16_w(X, W, basalt::kernels::W16::Bf16, Y, T, N, K, ldy);
+}
+
+void Gemm::w16_w(const uint16_t* X, const uint16_t* W, basalt::kernels::W16 fmt, float* Y, int64_t T, int64_t N, int64_t K,
+                 int64_t ldy) {
+    const bool f16 = fmt == basalt::kernels::W16::F16;
     basalt::kernels::Hc8View v;
     if (basalt::kernels::hc8_view(W, v) && v.owned) {
         if (v.rows != N || v.cols != K) {
@@ -306,12 +312,18 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
         }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min<int64_t>(rows, N - r0);
-            basalt::kernels::hc8_dequant_bf16(v, r0, n, scratch_, stream_);
-            bf16(X, scratch_, Y + r0, T, n, K, ldy);
+            if (f16) {
+                basalt::kernels::hc8_dequant_f16(v, r0, n, scratch_, stream_);
+                this->f16(X, scratch_, Y + r0, T, n, K, ldy);
+            } else {
+                basalt::kernels::hc8_dequant_bf16(v, r0, n, scratch_, stream_);
+                bf16(X, scratch_, Y + r0, T, n, K, ldy);
+            }
         }
         return;
     }
-    bf16(X, W, Y, T, N, K, ldy);
+    if (f16) this->f16(X, W, Y, T, N, K, ldy);
+    else bf16(X, W, Y, T, N, K, ldy);
 }
 
 const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {

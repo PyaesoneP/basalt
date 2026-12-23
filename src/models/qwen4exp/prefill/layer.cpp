@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/core/w16.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -28,18 +29,28 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
-        if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+        // The read runs in the matrices' format: an F16 layer's xn16 and lo16 hold F16 rows (the norm and the silu write
+        // them so), its copies dequantize to F16, and every product is F16 x F16; a BF16 layer's, BF16.
+        if (!core::is_w16(*wd) || !core::is_w16(*wu) || !core::is_w16(*wi) || wd->kind != wi->kind || wu->kind != wi->kind) {
+            err = "prefill: " + sd + ", " + su + " and " + si + " are not 16-bit matrices of one format";
+            return false;
+        }
+        const basalt::kernels::W16 hf = core::w16_format(*wi);
+        const bool f16 = hf == basalt::kernels::W16::F16;
+        if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, f16, T, m.cs);
         normed = false;
-        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-        gr_silu(m.lo, m.lo16, T, m.cs);
-        if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
-            err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
+        if (!wd->data) { err = "prefill: " + sd + " is not resident"; return false; }
+        m.gemm.w16_w(m.xn16, (const uint16_t*) wd->data, hf, m.lo, T, wd->ne1, wd->ne0);
+        gr_silu(m.lo, m.lo16, f16, T, m.cs);
+        if (!wu->data || wu->ne1 != D || wu->ne0 != LR) {
+            err = "prefill: " + su + " is not a resident tensor of the hc shape";
             return false;
         }
         // the attention half reads only the BF16 and FP16 images of the mixed rows
-        up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
+        up_mix(m.gemm, (const uint16_t*) wu->data, hf, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
                half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
-        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+        if (!wi->data) { err = "prefill: " + si + " is not resident"; return false; }
+        m.gemm.w16_w(m.xn16, (const uint16_t*) wi->data, hf, m.inj, T, wi->ne1 > 0 ? wi->ne1 : 1, wi->ne0);
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
@@ -54,14 +65,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
-        const core::WeightRef* wnn = nullptr;
+        const core::WeightRef *wnn = nullptr, *win = nullptr;   // the next half's norm, and its inject (its format)
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
-            if (!wnn) return false;
+            win = need(vn, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err);
+            if (!wnn || !win) return false;
         }
         if (wnn) {
-            gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
+            gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16,
+                             win->kind == core::WeightKind::F16InF32, T, m.cs);
             normed = true;
         } else {
             gr_write(m.R, m.bo, m.inj, HC, T, m.cs);

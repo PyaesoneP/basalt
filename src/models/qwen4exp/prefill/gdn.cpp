@@ -19,8 +19,8 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     if (!dense_proj(m.gemm, wqkv, m.mixed_h, m.mixed_bf, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
     if (!dense_proj(m.gemm, wg, m.mixed_h, m.mixed_bf, m.z, T, v.name("attn_gate.weight"), err)) return false;
-    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
-    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+    if (!w16_proj(m.gemm, wa, m.mixed_h, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
+    if (!w16_proj(m.gemm, wb, m.mixed_h, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, m.cs, (int) HV);
     // the conv input is dead after the conv: the recurrence's scratch

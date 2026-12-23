@@ -27,8 +27,9 @@ struct DecRecArgs {
     const float* qkv = nullptr;      // raw projections, token t at qkv + t * C
     const float* conv_w = nullptr;   // [C][4]
     const float* x = nullptr;        // the block input (fp32), token t at x + t * n_embd
-    const uint16_t* w_alpha = nullptr;   // bf16 [h_v][n_embd]
+    const uint16_t* w_alpha = nullptr;   // 16-bit [h_v][n_embd], BF16 or F16 (ab_f16)
     const uint16_t* w_beta = nullptr;
+    bool ab_f16 = false;                 // w_alpha and w_beta are F16 (an EXL3 checkpoint's), not BF16
     const float* dt = nullptr;
     const float* ssm_a = nullptr;
     const float* z = nullptr;        // token t at z + t * h_v * S

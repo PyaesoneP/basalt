@@ -90,11 +90,11 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         if (r->ne1 != w.ne1) return fail(err, v, w.suffix, "ne1", r->ne1, w.ne1);
     }
 
-    // ---- the 1-D set.  The pack stores these as one kind: F32, or the checkpoint's BF16 (the loader widens those to F32
-    // on the device and the row keeps its stored kind: weights.cpp, widen_pack_vectors), as hc_attn_norm is.  The
-    // shared expert's scalar gate is BF16 either way, and read as BF16.
-    const WeightRef* hn = v.get("hc_attn_norm.weight");
-    const WeightKind vk = hn != nullptr && hn->kind == WeightKind::Bf16InF32 ? WeightKind::Bf16InF32 : WeightKind::F32;
+    // ---- the 1-D set.  The pack stores each as F32, or as the checkpoint's BF16 or F16 (an EXL3 checkpoint mixes the
+    // two); the loader widens a 16-bit one to F32 on the device and the row keeps its stored kind (weights.cpp,
+    // widen_pack_vectors), so the kernels read F32 whichever it is.  The shared expert's scalar gate is read as stored,
+    // BF16 or F16.
+    constexpr WeightKind vk = WeightKind::F32;   // stands for "read as F32": F32, or a widened 16-bit row
     const Want1 want1[] = {
         {"hc_attn_norm.weight", g.hc_dim(), vk, false, false},
         {"hc_ffn_norm.weight", g.hc_dim(), vk, false, false},
@@ -116,7 +116,9 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
             return false;
         }
         if (r->elements != w.elements) return fail(err, v, w.suffix, "elements", r->elements, w.elements);
-        if (r->kind != w.kind) {
+        // the scalar gate: 16-bit, read in its own format; a vector: F32, or 16-bit widened to F32 at load
+        const bool ok = w.kind == WeightKind::Bf16InF32 ? is_w16(*r) : (r->kind == WeightKind::F32 || is_w16(*r));
+        if (!ok) {
             // The byte count is what makes this a REAL check and not a label: a 4 B/elem tensor holds
             // `elements * 4`, a 2 B/elem one holds `elements * 2`, and a consumer reading it as the wrong one
             // walks off the end.
@@ -128,6 +130,15 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
                           (long long) layer, v.name(w.suffix).c_str(), (int) r->kind,
                           (unsigned long long) r->bytes, (int) w.kind, (unsigned long long) want_bytes);
             err = buf;
+            return false;
+        }
+    }
+    // the GDN gate kernels take alpha and beta as one 16-bit format (fused_gdn_ab, gdn_ab_multi, the window's ab_pair)
+    if (!qsa) {
+        const WeightRef *a = v.get("ssm_alpha.weight"), *b = v.get("ssm_beta.weight");
+        if (!is_w16(*a) || a->kind != b->kind) {
+            err = "layer " + std::to_string(layer) + ": " + v.name("ssm_alpha.weight") + " and " + v.name("ssm_beta.weight") +
+                  " must be 16-bit matrices of one format (BF16 or F16)";
             return false;
         }
     }

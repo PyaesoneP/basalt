@@ -19,6 +19,7 @@
 // copied when the pass starts; a window that has moved past layer l by then gives a worse guess, not a wrong answer.
 
 #include "common.hpp"
+#include "basalt/core/w16.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/read_ahead.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -229,13 +230,13 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
         nsw.q8_1 = a->sxq;
-        shared_expert_multi(n, a->mixed, nsw, (const uint16_t*) wgi->data, a->sh_gate, a->sh_up, a->sh_g, a->bo, N,
+        shared_expert_multi(n, a->mixed, nsw, (const uint16_t*) wgi->data, w16_format(*wgi), a->sh_gate, a->sh_up, a->sh_g, a->bo, N,
                             g.n_ff, s);
         return true;
     };
     // one hyper-connection read: half 0 before the mixer (folds the FFN's write), 1 before the FFN (folds the
     // mixer's, and routes when `router`)
-    auto read = [&](int64_t j, int half, const uint16_t* router) {
+    auto read = [&](int64_t j, int half, const WeightRef* router) {
         const LayerView v(wt, j);
         const char* pfx = half == 0 ? "hc_attn_" : "hc_ffn_";
         const WeightRef* wn = need(v, (std::string(pfx) + "norm.weight").c_str(), err);
@@ -251,7 +252,8 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         h.eps = EPS; h.lo = a->lo; h.rs = a->rs; h.inject_out = half == 0 ? a->inj : a->inj2;
         h.mixed = a->mixed; h.xn = a->xn;
         if (router != nullptr) {
-            h.w_router = router;
+            h.w_router = (const uint16_t*) router->data;
+            h.router_f16 = router->kind == WeightKind::F16InF32;
             h.logits = a->logits; h.ids = a->ids; h.weights = a->w;
         }
         if (a->q8_rows) h.xq = a->xq;
@@ -280,7 +282,7 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         DecRecArgs ra;
         ra.state = ss.gdn_state + (size_t) (a->gdn_idx[(size_t) j] - ss.gdn_ord0) * gdn_floats;
         ra.qkv = a->qkv; ra.conv_w = (const float*) wc->data; ra.x = a->mixed;
-        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data; ra.ab_f16 = wa->kind == WeightKind::F16InF32;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = a->z;
         ra.gamma = (const float*) wnm->data; ra.h = a->h; ra.gate = a->gate; ra.beta = a->beta; ra.yq = a->xq;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
@@ -305,7 +307,7 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         const basalt::kernels::QsaShapes qs = shapes_of(g);
         const int64_t NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads, ID = g.idx_key_dim;
         dense_proj(8, wq->native_type, wq->native_data, a->xq, a->qfull, (int) N, (int) (NH * 2 * HD), n, s);
-        bf16_gemv_fp32_mmvf_multi(a->mixed, N, (const uint16_t*) wiq->data, a->qidx, IQ * ID, N, IQ * ID, n, s);
+        bf16_gemv_fp32_mmvf_multi(a->mixed, N, (const uint16_t*) wiq->data, w16_format(*wiq), a->qidx, IQ * ID, N, IQ * ID, n, s);
         QsaDecQPost qp;
         qp.q_full = a->qfull; qp.qcur = a->qcur; qp.pos_q = pos_;
         qp.q_norm = (const float*) wqn->data; qp.q_idx = a->qidx; qp.pos_i = pos_ + (size_t) max_t_ * (NH + NKV);
@@ -338,7 +340,7 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
         if (!ok) break;
         const WeightRef* router = LayerView(wt, j).get("ffn_gate_inp.weight");
         if (router == nullptr) { err = "no router"; ok = false; break; }
-        ok = read(j, 1, j == t ? (const uint16_t*) router->data : nullptr);
+        ok = read(j, 1, j == t ? router : nullptr);
         if (ok && j < t) ok = shared(j);
     }
     if (ok) cudaMemcpyAsync(a->h_logits, a->logits, (size_t) n * NE * 4, cudaMemcpyDeviceToHost, s);

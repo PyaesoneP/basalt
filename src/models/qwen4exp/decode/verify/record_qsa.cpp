@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/w16.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -114,7 +115,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
+            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, w16_format(*wik), idx_raw, ID, N, ID,
                                       n, v_.qs_[2]);
         }
         {
@@ -125,7 +126,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, v_.qs_[1]);
         }
         {
@@ -167,9 +168,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
         if (!read_q8 && !bf16) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+        if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, w16_format(*wik), idx_raw, ID, N, ID, n, cs);
         else for (int t = 0; t < T; ++t)
-            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
+            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, w16_format(*wik), idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
         if (!in_proj(32, wk, v_.kcur_, NKV * HD, cs) || !in_proj(32, wv, v_.vcur_, NKV * HD, cs)) return false;
     }
@@ -217,13 +218,13 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         if (!in_proj(8, wq, v_.qfull_, NH * 2 * HD, cs)) return false;
         if ((fused_pre || fused_q4) && (qb || fused_q4))
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
     }
     if (fused_pre || fused_q4) {   // the query split, norms, RoPEs (and the rotation, for q4_0) in one launch
         if (qb || fused_q4) {}   // the indexer query projection ran above
         else for (int t = 0; t < T; ++t)
-            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, v_.qidx_ + t * IQ * ID, (int) N,
+            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_ + t * IQ * ID, (int) N,
                                 (int) (IQ * ID), cs);
         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
     } else if (qb) {
@@ -234,7 +235,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         norm_rope(v_.qcur_, wqn, (int) (n * NH), (int) HD, v_.pos_);
         if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID,
+        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, w16_format(*wiq), v_.qidx_, IQ * ID,
                                   N, IQ * ID, n, cs);
         norm_rope(v_.qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
     } else {
@@ -250,7 +251,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     for (int t = 0; t < T; ++t) {
         float* qx = v_.qidx_ + t * IQ * ID;
-        bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), cs);
+        bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, w16_format(*wiq), qx, (int) N, (int) (IQ * ID), cs);
         norm_rope(qx, wiqn, (int) IQ, (int) ID, v_.pos_ + t * NH);
     }
     }

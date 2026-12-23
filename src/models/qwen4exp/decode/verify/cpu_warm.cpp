@@ -1,4 +1,5 @@
 #include "cpu_warm.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -151,7 +152,8 @@ bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int
     }
     for (int64_t l = 0; l < L; ++l) {
         const WeightRef* w = LayerView(wt, l).get("ffn_gate_inp.weight");
-        if (w == nullptr || w->bytes != (uint64_t) (NE * N * 2)) return false;
+        if (w == nullptr || !is_w16(*w) || w->bytes != (uint64_t) (NE * N * 2)) return false;
+        const bool f16 = w->kind == WeightKind::F16InF32;   // the router as stored: BF16, or an EXL3 checkpoint's F16
         if (cudaMemcpy(src.data(), w->data, (size_t) w->bytes, cudaMemcpyDefault) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -160,8 +162,13 @@ bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int
             for (int64_t b = 0; b < NB; ++b) {
                 float v[32], amax = 0.0f;
                 for (int i = 0; i < 32; ++i) {
-                    const uint32_t u = (uint32_t) src[(size_t) (r * N + b * 32 + i)] << 16;
-                    std::memcpy(&v[i], &u, 4);
+                    const uint16_t h = src[(size_t) (r * N + b * 32 + i)];
+                    if (f16) {
+                        v[i] = basalt::kernels::f32_from_f16(h);
+                    } else {
+                        const uint32_t u = (uint32_t) h << 16;
+                        std::memcpy(&v[i], &u, 4);
+                    }
                     amax = std::max(amax, std::fabs(v[i]));
                 }
                 const size_t blk = (size_t) ((l * NE + r) * NB + b);

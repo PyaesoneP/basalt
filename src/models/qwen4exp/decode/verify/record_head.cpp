@@ -72,7 +72,7 @@ bool Verifier::WindowRecorder::head() {
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (v_.head_->type() == kHeadBf16) {   // the pack's BF16 head: logits[t, v] = output.weight[v] . head_mixed[t]
-                    if (!bf16_rows_raw((const uint16_t*) v_.head_->weights(), v_.head_mixed_, N, v_.head_logits_,
+                    if (!bf16_rows_raw((const uint16_t*) v_.head_->weights(), basalt::kernels::W16::Bf16, v_.head_mixed_, N, v_.head_logits_,
                                        v_.n_vocab_, N, (int64_t) v_.n_vocab_, T, cs, err))
                         return false;
                 } else {

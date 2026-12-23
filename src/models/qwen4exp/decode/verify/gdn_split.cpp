@@ -218,6 +218,7 @@ void Verifier::gs_init() {
         rows(s.qkv->native_data, rq, C, qr, &L.wqkv, P);
         rows(s.z->native_data, rz, ZV, vs, &L.wz, P);
         rows(s.conv->data, (size_t) (HIST + 1) * 4, C, qr, (void**) &L.conv_w, P);
+        L.ab_f16 = s.a->kind == basalt::core::WeightKind::F16InF32;
         rows(s.a->data, (size_t) N * 2, HV, v1, (void**) &L.wa, P);
         rows(s.b->data, (size_t) N * 2, HV, v1, (void**) &L.wb, P);
         rows(s.dt->data, 4, HV, v1, (void**) &L.dt, P);
@@ -260,7 +261,7 @@ void Verifier::gs_init() {
                 float* pl = gs_pscr_ + per * i;
                 r.state = gs_state_ + basalt::core::gdn_slice_state_floats(sl, HIST) * i;
                 r.qkv = pl; r.h = pl + MT * C1; r.gate = pl + 2 * MT * C1; r.beta = r.gate + MT * V1;
-                r.conv_w = L.conv_w; r.x = px; r.w_alpha = L.wa; r.w_beta = L.wb; r.dt = L.dt; r.ssm_a = L.ssm_a;
+                r.conv_w = L.conv_w; r.x = px; r.w_alpha = L.wa; r.w_beta = L.wb; r.ab_f16 = L.ab_f16; r.dt = L.dt; r.ssm_a = L.ssm_a;
                 r.z = pz; r.gamma = L.gamma; r.o = po; r.yq = pyq;
                 r.C = (int) C1; r.n_embd = (int) N; r.h_k = HK - nk0; r.h_v = (int) V1; r.eps = EPS;
                 r.early_trigger = false;

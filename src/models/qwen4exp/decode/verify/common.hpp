@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/kernels/bf16_gemv.hpp"
+
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -65,8 +67,8 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
 // (stride ldx), y fp32 rows (stride ldy). Up to 8 rows per launch; each row's bits are the single-row kernel's.
 bool bf16_rows(const WeightRef* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
                int n, void* s, std::string& err);
-bool bf16_rows_raw(const uint16_t* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
-                   int n, void* s, std::string& err);
+bool bf16_rows_raw(const uint16_t* w, basalt::kernels::W16 fmt, const float* x, int64_t ldx, float* y, int64_t ldy,
+                   int64_t n_in, int64_t n_out, int n, void* s, std::string& err);
 double card_bandwidth(int dev);
 // The window's shared expert on the pack's BF16 projections, fp32 rows (record_layer.cpp): out = sigmoid(x . w_gate)
 // * down(silu(x Wg) * (x Wu)); `gate` and `up` are scratch [n][FF], `gate_dot` [n].

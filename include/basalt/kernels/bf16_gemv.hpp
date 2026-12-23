@@ -35,22 +35,27 @@ void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int
 void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
                      int threads_per_row, void* stream);
 
-/// Single-token, contiguous 2D BF16-weight/F32-activation MMVF from the pinned llama.cpp CUDA path.
+/// How a 16-bit weight is stored: BF16 bits, or F16 (an EXL3 checkpoint's router, GDN a/b and PLE tensors, kept as the
+/// checkpoint stores them).  Each converts to f32 exactly, so the f32-activation kernels below run the same arithmetic
+/// on either: a weight whose F16 and BF16 forms are one value gives bitwise the same output.
+enum class W16 : uint8_t { Bf16, F16 };
+
+/// Single-token, contiguous 2D 16-bit-weight/F32-activation MMVF from the pinned llama.cpp CUDA path.
 /// Preserves pair accumulation, adaptive block size and warp-XOR reduction order. This is a separate
 /// opt-in entry point; the BF16-activation kernels above keep their behavior.
-/// `w[o*n_in+i]` is BF16 bits; x/y are F32. n_in must be positive and even, n_out positive, both <= INT_MAX.
+/// `w[o*n_in+i]` is 16-bit `fmt` values; x/y are F32. n_in must be positive and even, n_out positive, both <= INT_MAX.
 /// x must be 8-byte aligned, w 4-byte aligned, and y 4-byte aligned. Throws on invalid geometry/pointers.
 /// The device buffers must not overlap; allocation bounds remain the caller's responsibility.
 /// No allocations or synchronization, including when stream is null (the CUDA default stream).
-void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
+void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, W16 fmt, float* y,
                          int64_t n_in, int64_t n_out, void* stream);
 /// `ncols` columns at once: x is [ncols][n_in], y is [ncols][n_out]; each column bitwise equal to a
 /// `bf16_gemv_fp32_mmvf` call on it.
-void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
-                              void* stream);
+void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, W16 fmt, float* y, int64_t n_in, int64_t n_out,
+                              int ncols, void* stream);
 /// bf16_gemv_fp32_mmvf for n_tok (1..8) activation rows x[t * ldx], outputs y[t * ldy + j]; one launch,
 /// the weight read once, every output bit-identical to its own single-row call.
-void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, W16 fmt, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
 
 }  // namespace basalt::kernels

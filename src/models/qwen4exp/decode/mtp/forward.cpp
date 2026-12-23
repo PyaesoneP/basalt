@@ -251,7 +251,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const bool sh_par = par_;
         if (sh_par) fork(cs);
         for (int t = 0; t < T && !routed; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), W16::Bf16, logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
             if (g.n_expert == 512 && K == 10)   // the native fused router is canonical-512x10 only
                 native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
             else   // the generic top-k kernel for any other expert and pick count
@@ -272,7 +272,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const cudaStream_t csh = sh_par ? cs2_ : cs;
         for (int t = 0; t < T; ++t) {
             shared_expert(nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
-                          nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N,
+                          nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), W16::Bf16, sh_scratch_, shared_ + t * N,
                           N, g.n_ff, 32, csh, mixed_ + t * N, &nsw);
             if (sh_par) continue;
             native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
