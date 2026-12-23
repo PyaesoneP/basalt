@@ -56,24 +56,38 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --check
 
 ## Flash-Next EXL3 pack
 
-From turboderp's EXL3 checkpoint (`quantization_config.quant_method` `exl3`, `mul1` codebook), with a base pack for the vision
-tower and the tokenizer:
+From turboderp's EXL3 checkpoint (`quantization_config.quant_method` `exl3`, `mul1` codebook) alone: no base pack and no other
+input.
 
 ```sh
-python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint Qwen3.8-Flash-Next-exl3 \
-    --out Qwen3.8-FN-EXL3.basalt --compat-bf16 --name "Qwen3.8-Flash-Next EXL3"
+python3 tools/convert/convert.py --checkpoint Qwen3.8-Flash-Next-exl3 --out Qwen3.8-FN-EXL3.basalt \
+    --name "Qwen3.8-Flash-Next EXL3"
 ```
 
+The conversion is lossless: every tensor is in the pack with the bits the checkpoint stores, and the engine reads each in its
+stored format.
+
 - **Linears:** every projection stays EXL3 in the `gguf` section, as its trellis (type 160 + 2K) with `<name>.exl3_suh` and
-  `<name>.exl3_svh` beside it. A GDN projection's reordered axis moves in whole 16-value tiles.
+  `<name>.exl3_svh` beside it. A GDN projection's reordered axis moves in whole 16-value tiles. The indexer's fused
+  projection is split into its q and k matrices on a 128-column boundary, which the output Hadamard leaves exact.
+- **16-bit tensors:** BF16 and F16 as stored (`dense.index` kinds 4 and 5). The router, the hyper-connections, the shared
+  expert gate and the GDN a and b rows are F16 in this checkpoint, and the kernels read them as F16. The 1-D vectors are
+  widened to F32 at load, which is exact.
 - **Experts:** each expert's region of the checkpoint, byte for byte, in the `experts.exl3` section. `experts.layout` v8 gives
   each layer's blob (gate, up and down, each role's suh, svh, mul1 and trellis); `experts.idx` (v2) gives each expert's region
   offset in `experts.exl3`.
 - **N-gram table:** the checkpoint's `ngram_embedding.safetensors`, whole, in the `ngram` section; `ngram.idx` (v2) gives its
   rows', bias's and head offsets in that section.
 - **Token embedding:** BF16, as the checkpoint stores it.
-- **Rounding:** `--compat-bf16` is required. The indexer's fused projection is decoded to BF16, and an F16 tensor the engine reads
-  as BF16 (the router, the hyper-connections, the GDN a and b rows) is rounded to nearest-even. `meta.conversions` records each one.
+- **Drafter:** the checkpoint's own MTP layer in `mtp/dense`, `mtp/dense.index` and `mtp/experts`. Its projections and experts
+  are EXL3 blobs, its 16-bit tensors are as stored, and its norms are widened to F32 with exllamav3's +1. With no
+  `mtp/draft_vocab`, it drafts over the whole EXL3 output head.
+- **Vision tower:** `vision/mmproj` holds the checkpoint's `model.visual.*` tensors: the projections are EXL3, and the biases,
+  norms and patch embedding are F16. The fused BF16 `attn.qkv` copy, which exllamav3 does not run, is left out. The engine's
+  encoder (`--vision dynamic`) reconstructs the EXL3 matrices as FP16 at load and runs its products in FP16. The MLP's
+  padding rows (4304 to 4352, with svh and bias 0) contribute exactly zero, so the encoder drops them after checking that they
+  are zero. The vision sidecar (`--vision cpu` or a GPU number) has no EXL3 kernels and refuses this projector.
+- **hc8:** the int8 copies of the hyper-connection matrices, quantized from the stored F16 values.
 
 The pack holds everything it runs from, so the checkpoint can be deleted once it is made. A start whose experts fit in RAM
 copies them into the resident expert arena, as other packs do. Otherwise, and with `--mmap-experts`, each expert is read from
@@ -84,9 +98,11 @@ the last requests routed most and the cache holds whole replace the copy's colde
 no SSD read. Which experts a conversation routes differs from the profile and stays steady within it, so this cut the SSD reads
 of a 12-turn agent conversation by 12% and sped its decode up 10%. Experts move only between RAM places, so output is unchanged.
 
-The pack drafts with its MTP drafter. The draft head is cut from the output head's rows, which an EXL3 head stores as a trellis, so
-at load the engine decodes the draft vocabulary's rows in blocks of 4,096 and requantizes them to Q8_0 (275.7 MiB over 106,299
-tokens, built in about 10 s). The experts run in verify windows, and a wider window rounds them differently from the plain decode:
-an 8-row window differed from it in tests, so `--spec 1` (one row per step) is the plain decode.
+The pack drafts with its MTP drafter. With no `mtp/draft_vocab` (a pack made from the checkpoint alone has none) the drafter
+reads the whole EXL3 output head, which is already in VRAM. A pack with a draft vocabulary cuts the draft head from the output
+head's rows instead: at load the engine decodes those rows in blocks of 4,096 and requantizes them to Q8_0 (275.7 MiB over
+106,299 tokens, built in about 10 s). The main model scores every drafted token, so the drafter moves only the acceptance rate.
+The experts run in verify windows, and a wider window rounds them differently from the plain decode: an 8-row window differed
+from it in tests, so `--spec 1` (one row per step) is the plain decode.
 The expert placement (the RAM copy's size and the adaptive tier) also changes the rounding, so
 pin it for repeatable output: `--resident-budget-gib N --adapt-swaps 0 --peer-adapt-swaps 0`.
