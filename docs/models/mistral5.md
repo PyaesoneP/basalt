@@ -121,6 +121,10 @@ chunks are cut there, and each DeltaProduct layer's state is copied to pinned RA
 33,507-token Hermes prompt with a checkpoint at 23,241 read in 30.1 s with 64K groups (1,115 tok/s, 44.6 GiB of experts
 once) against 42.8 s in two passes; a conversation resumed from the inner checkpoint gives the same reply as a cold read.
 
+Groups of 131,072 rows are not worth it (30 GiB of RAM, `--max-context 1048576 --kv-resident 1`, GPU power limit 130 W, two runs
+each, the same output): prompts of 80K and 84K tokens read 4 to 5 s faster than with 65,536 and decoded as fast, but a
+130,900-token prompt, whose rows pin 6 GiB, read only 1 to 3 s faster and then decoded at 25.8 tok/s against 28.0 to 29.3.
+
 A pass copies all 44.6 GiB of experts whatever the prompt's length, so a short follow-up costs about as much as the copy.
 The stager reads an expert from the drive unbuffered unless the OS file cache holds half of it or more. Then it asks the
 drive for the missing pages alone, all of a layer's at once, and copies the expert from RAM. After a decode the file
