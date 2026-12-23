@@ -72,6 +72,32 @@ class Quantize(unittest.TestCase):
         self.assertTrue((s[:, :2] == np.float16(1 / 127).view(np.uint16)).all())
 
 
+class F16Source(unittest.TestCase):
+    def test_f16_rows_quantize_their_exact_values(self):
+        """An f16 matrix (dense index kind 5) gives the copy of its values: those f16 values that are also bf16 give the
+        bf16 copy bit for bit, and the reference rule holds on f16 values that are not."""
+        rng = np.random.default_rng(9)
+        x = bf16(rng.standard_normal((3, 64)))
+        f16_of_bf16 = (x.astype(np.uint32) << 16).view(np.float32).astype(np.float16)
+        self.assertEqual(H.quantize(f16_of_bf16.astype(np.float32)), H.quantize(x))
+        h = rng.standard_normal((2, 64)).astype(np.float16)
+        dense = "# dense index v3\n" + f"blk.0.hc_attn_down.weight 0 5 0 {h.nbytes} 0 {h.nbytes} 64 2 0 0 1 0 0 0 0 0 0 0"
+        blob = H.section(lambda s, o, n: h.astype("<f2").tobytes()[o:o + n], dense.encode(), None)
+        got = H.read_table(blob)["blk.0.hc_attn_down.weight"][3]
+        self.assertEqual(got, H.quantize(h.astype(np.float32)))
+        codes = np.frombuffer(got[:128], np.int8).reshape(2, 64).astype(np.float32)
+        scales = np.frombuffer(got[128:], "<f2").reshape(2, -1)[:, :2].astype(np.float32)
+        back = codes * np.repeat(scales, 32, axis=1)
+        self.assertLessEqual(float(np.max(np.abs(back - h.astype(np.float32)) - np.repeat(scales, 32, axis=1) / 2)), 0.0)
+
+    def test_mtp_f16_rows_are_copied(self):
+        h = np.random.default_rng(4).standard_normal((2, 32)).astype(np.float16)
+        mtp_index = f"attn_hyper_connection.input_mix_weight_down.weight f16 2 32 0 {h.nbytes}\n".encode()
+        blob = H.section(lambda s, o, n: h.astype("<f2").tobytes()[o:o + n], b"# dense index v3\n", mtp_index)
+        self.assertEqual(H.read_table(blob)["mtp.attn_hyper_connection.input_mix_weight_down.weight"][3],
+                         H.quantize(h.astype(np.float32)))
+
+
 class Section(unittest.TestCase):
     def test_table_layout(self):
         a, b = H.quantize(bf16(np.ones((2, 32)))), H.quantize(bf16(np.full((1, 64), 2.0)))
