@@ -1,11 +1,14 @@
 // The elastic KV pools (kv_arena.hpp).  Mapping backs whole pages of every array, zeroed; unmapping gives the VRAM
-// back and keeps the cells below the cut exactly as they were; the addresses never move.  Needs a CUDA device with
-// virtual memory management (exits 77 without one).
+// back and keeps the cells below the cut exactly as they were; the addresses never move.  The same over page-locked RAM,
+// which the card and the CPU both reach at the arena's address.  Needs a CUDA device with virtual memory management
+// (exits 77 without one).
 #include "basalt/core/kv_arena.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -129,7 +132,50 @@ int main() {
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
     }
+    // backed by page-locked RAM: zeroed, written by the card and read by the CPU (and back) in place, copied both ways
+    // across the seams of its mappings; growing and giving back keep the cells below and the address; no VRAM taken
+    if (basalt::core::vmm::supported(basalt::core::vmm::Backing::Host)) {
+        constexpr int64_t kStep = 65536, kCtx = 5 * kStep + 1000;
+        constexpr uint64_t kRow = 528, kWide = 1024;
+        basalt::core::KvArena h;
+        if (!h.open({kRow, kWide}, kCtx, 1, err, {}, basalt::core::vmm::Backing::Host)) return fail("open host", err);
+        h.set_extent_cells(kStep);
+        uint8_t* const p = h.array(0);
+        const size_t v0 = free_vram();
+        if (!h.map(3 * kStep, err) || h.cells() < 3 * kStep) return fail("map host", err);
+        if (v0 - std::min(v0, free_vram()) > (8u << 20)) return fail("a host arena took VRAM");
+        const uint64_t b2 = 2 * kStep * kRow, b3 = 3 * kStep * kRow;
+        for (uint64_t i = 0; i < b3; i += 509)
+            if (p[i] != 0) return fail("fresh host pages are zero");
+        void* d = nullptr;
+        if (cudaMalloc(&d, (size_t) b3) != cudaSuccess || cudaMemset(d, 0x3c, (size_t) b3) != cudaSuccess ||
+            cudaMemcpyAsync(p, d, (size_t) b3, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess)
+            return fail("the card writes RAM");
+        for (uint64_t i = 0; i < b3; ++i)
+            if (p[i] != 0x3c) return fail("the CPU reads the card's bytes");
+        for (uint64_t i = 0; i < b3; ++i) p[i] = (uint8_t) (i * 31 + (i >> 13));
+        if (cudaMemset(d, 0, (size_t) b3) != cudaSuccess ||
+            cudaMemcpyAsync(d, p, (size_t) b3, cudaMemcpyHostToDevice, nullptr) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess)
+            return fail("copy to the card");
+        std::vector<uint8_t> got((size_t) b3);
+        if (cudaMemcpy(got.data(), d, (size_t) b3, cudaMemcpyDeviceToHost) != cudaSuccess) return fail("read back");
+        for (uint64_t i = 0; i < b3; ++i)
+            if (got[(size_t) i] != (uint8_t) (i * 31 + (i >> 13))) return fail("copied across the seams");
+        if (!h.map(h.max_cells(), err) || h.cells() != h.max_cells() || h.array(0) != p) return fail("grow host", err);
+        if (cudaMemcpyAsync(p + b3, d, (size_t) b2, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess || std::memcmp(p + b3, got.data(), (size_t) b2) != 0)
+            return fail("copy from the card");
+        if (!h.unmap(2 * kStep, err) || h.cells() < 2 * kStep || h.mapped_bytes() != h.bytes_for(2 * kStep))
+            return fail("give host back", err);
+        if (std::memcmp(p, got.data(), (size_t) b2) != 0) return fail("host cells kept");
+        if (!h.map(3 * kStep, err)) return fail("map host again", err);
+        for (uint64_t i = b3 - 4096; i < b3; ++i)
+            if (p[i] != 0) return fail("remapped host pages are zero");
+        cudaFree(d);
+    }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
-              "on a grid");
+              "on a grid; the same over page-locked RAM");
     return 0;
 }
