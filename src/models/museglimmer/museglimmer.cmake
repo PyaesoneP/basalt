@@ -7,6 +7,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp src/models/museglimmer/layer_feed.cpp
+  src/models/museglimmer/lifted_layers.cpp
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)

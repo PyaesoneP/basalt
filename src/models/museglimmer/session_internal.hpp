@@ -68,6 +68,7 @@ struct Shared {
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
+    uint64_t batch_at = 0;   // the model's layer_moves() its graphs were captured at
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     PromptPath prompt;
@@ -176,6 +177,7 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
@@ -231,6 +233,12 @@ private:
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
 
+    // [--ple-io ram] session_state.cpp: kv_back, a lifted layer making way with `lower` (the serving thread's calls only);
+    // the graphs that read a layer where it was dropped, this session's and the batch windows'
+    model::Result back(int64_t positions, bool lower);
+    void follow_layers();
+    void follow_layers_batch();
+
     MuseGlimmerModel& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
@@ -241,6 +249,7 @@ private:
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
+    uint64_t graphs_at_ = 0;                           // the model's layer_moves() they were captured at
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)

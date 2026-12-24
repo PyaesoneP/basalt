@@ -139,6 +139,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
+    follow_layers_batch();
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;

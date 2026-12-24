@@ -283,8 +283,8 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 
 LayerWeights MuseGlimmerModel::take_layer(int l, cudaStream_t st, bool beside) const {
     LayerWeights w = layer(l);
-    if (!in_ram(l)) return w;
-    const uint8_t* at = feed_[beside].take(l, st);
+    if (l < resident_) return w;
+    const uint8_t* at = in_ram(l, beside) ? feed_[beside].take(l, st) : lifted_.at(l - resident_);
     for (Mat* m : {&w.qgkv, &w.o, &w.gate, &w.up, &w.down}) {   // end to end, as plan() laid them in RAM
         m->w = at;
         at += basalt::kernels::nvfp4p::bytes(m->rows, m->K);
@@ -417,6 +417,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                         if (!(b = static_cast<uint8_t*>(device_buf(layer_size_)))) return fail("out of device memory staging RAM layers");
                     if (!feed_[beside].open(std::move(bufs), ram_, layer_size_, l, g.n_layers, err)) return fail(err);
                 }
+                if (!lifted_.open(ram_, layer_size_, left, err)) return fail(err);
             }
         }
         LayerWeights& w = layers_[(size_t) l];
@@ -540,10 +541,23 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     int64_t positions = INT64_MAX;   // the card that fills first
     for (int c = 0; c < cards; ++c)
         if (const uint64_t pb = position_bytes(c)) positions = std::min(positions, (int64_t) (kv_pool(c).pool.budget() / pb));
+    lifted_.budget(&kv_pool(), pool_spares_[0] - card_spare_);   // the encoder's room too: lend_encoder lowers them for it
     basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB%s for the running slots' logits (%.0f MiB each at least), rings and cells, "
                       "%lld positions in all (%.1f KiB each)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
                       (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0);
+    sessions.front()->kv_room_take();
     return {};
+}
+
+void MuseGlimmerModel::raise_layers(uint64_t room) {
+    while (lifted_.raise(room, card_spare_, clear_stream())) {}
+}
+
+void MuseGlimmerModel::note_layers() {
+    if (noted_ == lifted_.count()) return;
+    noted_ = lifted_.count();
+    basalt::log::info("basalt museglimmer", "layers copied from RAM each pass: %d of %d", pack_.geo.n_layers - resident_ - noted_,
+                      pack_.geo.n_layers);
 }
 
 uint64_t MuseGlimmerModel::position_bytes(int card) const {

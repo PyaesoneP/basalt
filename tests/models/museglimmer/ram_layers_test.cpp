@@ -1,6 +1,7 @@
 // tests/models/museglimmer/ram_layers_test.cpp - the layers copied from RAM (--ple-io ram) compute what the layers on the card
 // do: one conversation run with few and with many layers in RAM gives the same logits bits after a prompt over several
-// chunks, after windows run direct, captured and replayed, and the same picks from the drafter's tree windows. Needs a
+// chunks, after windows run direct, captured and replayed, and the same picks from the drafter's tree windows; and so
+// does a run whose layers move onto the card and off it between its windows, as the KV pool's room changes. Needs a
 // Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK), a GPU and the page-locked RAM for the layers; exits 77 without
 // a pack or a GPU.
 #include "models/museglimmer/adapter.hpp"
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -36,7 +38,8 @@ int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 struct Outcome {
     std::vector<std::vector<float>> logits;
     std::vector<int32_t> picks;
-    uint64_t host = 0;   // bytes of the layers in RAM
+    uint64_t host = 0;            // bytes of the layers copied each pass, after the prompt
+    std::vector<uint64_t> moved;  // ... after each move of a run with `moves`
 };
 
 uint64_t host_bytes(const model::ModelSession& s) {
@@ -45,12 +48,12 @@ uint64_t host_bytes(const model::ModelSession& s) {
     return at == std::string::npos ? 0 : std::strtoull(info.c_str() + at + key.size(), nullptr, 10);
 }
 
-Outcome run(const std::string& pack, int reserve_mib) {
+Outcome run(const std::string& pack, int reserve_mib, int context, bool moves) {
     constexpr int kPrompt = 4500;
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     model::LoadRequest req;
     req.paths = {pack};
-    req.max_context = 16384;
+    req.max_context = context;
     req.sessions = 1;
     req.kv = "nvfp4";
     req.draft = true;
@@ -64,13 +67,20 @@ Outcome run(const std::string& pack, int reserve_mib) {
     need(s.prepare(), "prepare");
     const size_t nv = (size_t) started.model->desc().n_vocab;
     Outcome out;
-    out.host = host_bytes(s);
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
     p.tokens = prompt.data();
     p.n_tokens = p.total_tokens = kPrompt - 1;
     need(s.prefill_chunk(p), "prefill");
+    out.host = host_bytes(s);
+    // the whole context backed takes the pool from the layers; trimmed, they take it back
+    const auto move = [&](int64_t at) {
+        if (!moves) return;
+        if (out.moved.size() % 2 == 0) need(s.kv_back(context), "kv_back");
+        else s.kv_trim(at), s.kv_room_take();
+        out.moved.push_back(host_bytes(s));
+    };
     // one-row windows: the shape's first runs direct, its second is captured, the later ones replay
     int32_t tok = prompt.back();
     int64_t pos = kPrompt - 1;
@@ -80,6 +90,7 @@ Outcome run(const std::string& pack, int reserve_mib) {
         model::DecodeRequest r;
         r.tokens = &tok, r.n_tokens = 1, r.pos = pos++, r.next_token = &next, r.logits = out.logits.back().data();
         need(s.decode_window(r), "window");
+        if (i >= 2) move(pos);
         out.picks.push_back(tok = next);
     }
     // the drafter's tree windows: every pick, and the kept paths' lengths
@@ -102,6 +113,7 @@ Outcome run(const std::string& pack, int reserve_mib) {
         out.picks.insert(out.picks.end(), picks, picks + kept + 1);
         tok = picks[kept];
         pos += kept + 1;
+        move(pos);
     }
     return out;
 }
@@ -119,12 +131,20 @@ int main(int argc, char** argv) {
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 1;
     const int free_mib = (int) (free_b >> 20);
-    const Outcome few = run(pack, std::max(512, free_mib - 14 * 1024)), many = run(pack, std::max(3584, free_mib - 11 * 1024));
+    const Outcome few = run(pack, std::max(512, free_mib - 14 * 1024), 16384, false);
+    const Outcome many = run(pack, std::max(3584, free_mib - 11 * 1024), 16384, false);
+    const Outcome moved = run(pack, std::max(512, free_mib - 14 * 1024), 393216, true);
     check(few.host > 0 && many.host > few.host, "both starts keep layers in RAM, the second more of them (" +
           std::to_string(few.host >> 20) + " and " + std::to_string(many.host >> 20) + " MiB)");
-    check(few.picks == many.picks, "the same picks and kept drafts (" + std::to_string(few.picks.size()) + ")");
-    for (size_t i = 0; i < few.logits.size(); ++i)
-        check(few.logits[i] == many.logits[i], (i < 5 ? "one-row window " : "tree window ") + std::to_string(i) + ": the same logits bits");
+    bool swings = moved.moved.size() == 9;
+    for (size_t i = 1; i < moved.moved.size(); ++i) swings = swings && (i % 2 == 1) == (moved.moved[i] < moved.moved[i - 1]);
+    check(swings, "the whole context sends layers to RAM and its trim brings them back (" + std::to_string(moved.host >> 20) + " MiB and " +
+          std::to_string(moved.moved.empty() ? 0 : moved.moved[0] >> 20) + " MiB copied)");
+    for (const auto& [o, name] : {std::pair<const Outcome*, std::string>{&many, "more layers in RAM"}, {&moved, "layers moving"}}) {
+        check(few.picks == o->picks, name + ": the same picks and kept drafts (" + std::to_string(few.picks.size()) + ")");
+        for (size_t i = 0; i < few.logits.size(); ++i)
+            check(few.logits[i] == o->logits[i], name + ": " + (i < 5 ? "one-row window " : "tree window ") + std::to_string(i) + ", the same logits bits");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

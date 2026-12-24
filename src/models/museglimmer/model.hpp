@@ -11,6 +11,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/layer_feed.hpp"
+#include "models/museglimmer/lifted_layers.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -67,19 +68,28 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
-    /// Layer l; one in RAM has no matrices here (take_layer).
+    /// Layer l; one past the resident ones has no matrices here (take_layer).
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    bool in_ram(int l) const { return l >= resident_; }
-    /// [--ple-io ram] A pass over every layer on `st`: begin_pass, then around each layer's work take_layer (its weights, a
-    /// layer in RAM on the card once the work queued on `st` from here on runs) and layer_done. `beside`: a pass that runs
-    /// beside a batch window's.
-    void begin_pass(cudaStream_t st, bool beside) const { feed_[beside].begin(resident_, st); }
+    /// [--ple-io ram] Every pass copies layer l from RAM. `beside`: a prompt pass on a thread of its own beside the windows,
+    /// which copies the lifted layers too: the serving thread moves them.
+    bool in_ram(int l, bool beside = false) const { return l >= resident_ + (beside ? 0 : lifted_.count()); }
+    /// A pass over every layer on `st`: begin_pass, then around each layer's work take_layer (its weights, a layer in RAM
+    /// on the card once the work queued on `st` from here on runs) and layer_done.
+    void begin_pass(cudaStream_t st, bool beside) const { feed_[beside].begin(resident_ + (beside ? 0 : lifted_.count()), st); }
     LayerWeights take_layer(int l, cudaStream_t st, bool beside) const;
     void layer_done(int l, cudaStream_t st, bool beside) const {
-        if (in_ram(l)) feed_[beside].release(l, st);
+        if (in_ram(l, beside)) feed_[beside].release(l, st);
     }
+    /// Layers in RAM onto the card while the KV pool keeps `room` bytes; the last of them back off it (false: none is on it).
+    /// Between the serving thread's windows.
+    void raise_layers(uint64_t room);
+    bool lower_layer() { return lifted_.lower(); }
+    /// Changes when a layer moves: graphs captured before are stale.
+    uint64_t layer_moves() const { return lifted_.moves(); }
+    /// Logs how many layers a pass copies, when that has changed since the last call.
+    void note_layers();
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; }
-    uint64_t host_bytes() const { return ram_bytes_; }
+    uint64_t host_bytes() const { return ram_bytes_ - lifted_bytes(); }   ///< the layers every pass copies
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
@@ -96,7 +106,7 @@ public:
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
-    uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    uint64_t weight_bytes() const { return weight_bytes_ + lifted_bytes(); }   ///< the card's weight bytes
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -153,6 +163,9 @@ private:
     uint8_t* ram_ = nullptr;
     uint64_t ram_bytes_ = 0, layer_size_ = 0;
     mutable LayerFeed feed_[2];              ///< the layers in RAM: a pass's, and one's beside it
+    LiftedLayers lifted_;                    ///< the first layers in RAM, while the KV pool has room for them
+    int noted_ = 0;                          ///< lifted_'s count as last logged
+    uint64_t lifted_bytes() const { return layer_size_ * (uint64_t) lifted_.count(); }
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;

@@ -79,9 +79,17 @@ stay on the GPU. Otherwise it first puts the token embedding in mapped RAM so th
 The loader checks free VRAM as it places layers. The output head, scales, norms and KV stay on the card.
 
 Each prompt chunk and decode window copies the streamed layers over PCIe into two buffers on the card that take turns, on a
-stream of its own: a layer is copied while the layers before it compute. More layers in RAM mean slower generation. Lowering `--max-context` or disabling the drafter with `--spec 0` frees VRAM, though
-disabling drafts can also reduce throughput. The default (`--ple-io direct`) keeps all projections on the GPU.
-For several cards use [split](#several-cards) without `--ple-io ram`.
+stream of its own: a layer is copied while the layers before it compute. More layers in RAM mean slower generation.
+
+The layers that fit beside a conversation of the whole `--max-context` stay on the card. While the conversations are shorter,
+the KV pool's free room holds more of them: before a prompt is read, layers are copied up until the pool keeps room for
+16,384 more positions, and as a conversation grows the last of them makes way for its cells (with `--kv nvfp4` one layer
+every 73,000 positions). The room kept for the image encoder is used the same way between pictures. Every layer copied
+up keeps its copy in RAM, a reply has the same bits wherever the layers are, and the log gives the count each time it
+changes. A context of 524,288 therefore costs a short conversation little.
+
+Disabling the drafter with `--spec 0` frees VRAM, though it can also reduce throughput. The default (`--ple-io direct`)
+keeps all projections on the GPU. For several cards use [split](#several-cards) without `--ple-io ram`.
 
 ## Slots
 

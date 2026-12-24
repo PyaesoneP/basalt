@@ -4,6 +4,9 @@
 
 namespace basalt::models::museglimmer {
 
+// What a conversation may grow by before a layer has to leave the card for its cells again.
+constexpr int64_t kLiftAhead = 16384;
+
 size_t Session::running_bytes() const {
     size_t n = 0;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
@@ -141,15 +144,45 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 }
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
-model::Result Session::kv_back(int64_t positions) {
+model::Result Session::kv_back(int64_t positions) { return back(positions, true); }
+
+model::Result Session::back(int64_t positions, bool lower) {
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
         bool refused = false;
         std::string err;
         const core::OnDevice on(m_.device_of(c));
-        if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err))
+        while (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err)) {
+            if (refused && lower && m_.lower_layer()) continue;   // [--ple-io ram] a layer makes way for the cells
             return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+        }
     }
+    m_.note_layers();
     return {};
+}
+
+// [--ple-io ram] The layers in RAM take what the pool has free, past the conversation's next kLiftAhead positions.
+void Session::kv_room_take() {
+    if (pooled_.empty() || m_.cut().split()) return;
+    const core::OnDevice on(m_.device());
+    m_.raise_layers(pooled_[0].growth(std::min(pooled_[0].backed() + kLiftAhead, m_.context())));
+    m_.note_layers();
+}
+
+// Graphs captured before a layer moved read it where it was.
+template <class Graphs>
+static void drop_stale(Graphs& graphs, uint64_t& at, uint64_t moves, cudaStream_t st) {
+    if (at == moves) return;
+    cudaStreamSynchronize(st);
+    graphs.clear();
+    at = moves;
+}
+
+void Session::follow_layers() {
+    drop_stale(graphs_, graphs_at_, m_.layer_moves(), stream_);
+}
+
+void Session::follow_layers_batch() {
+    drop_stale(sh_->batch.graphs, sh_->batch_at, m_.layer_moves(), stream_);
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)

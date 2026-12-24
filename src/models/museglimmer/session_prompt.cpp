@@ -15,7 +15,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
-    if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (model::Result b = back(r.pos + r.n_tokens, !r.beside); !b.ok()) return b;   // (beside: admission backed the prompt)
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
@@ -73,11 +73,17 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+    MuseGlimmerModel& m = m_;
+    enc.set_lender({[sh, spare, &m](uint64_t want, std::string& e) {
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
-                        cudaMemGetInfo(&free_b, &total_b);
-                        if (free_b >= want + spare) return true;
+                        do {
+                            cudaMemGetInfo(&free_b, &total_b);
+                            if (free_b >= want + spare) {
+                                m.note_layers();
+                                return true;
+                            }
+                        } while (m.lower_layer());   // [--ple-io ram] images_done takes them back
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
                         e = "no device memory for the image encoder (" + std::to_string((unsigned long long) (want >> 20)) +
@@ -132,7 +138,10 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     return {};
 }
 
-void Session::images_done() { m_.encoder().release(); }
+void Session::images_done() {
+    m_.encoder().release();
+    kv_room_take();
+}
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {

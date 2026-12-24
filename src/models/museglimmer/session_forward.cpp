@@ -42,6 +42,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    follow_layers();
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -143,7 +144,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const bool beside = &x == sh_->side.get();
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights w = m_.take_layer(l, st, beside);
-        if (m_.in_ram(l)) bk::pdl_state().plain = 1;   // the layer's first kernel follows a wait for its copy
+        if (m_.in_ram(l, beside)) bk::pdl_state().plain = 1;   // the layer's first kernel follows a wait for its copy
         const LayerShape& s = w.sh;
         product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
