@@ -15,7 +15,8 @@ Start with `bin/basalt serve --config basalt_config.json`. Model paths are relat
 
 ## A 12 GB card, 32 GB of RAM, experts on the SSD
 
-The two models on a laptop card, where most experts stay on the drive. The application cache (`direct-cache-gib`) holds the experts
+Flash-Next and Qwen4-35B-A3B on a laptop card, where most experts stay on the drive.
+The application cache (`direct-cache-gib`) holds the experts
 read from the SSD, the RAM copy (`resident-budget-gib`) the hottest ones, and Flash-Next reads ahead from an approximate pass and
 reads long prompts layer by layer. The two RAM budgets and the reserve have to fit the RAM together.
 

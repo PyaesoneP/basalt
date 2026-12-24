@@ -30,7 +30,8 @@ A config file is one JSON object. `models` lists the models; `engine` applies to
   `engine` (an engine flag) the same places, `model entry` a model entry only.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
   `image-dir`) takes a list. `model` paths are relative to the file.
-- Both models run on one engine (`qwen4exp`) and accept the same flags. Where a row names one model, the other model starts with
+- The two Qwen4 models run on one engine (`qwen4exp`) and accept the same flags; Mistral 5 Nano takes the flags on
+  [its page](../models/mistral5.md#settings). Where a row names one Qwen4 model, the other starts with
   the flag but does not use it, and its start log says so (`read-ahead` on Qwen4-35B-A3B). An entry with its own `engine-bin` is checked
   against that binary's flags ([checks at start](models.md#checks-at-start)).
 - Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models).

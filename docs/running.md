@@ -191,7 +191,7 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, both models read video (one vision tower and chat format); it is measured on Flash-Next. A user message names a video as it names an image, from
+With image input on, both Qwen4 models read video (one vision tower and chat format); it is measured on Flash-Next. A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |
