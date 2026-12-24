@@ -1,6 +1,6 @@
 #include <algorithm>
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/kv_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 

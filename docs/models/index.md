@@ -1,8 +1,9 @@
 # Models
 
 A model is one `.basalt` file. The server reads the architecture from the file and picks the chat format, tool syntax and thinking
-switch. Several models can share one address ([router](../configuration/models.md)). Both models are the Qwen4 mixture-of-experts
-family: the same engine code, chat format and flags, at two widths.
+switch. Several models can share one address ([router](../configuration/models.md)). The two Qwen4 models below share the engine
+code, chat format and flags, at two widths. Mistral 5 Nano (`mistral5`) runs on its own code in `src/models/mistral5`, on the
+fork's expert tiers and layer-major prompt reads: [its page](mistral5.md).
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
 | --- | --- | --- |

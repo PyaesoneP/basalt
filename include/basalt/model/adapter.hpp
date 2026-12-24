@@ -222,6 +222,7 @@ public:
     struct PreTokenizer {
         const char* name = "";
         void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;
+        bool ignore_merges = false;   ///< a piece that is a vocabulary entry is that token (Tokenizer::set_ignore_merges)
     };
     virtual PreTokenizer pretokenizer() const = 0;
     virtual program::grammar::ToolForm tool_form() const = 0;

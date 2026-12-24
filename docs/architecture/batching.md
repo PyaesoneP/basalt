@@ -93,7 +93,7 @@ times the slots plus the shared scratch once, so more slots cost only their cach
 ### The KV pool
 
 Every slot reaches the whole `--max-context`; there is no per-slot share. Flash-Next backs its slots' per-position cells
-from elastic pools (`core::KvArena`, `include/basalt/models/qwen4exp/decode/kv_arena.hpp`): each pool array reserves the
+from elastic pools (`core::KvArena`, `include/basalt/core/kv_arena.hpp`): each pool array reserves the
 address range of the whole context and backs pages as the conversation grows, so addresses, kernels and captured graphs are
 those of a contiguous cache and a row's bits do not change. The model sizes the pools at start from what its weights, the
 slots' own buffers, the shared scratch and the spare leave, spilling experts only below that.

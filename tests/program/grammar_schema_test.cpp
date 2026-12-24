@@ -367,6 +367,44 @@ static void test_multibyte_text_end() {
     CHECK(call_ok(g, head + "a " + bar + " </ </\xef\xbd\x9d" + end));   // a near match and a neighbour character stay text
 }
 
+// Arguments as one JSON object (Mistral 5: [TOOL_CALLS]NAME[ARGS]{...}): the parameter schema, keys in any order, at
+// every depth; required keys must all come once; a tool without parameters takes any object.
+static void test_json_args() {
+    ToolForm f;
+    f.call_open = "[TOOL_CALLS]";
+    f.fn_mid = "[ARGS]";
+    f.json_args = true;
+    f.trigger = "[TOOL_CALLS]";
+    const ToolForm saved = tool_form();
+    set_tool_form(f);
+    std::string err;
+    const char* tools = R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{
+        "city":{"type":"string"},"unit":{"enum":["c","f"]},"days":{"type":"integer"},
+        "at":{"type":"object","properties":{"lat":{"type":"number"},"lon":{"type":"number"}},"required":["lat","lon"]}},
+        "required":["city","unit"]}}},{"name":"ping"}])";
+    ToolGrammarOptions opt;
+    opt.multiple_calls = true;
+    const std::string gbnf = tool_call_gbnf(tools, opt, err);
+    set_tool_form(saved);
+    if (gbnf.empty()) std::printf("%s\n", err.c_str());
+    auto g = Grammar::parse(gbnf, err);
+    CHECK(g);
+    if (!g) return;
+    const std::string w = "[TOOL_CALLS]get_weather[ARGS]";
+    CHECK(ok(g, w + R"({"city": "Paris", "unit": "c"})"));
+    CHECK(ok(g, w + R"({"unit":"f","city":"Oslo"})"));                                    // required keys reordered
+    CHECK(ok(g, w + R"({"days":3,"unit":"c","city":"Rome"})"));                           // optional key first
+    CHECK(ok(g, w + R"({"city":"Rome","at":{"lon":2.3,"lat":48.8},"unit":"c","days":1})"));   // nested keys reordered
+    CHECK(!ok(g, w + R"({"city":"Rome"})"));                                              // a required key missing
+    CHECK(!pre(g, w + R"({"city":"Rome","unit":"k")"));                                   // outside the enum
+    CHECK(!pre(g, w + R"({"city":"Rome","city")"));                                       // a required key twice
+    CHECK(!pre(g, w + R"({"town")"));                                                     // an undeclared key
+    CHECK(ok(g, "[TOOL_CALLS]ping[ARGS]{}"));
+    CHECK(ok(g, R"([TOOL_CALLS]ping[ARGS]{"anything": [1, {"x": null}]})"));
+    CHECK(ok(g, "[TOOL_CALLS]ping[ARGS]{}[TOOL_CALLS]" + w.substr(12) + R"({"city":"a","unit":"c"})"));   // two calls
+    CHECK(!pre(g, "[TOOL_CALLS]pong"));
+}
+
 // Boolean schemas: `true` is the empty schema (any value), `false` has no valid value.
 static void test_boolean_schemas() {
     std::string err;
@@ -790,6 +828,7 @@ int main() {
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
+    test_json_args();
     test_schema_regressions();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");

@@ -2,7 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
-#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/kv_arena.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 

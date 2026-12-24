@@ -80,6 +80,7 @@ basalt_test(conversation_memory_test cpu
             INCLUDES include)
 basalt_test(checkpoint_transfer_test gpu SOURCES tests/core/checkpoint_transfer_test.cpp LIBS core SKIP77 TIMEOUT 120)
 basalt_test(region_copy_test gpu SOURCES tests/core/region_copy_test.cpp LIBS core SKIP77 TIMEOUT 120)
+basalt_test(kv_arena_test gpu SOURCES tests/core/kv_arena_test.cpp LIBS core SKIP77 TIMEOUT 60)
 
 string(REPLACE "." "\\." _version_regex "${PROJECT_VERSION}")
 basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
@@ -87,7 +88,7 @@ set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_
 
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
 add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
-               src/program/tokenizer/pretok_qwen35.cpp
+               src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_cased.cpp
                src/program/tokenizer/unicode_flags.cpp)
 target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
 target_compile_definitions(tokenizer_test PRIVATE _GLIBCXX_ASSERTIONS)
@@ -536,6 +537,14 @@ basalt_test(fp8block_parity gpu
             SOURCES tests/kernels/fp8block_parity.cu
             LIBS kernels kernels_cpu ${_gpu_runtime_target})
 basalt_test(fp8moe_parity gpu SOURCES tests/kernels/fp8moe_parity.cu LIBS kernels kernels_cpu ${_gpu_runtime_target})
+basalt_test(row_norm_parity gpu SOURCES tests/kernels/row_norm_parity.cpp INCLUDES ${_gpu_include_directories}
+            LIBS kernels ${_gpu_runtime_target})
+basalt_test(mxfp4_mx8_test gpu SOURCES tests/kernels/cpu/mxfp4_mx8_test.cpp INCLUDES ${_gpu_include_directories}
+            LIBS kernels_cpu prefill_mxfp8 ${_gpu_runtime_target})
+basalt_test(router_plan_parity gpu SKIP77 SOURCES tests/kernels/router_plan_parity.cpp
+            INCLUDES ${_gpu_include_directories} LIBS kernels ${_gpu_runtime_target})
+basalt_test(moe_mxfp8_test gpu SKIP77 TIMEOUT 300 SOURCES tests/kernels/moe_mxfp8_test.cpp
+            LIBS prefill_mxfp8 ${_gpu_runtime_target})
 add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
 target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
 target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
@@ -604,6 +613,8 @@ set_tests_properties(nvfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "
 # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
 basalt_test(mxfp8_cpu_rows_test cpu SOURCES tests/kernels/cpu/mxfp8_cpu_rows_test.cpp LIBS kernels_cpu)
 set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+basalt_test(native_mx4a8_test cpu SOURCES tests/kernels/cpu/native_mx4a8_test.cpp LIBS kernels_cpu)
+set_tests_properties(native_mx4a8_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
 # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 

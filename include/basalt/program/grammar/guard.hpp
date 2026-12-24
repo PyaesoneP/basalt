@@ -24,6 +24,7 @@ struct PackVocab {
     std::shared_ptr<const Vocab> vocab;
     int32_t think_open = -1;    ///< the token that opens a thinking block, or -1
     int32_t think_close = -1;   ///< the token that closes it, or -1
+    bool reply_opens_think = false;   ///< the model may write think_open as its reply's first token (reply_form())
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -74,6 +75,7 @@ public:
 private:
     // 1: fed, 0: not allowed
     bool feed(int32_t token);
+    bool feed_answer(int32_t token);   // feed() past the thinking block
     void mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
     std::string describe() const;
 
@@ -82,6 +84,7 @@ private:
     std::vector<uint8_t> mask_;
     bool on_ = false;
     bool thinking_ = false;
+    bool can_open_think_ = false;   // the reply may still open its thinking block (PackVocab::reply_opens_think)
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, ns_ = 0;
 };
 

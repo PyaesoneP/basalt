@@ -195,6 +195,24 @@ class Placement(Base):
                 self.assertInOrder(self.view(dialect, engine.requests[-1][0]), dialect.result_open, "[2]", "[3]",
                                    dialect.result_close)
 
+    def test_mistral5_tool_result_image_is_expanded(self):
+        from serve.models.mistral5 import IMAGE, Mistral5, Mistral5Template
+
+        class Tokenizer(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + [IMAGE]
+
+        d = tempfile.mkdtemp(prefix="tool-images-test-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        tok = Tokenizer()
+        engine = MockEngine(tok, "ok", max_context=8192)
+        vision = RecordingVision(d)
+        svc = Service(engine, tok, Mistral5Template(), vision=vision, dialect=Mistral5())
+        ids, _, _ = svc.prepare(
+            [{"role": "tool", "content": [{"type": "image", "source": A}]}], None, {})
+        pad = tok.encode(IMAGE, parse_special=True)[0]
+        self.assertEqual(ids.count(pad), 2)
+        self.assertEqual(vision.got, [PNG + b"A"])
+
     def test_results_sent_out_of_call_order(self):
         # OpenAI, Responses and Anthropic restore the call order, and the pictures go to the markers in prompt order.
         for dialect, api, path, build in CASES:

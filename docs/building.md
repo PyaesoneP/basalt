@@ -24,9 +24,11 @@ CUDA sources, its kernels and its tests are skipped.
 | Model | Id |
 | --- | --- |
 | Qwen3.8-Flash-Next and Qwen4-35B-A3B | `qwen4exp` (it also runs the A3B packs, whose architecture id is `qwen4moe`) |
+| Mistral 5 Nano | `mistral5` |
 
 ```sh
-cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # the Qwen4 family
+cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # the Qwen4 models
+cmake -S . -B build -DBASALT_MODELS="qwen4exp;mistral5"        # and Mistral 5 Nano
 cmake -S . -B build -DBASALT_MODELS=all                       # every model
 ```
 

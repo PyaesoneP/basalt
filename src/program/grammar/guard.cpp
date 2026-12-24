@@ -73,6 +73,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     }
     std::vector<std::string> bytes(n_vocab);
     out.think_open = out.think_close = -1;
+    out.reply_opens_think = reply_form().reply_opens_think;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
     const auto& to_byte = char_to_byte();
@@ -129,6 +130,10 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         if (t == pv_.think_close) break;
         if (t == pv_.think_open) { thinking_ = true; break; }
     }
+    // a model that writes think_open itself may open its thinking as the reply's first token, unless the prompt closed
+    // a thinking block right before (thinking off)
+    const bool closed_at_end = n_prompt > 0 && prompt[n_prompt - 1] == pv_.think_close;
+    can_open_think_ = !thinking_ && pv_.reply_opens_think && pv_.think_open >= 0 && !closed_at_end;
     on_ = true;
     return true;
 }
@@ -138,6 +143,18 @@ bool Guard::feed(int32_t token) {
         if (token == pv_.think_close) thinking_ = false;
         return true;
     }
+    if (can_open_think_ && token == pv_.think_open) {
+        thinking_ = true;
+        can_open_think_ = false;
+        return true;
+    }
+    // any other accepted token starts the answer: the thinking block can no longer open
+    const bool ok = feed_answer(token);
+    if (ok) can_open_think_ = false;
+    return ok;
+}
+
+bool Guard::feed_answer(int32_t token) {
     const auto& ends = pv_.vocab->end_ids();
     if (std::find(ends.begin(), ends.end(), token) != ends.end()) return !st_.active() || st_.allows_end();
     if (token < 0 || (size_t) token >= pv_.vocab->size()) return !st_.active();
@@ -168,6 +185,7 @@ void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
     bias.resize(n);
     const bool u = user_bias.size() == n;
     for (size_t i = 0; i < n; ++i) bias[i] = mask_[i] ? (u ? user_bias[i] : 0.0f) : -INFINITY;
+    if (can_open_think_ && (size_t) pv_.think_open < n) bias[(size_t) pv_.think_open] = u ? user_bias[(size_t) pv_.think_open] : 0.0f;
 }
 
 std::string Guard::describe() const {

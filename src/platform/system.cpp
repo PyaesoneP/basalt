@@ -12,6 +12,7 @@
 #include <fstream>
 #include <string>
 
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -77,6 +78,13 @@ bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
+
+ProcessUse process_use() {
+    rusage u{};
+    if (getrusage(RUSAGE_SELF, &u) != 0) return {};
+    const auto ms = [](const timeval& t) { return (double) t.tv_sec * 1e3 + (double) t.tv_usec / 1e3; };
+    return {(int64_t) u.ru_majflt, (int64_t) u.ru_minflt, ms(u.ru_utime), ms(u.ru_stime)};
+}
 
 ProcessMemory process_memory() {
     ProcessMemory m;

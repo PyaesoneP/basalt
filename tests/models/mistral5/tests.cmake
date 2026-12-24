@@ -1,0 +1,5 @@
+# Mistral 5's own tests (BUILD_TESTING), included from tests/tests.cmake when BASALT_MODELS has mistral5.
+add_executable(mistral5_kernels_parity tests/models/mistral5/kernels/kernels_parity.cpp)
+target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
+basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)

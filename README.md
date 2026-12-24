@@ -5,8 +5,8 @@
 > **Qwen3.8-Flash-Next (EXL3)** and **Qwen4-35B-A3B (FP8)** - both unique to this fork - and ~209k lines of the
 > other ten models' code are gone. Upstream stays reachable as the `upstream` remote and is merged in regularly.
 
-Basalt is a local inference engine for the Qwen4 mixture-of-experts family: **Qwen3.8-Flash-Next** and
-**Qwen4-35B-A3B**. It runs on an NVIDIA Blackwell GPU (sm_120) on Linux x86-64, with the experts that do not fit in VRAM in
+Basalt is a local inference engine for mixture-of-experts models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B** and
+**Mistral 5 Nano** ([models](docs/models/index.md)). It runs on an NVIDIA Blackwell GPU (sm_120) on Linux x86-64, with the experts that do not fit in VRAM in
 system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs.
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
