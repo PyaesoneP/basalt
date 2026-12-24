@@ -21,7 +21,8 @@ pays no indirect call. `Flow::next` returns to command dispatch; `Flow::error` e
 | Completion, slot admission and reports | `request_finish.cpp` |
 | The console's figures once the server sends `STATS` (XSLOT, XMAP, INFO cards=) | `console_stats.hpp`, `commands.cpp` |
 
-A model with its own serving derives from both classes in its own folder; see `src/models/qwen4exp/serve/`.
+A model with its own serving derives from both classes in its own folder: `src/models/qwen4exp/serve/` and
+`src/models/mistral5/serve/`.
 
 The protocol text and error paths are shared contracts with the Python server and the benchmark client. A structural
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
@@ -47,4 +48,4 @@ lock, the sockets.
 | The engine process: start, requests, batch slots, sleep | `engine/process.py`, `engine/lifeline.py`, `engine/suspend.py` |
 | The engine's output lines, and the request protocol's calculations | `engine/lines.py`, `engine/protocol.py` |
 | Slot admission and the slot pick | `engine/slots.py` |
-| The Qwen dialect: chat template, tool calls, thinking | `models/qwen.py` |
+| The Qwen and Mistral 5 dialects: prompt format, tool calls, thinking | `models/qwen.py`, `models/mistral5.py` |

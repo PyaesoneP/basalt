@@ -58,7 +58,9 @@ The router then needs one config entry. Nothing in the server names a model.
   `tools/gpu_identity.py` against one card ([several GPUs](multi-gpu.md)).
 - `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
   the batch check, see [batched decoding](batching.md#adding-batching-to-a-model).
-- A model with its own fast path derives from `serve::Runtime` and `serve::Request`; see `src/models/qwen4exp/`.
+- A model with its own fast path derives from `serve::Runtime` and `serve::Request`: `src/models/mistral5/serve/` is
+  the small example (one session, no batch slots), `src/models/qwen4exp/serve/` the full one. The model's own
+  `shared_names.hpp` brings in the shared loop's names.
 - A Qwen chat model takes the shared pre-tokenizer, tool form and token names (`basalt/program/qwen_forms.hpp`) and the
   shared Qwen dialect (`serve/models/qwen.py`).
 - Kernels: shared kernels stay in `src/kernels/`. Every new kernel gets a parity test and a microbench line.

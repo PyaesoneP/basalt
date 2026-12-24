@@ -1,8 +1,10 @@
 # Mistral 5 Nano
 
-Mistral's preview release ([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)),
+Mistral's preview release
+([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)),
 architecture id `mistral5`. It runs with the same command as any model: `basalt serve PACK`. Build it with
-`-DBASALT_MODELS="qwen4exp;mistral5"` ([building](../building.md)).
+`-DBASALT_MODELS=all` or `"qwen4exp;mistral5"` ([building](../building.md)). The converter makes the pack from the
+release alone ([model file](../model-file.md#mistral-5-pack)).
 
 ## The model
 
@@ -26,10 +28,11 @@ architecture id `mistral5`. It runs with the same command as any model: `basalt 
 | `--prefill-chunk N` | the prompt chunk's rows (default 512) |
 | `--vision` | the in-engine image encoder (the server's `vision: dynamic`) |
 
-Reasoning effort is `low`, `high` or `max`, in the release's instruct format; tools use `[TOOL_CALLS]NAME[ARGS]{...}`.
-Prompts render as the release's v15 instruct tokenizer writes them: consecutive user or assistant messages join into one
-turn, a JSON response format's schema goes into the model settings, and control-token text inside a message stays text.
-Pictures go in user turns and tool results; one in an assistant turn is refused, as the release refuses it.
+Reasoning effort is `low`, `high` or `max`, in the release's instruct format (`none` runs as `low`, `medium` as
+`high`); tools use `[TOOL_CALLS]NAME[ARGS]{...}`. Prompts render as the release's v15 instruct tokenizer writes them:
+consecutive user or assistant messages join into one turn, a JSON response format's schema goes into the model
+settings, and control-token text inside a message stays text. Pictures go in user turns and tool results; one in an
+assistant turn is refused, as the release refuses it.
 
 ### Long contexts
 
@@ -159,4 +162,12 @@ the release's processor sizes them: at most 1,540 pixels a side, in 28-pixel tok
 - Against an fp32 reference of the release's tower on a 168 x 112 picture: cosine similarity at least 0.998 per row, relative
   L2 error 2.1%. That is the BF16 activations between the tower's products.
 
-Video is refused.
+## Limits
+
+- One card: `gpu` with two or more is refused.
+- One conversation at a time: `--parallel` above 1 is refused, and a request from another conversation replaces the
+  current one. Its checkpoints go with it, as there is no conversation cache in RAM or on disk.
+- `--idle-sleep`, parking (`model-cache-mib`) and `POST /v1/vram` do not work with it; `--idle-unload` does.
+- Images need `vision: dynamic`: the encoder is part of the engine, with no sidecar for another card or the CPU. Video
+  is refused.
+- Its quality has not been scored against a BF16 reference yet ([quality suite](../precision/quality-suite.md)).
