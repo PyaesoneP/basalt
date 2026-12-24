@@ -334,6 +334,10 @@ public:
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
+    /// The most prompt rows a request's first decode window may take, the last token (which the reply is sampled from)
+    /// included: a prompt's end this short is read there instead of in a pass of its own. 1 where a row of a decode window
+    /// does not have the bits the prompt read gives it.
+    virtual int first_window_rows() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes

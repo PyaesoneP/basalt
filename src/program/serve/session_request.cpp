@@ -119,7 +119,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.sampling = &req_sp;
     d.history = hist_n > 0 ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
     d.history_len = hist_n;
-    req_sp.counter = draws_;
+    req_sp.counter = draws_ - (tail_only ? 0 : (uint64_t) e0);   // row e0 takes the next draw; the prompt's rows before it none
     tree_acc_ = -1;
     if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
     const basalt::model::Result r = rt_.session().decode_window(d);
@@ -157,7 +157,7 @@ void SessionRequest::note_draft_probs(bool from_sfx, int n_neural) {
 // each row's pick is the draw of its own index, whatever the width of the window
 bool SessionRequest::commit(int keep, std::string& e, int phase) {
     if (phase != 2) return true;
-    draws_ += (uint64_t) keep;
+    draws_ += (uint64_t) (keep - (first_window ? n - 1 - fold_p0 : 0));   // a prompt row's pick is no draw
     basalt::model::ModelSession* s = &rt_.session();
     const basalt::model::Result r = s->decode_kept(&s, &keep, 1);
     if (!r.ok()) e = r.message;

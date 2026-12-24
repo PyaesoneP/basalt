@@ -148,6 +148,14 @@ Flow SessionRequest::read_to(int64_t to) {
         if (to == n - 1)
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
+    // The prompt's end past its last checkpoint, in the first decode window. A slot's comes from the batch windows, which
+    // take one row of it.
+    if (to == n - 1 && to > at && n - at <= rt_.session().first_window_rows() && !part_checkpoint(to) && !batch_first &&
+        next_block_ >= blocks_.size() && ppl == nullptr) {
+        fold_p0 = at;
+        at = to;
+        return Flow::proceed;
+    }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
     if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;

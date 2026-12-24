@@ -1,10 +1,13 @@
 // tests/models/museglimmer/ram_layers_test.cpp - the layers copied from RAM (--ple-io ram) compute what the layers on the card
 // do: one conversation run with few and with many layers in RAM gives the same logits bits after a prompt over several
 // chunks, after windows run direct, captured and replayed, and the same picks from the drafter's tree windows; and so
-// does a run whose layers move onto the card and off it between its windows, as the KV pool's room changes. Needs a
-// Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK), a GPU and the page-locked RAM for the layers; exits 77 without
+// does a run whose layers move onto the card and off it between its windows, as the KV pool's room changes. In each run a
+// prompt's last rows read in the first decode window (ModelSession::first_window_rows) give the logits bits and the
+// sampled pick they give in a pass of their own. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK), a GPU and the page-locked RAM for the layers; exits 77 without
 // a pack or a GPU.
 #include "models/museglimmer/adapter.hpp"
+
+#include "basalt/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -81,6 +84,27 @@ Outcome run(const std::string& pack, int reserve_mib, int context, bool moves) {
         else s.kv_trim(at), s.kv_room_take();
         out.moved.push_back(host_bytes(s));
     };
+    {   // the prompt's end: six rows, the reply's first pick drawn after the last
+        std::vector<int32_t> end(6), rows(6);
+        for (int i = 0; i < 6; ++i) end[(size_t) i] = token_at(7000 + i);
+        basalt::kernels::SamplerParams sp;
+        sp.greedy = false, sp.temperature = 1.7f, sp.seed = 11;
+        std::vector<float> apart(nv), together(nv);
+        int32_t one = -1, last = -1;
+        model::PrefillRequest q;
+        q.tokens = end.data(), q.n_tokens = q.total_tokens = 5, q.pos = kPrompt - 1;
+        need(s.prefill_chunk(q), "the end's rows");
+        model::DecodeRequest d;
+        d.tokens = &end[5], d.n_tokens = 1, d.pos = kPrompt + 4, d.next_token = &one, d.logits = apart.data(), d.sampling = &sp;
+        need(s.decode_window(d), "the last row");
+        d.tokens = end.data(), d.n_tokens = 6, d.pos = kPrompt - 1, d.next_token = &last, d.logits = together.data();
+        need(s.decode_window(d), "the end in one window");
+        check(6 <= s.first_window_rows() && apart == together && one == last, "a prompt's end in the first window: the same logits bits and pick");
+        sp.counter = (uint64_t) 0 - 5;   // every row's pick, the last one's the first draw
+        d.next_token = nullptr, d.logits = nullptr, d.row_tokens = rows.data();
+        need(s.decode_window(d), "the end in one window, every row's pick");
+        check(rows[5] == one, "... and the same pick from a window that picks for every row");
+    }
     // one-row windows: the shape's first runs direct, its second is captured, the later ones replay
     int32_t tok = prompt.back();
     int64_t pos = kPrompt - 1;
