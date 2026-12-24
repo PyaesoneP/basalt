@@ -1,9 +1,9 @@
 # Changelog
 
-This fork has no releases of its own: its changes are on its branches and in the [README](../../README.md#this-fork). The entries
-below are upstream's releases up to the fork, kept as they were. They describe models, platforms and release archives this fork
-has removed (DeepSeek, Qwen3.8-27B, Hy4, Inkling 2, ERNIE, Gemma 4, GLM, Windows, Arm64); those pages are gone, so their names are
-plain text.
+This fork has no releases of its own: its changes are on `main` and in the [README](../../README.md#this-fork). The
+entries below are upstream's releases up to the fork, kept as they were. They describe models, platforms and release
+archives this fork has removed (DeepSeek, Qwen3.8-27B, Hy4, Inkling 2, ERNIE, Gemma 4, GLM, Windows, Arm64); those
+pages are gone, so their names are plain text.
 
 Releases, newest first. Versions are 0.x: a minor release adds a model or another large change; a patch release brings fixes and smaller features, and can rename or remove a flag (a removed or renamed flag breaks a config, as Basalt keeps no shims, so each entry's Upgrading section lists them). Each release is an annotated tag `vX.Y.Z` with a GitHub Release carrying its entry. From 0.3.2 each release also carries Linux and Windows x64 archives (platforms); or build from source ([building](../building.md)).
 

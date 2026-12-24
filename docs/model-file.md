@@ -1,8 +1,8 @@
 # `.basalt` model file
 
-One file holds everything the engine, the server and the vision sidecar load: weights, tokenizer and chat template, MTP
-drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
-not in it.
+One file holds everything the engine, the server and the vision sidecar load: weights, tokenizer and chat template,
+MTP drafter, 8-bit hyper-connection copies (Qwen4 packs), vision projector, and the GGUF metadata with default
+sampling. Flags and the expert profile are not in it.
 
 - **Layout:** a 64 KiB header (magic `BASALTMF`, version 2, up to 511 named sections with offset, size and SHA-256), then sections aligned
   to 2 MiB. Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
@@ -37,3 +37,19 @@ with the drafter, can lend its four sections (`mtp/dense`, `mtp/dense.index`, `m
 `undo_append` restores the file bit for bit from the undo folder it kept. `meta.mtp.copied_from` names the source pack and each
 section's hash. The engine then drafts with it at A3B's widths: the draft layer's experts are Q2_0, and the draft rows of the BF16
 output head are requantized to Q8_0 at load, which moves the acceptance rate and never the text.
+
+## Mistral 5 pack
+
+`python3 tools/convert/convert.py --checkpoint MISTRAL_DIR --out MODEL.basalt` builds the whole pack from Mistral's
+release: a directory with `params.json`, `tekken.json` and `consolidated-*.safetensors`
+(`tools/convert/checkpoint_mistral5.py`). It needs nothing from the checkpoint afterwards.
+
+| Section | Holds |
+| --- | --- |
+| `experts`, `experts.layout` | the routed experts of the 28 layers and of the MTP block, MXFP4 with the release's codes and scales |
+| `gguf` | every other tensor, the MTP block's and the vision tower's included |
+| `tokenizer/*`, `meta` | from `tekken.json` and `params.json` |
+
+In `gguf`, the projections the release stores with block-32 power-of-two scales (sparse attention, shared experts,
+dense MLPs) are MXFP8 with those scales, rounded once from BF16. The mixers, routers, output head, embedding and
+vision tower stay BF16; norms and other vectors are F32. There is no `hc8`, `mtp/*` or `vision/mmproj` section.

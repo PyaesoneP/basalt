@@ -2,7 +2,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
-#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/kv_arena.hpp"
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/elementwise.hpp"

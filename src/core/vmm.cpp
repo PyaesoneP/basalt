@@ -59,28 +59,41 @@ int current_device() {
     return dev;
 }
 
-CUmemAllocationProp device_prop(int dev) {
+CUmemAllocationProp prop_of(Backing where, int dev) {
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = dev;
+    prop.location.type = where == Backing::Host ? CU_MEM_LOCATION_TYPE_HOST : CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = where == Backing::Host ? 0 : dev;
     return prop;
+}
+
+// The device's access to `[p, p + bytes)`, and the CPU's when the backing is RAM.
+bool open_access(CUdeviceptr p, size_t bytes, Backing where, int dev) {
+    CUmemAccessDesc access[2] = {};
+    access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access[0].location.id = dev;
+    access[1].location.type = CU_MEM_LOCATION_TYPE_HOST;
+    access[0].flags = access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    return fns().set_access(p, bytes, access, where == Backing::Host ? 2 : 1) == CUDA_SUCCESS;
 }
 }  // namespace
 
-bool supported() {
+bool supported(Backing where) {
     const Fns& v = fns();
-    int supported = 0;
     CUdevice cu = 0;
-    return v.ok && v.device_get(&cu, current_device()) == CUDA_SUCCESS &&
-           v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS &&
-           supported != 0;
+    if (!v.ok || v.device_get(&cu, current_device()) != CUDA_SUCCESS) return false;
+    const auto has = [&](CUdevice_attribute a) {
+        int yes = 0;
+        return v.attribute(&yes, a, cu) == CUDA_SUCCESS && yes != 0;
+    };
+    return has(CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) &&
+           (where == Backing::Device || has(CU_DEVICE_ATTRIBUTE_HOST_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED));
 }
 
-uint64_t granularity() {
+uint64_t granularity(Backing where) {
     const Fns& v = fns();
     if (!v.ok) return 0;
-    const CUmemAllocationProp prop = device_prop(current_device());
+    const CUmemAllocationProp prop = prop_of(where, current_device());
     size_t g = 0;
     if (v.granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS) return 0;
     return (uint64_t) g;
@@ -98,12 +111,12 @@ void release_range(uint8_t* va, uint64_t bytes) {
     if (v.ok && va != nullptr && bytes > 0) v.address_free(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
 }
 
-unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory, Backing where) {
     if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
     const int dev = current_device();
-    const CUmemAllocationProp prop = device_prop(dev);
+    const CUmemAllocationProp prop = prop_of(where, dev);
     const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
     CUmemGenericAllocationHandle h = 0;
     if (const CUresult r = v.create(&h, (size_t) bytes, &prop, 0); r != CUDA_SUCCESS) {
@@ -114,11 +127,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         v.release(h);
         return 0;
     }
-    CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = dev;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) != CUDA_SUCCESS) {
+    if (!open_access(p, (size_t) bytes, where, dev)) {
         v.unmap(p, (size_t) bytes);
         v.release(h);
         return 0;
@@ -137,7 +146,7 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
 unsigned long long create(uint64_t bytes) {
     const Fns& v = fns();
     if (!v.ok) return 0;
-    const CUmemAllocationProp prop = device_prop(current_device());
+    const CUmemAllocationProp prop = prop_of(Backing::Device, current_device());
     CUmemGenericAllocationHandle h = 0;
     return v.create(&h, (size_t) bytes, &prop, 0) == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
@@ -147,11 +156,7 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     if (!v.ok || handle == 0) return false;
     const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
     if (v.map(p, (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) != CUDA_SUCCESS) return false;
-    CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = current_device();
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) == CUDA_SUCCESS) return true;
+    if (open_access(p, (size_t) bytes, Backing::Device, current_device())) return true;
     v.unmap(p, (size_t) bytes);
     return false;
 }

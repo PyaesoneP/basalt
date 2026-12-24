@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include "basalt/kernels/cpu/mxfp4_mx8.hpp"
 #include "basalt/kernels/fp8block.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
@@ -18,6 +19,7 @@
 
 #include "basalt/ggml/ggml.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -152,7 +154,58 @@ void fp8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
         for (int r = r0; r < r1; ++r) out[t][r] = yb[(size_t) t * H + r];
 }
 
+// The value rounded to BF16, nearest even (NaN kept a NaN).
+inline float bf16_rn(float v) {
+    uint32_t b;
+    std::memcpy(&b, &v, 4);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) b |= 0x00400000u;
+    else b += 0x7FFFu + ((b >> 16) & 1u);
+    b &= 0xFFFF0000u;
+    std::memcpy(&v, &b, 4);
+    return v;
+}
+
+// A gateless MXFP4 layer's up rows against the MXFP8-rounded x, then its capped squared ReLU in place.
+void mx4a8_up_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
+                   int r1) {
+    mxfp4_f32_rows(blob + f.up_off, f.up_row, (int) f.n_embd, reinterpret_cast<const float* const*>(act), nt, ff, r0, r1);
+    const float c = f.relu2_cap;
+    for (int t = 0; t < nt; ++t)
+        for (int r = r0; r < r1; ++r) {
+            const float v = std::max(bf16_rn(c * std::tanh(ff[t][r] / c)), 0.f);
+            ff[t][r] = v * v;
+        }
+}
+
 }  // namespace
+
+bool native_fmt_mxfp4_mx8(int64_t n_embd, int64_t n_ff, float relu2_cap, NativeFmt& f, std::string& err) {
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % 32 || n_ff % 32 || !(relu2_cap > 0.f)) {
+        err = "native experts: an MXFP4 x MXFP8 layer needs widths in whole 32-value blocks and a ReLU^2 cap";
+        return false;
+    }
+    if (!cpu_avx2_ok()) {
+        err = "native experts: the MXFP4 x MXFP8 kernels need AVX2 and FMA";
+        return false;
+    }
+    f = NativeFmt{};
+    f.mx4a8 = true;
+    f.relu2_cap = relu2_cap;
+    f.gu_type = f.up_type = f.d_type = GGML_TYPE_MXFP4;
+    f.n_embd = n_embd, f.n_ff = n_ff, f.n_ffk = n_ff;
+    f.gu_row = 0;   // gateless: no gate rows, up at the blob's start
+    f.up_row = ggml_row_size(GGML_TYPE_MXFP4, n_embd);
+    f.d_row = ggml_row_size(GGML_TYPE_MXFP4, n_ff);
+    f.up_off = 0;
+    f.down_off = f.up_row * (size_t) n_ff;
+    f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+    f.act_bytes = (size_t) n_embd * sizeof(float), f.h_bytes = (size_t) n_ff * sizeof(float);
+    if (n_ff > kNativeMaxFF || f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+        err = "native experts: activation larger than the pool's buffers";
+        return false;
+    }
+    return true;
+}
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
@@ -284,11 +337,13 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.mx4a8) { mxfp8_round_rows(x, static_cast<float*>(dst), f.n_embd); return; }
     if (f.exl3 || f.fp8) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }   // (FP8 and EXL3 keep floats)
     quantize_act(f.gu_act, x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.mx4a8) { mxfp8_round_rows(h, static_cast<float*>(dst), f.n_ff); return; }
     if (f.exl3 || f.fp8) { std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
     if (f.n_ffk > f.n_ff) {   // the padded columns' zeros
         thread_local std::vector<float> hk;
@@ -302,6 +357,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.mx4a8) { mx4a8_up_rows(f, blob, act, nt, ff, r0, r1); return; }
     if (f.fp8) { fp8_gu_rows(f, blob, act, nt, ff, r0, r1); return; }
     if (f.exl3) { exl3_gu_rows(f, blob, act, nt, ff, r0, r1); return; }   // (the same per-token result at any width)
     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
@@ -381,6 +437,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.mx4a8) {
+        mxfp4_f32_rows(blob + f.down_off, f.d_row, (int) f.n_ff, reinterpret_cast<const float* const*>(hq), nt, out, r0, r1);
+        return;
+    }
     if (f.fp8) { fp8_down_rows(f, blob, hq, nt, out, r0, r1); return; }
     if (f.exl3) { exl3_down_rows(f, blob, hq, nt, out, r0, r1); return; }   // (the same per-token result at any width)
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;

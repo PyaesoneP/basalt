@@ -30,7 +30,8 @@ A config file is one JSON object. `models` lists the models; `engine` applies to
   `engine` (an engine flag) the same places, `model entry` a model entry only.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
   `image-dir`) takes a list. `model` paths are relative to the file.
-- Both models run on one engine (`qwen4exp`) and accept the same flags. Where a row names one model, the other model starts with
+- The two Qwen4 models run on one engine (`qwen4exp`) and accept the same flags; Mistral 5 Nano takes the flags on
+  [its page](../models/mistral5.md#settings). Where a row names one Qwen4 model, the other starts with
   the flag but does not use it, and its start log says so (`read-ahead` on Qwen4-35B-A3B). An entry with its own `engine-bin` is checked
   against that binary's flags ([checks at start](models.md#checks-at-start)).
 - Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models).
@@ -101,7 +102,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | 8192 | Longest context. Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | `fp16`, `int8`, `q4_0`, `nvfp4`, `k8v4` | `fp16` | KV storage. `int8` halves VRAM; `q4_0` is 4-bit after rotation; `nvfp4` is E2M1 codes with an E4M3 scale per 16 values, K rotated, one card; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056). `nvfp4` and `k8v4` do not go with `kv-resident`. |
+| `kv` | engine | `fp16`, `int8`, `q4_0`, `nvfp4`, `k8v4`; Mistral 5 Nano: `fp8`, `int8` | `fp16`; Mistral 5 Nano: `fp8` | KV storage. `int8` halves VRAM; `q4_0` is 4-bit after rotation; `nvfp4` is E2M1 codes with an E4M3 scale per 16 values, K rotated, one card; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056). `nvfp4` and `k8v4` do not go with `kv-resident`. |
 | `kv-resident` | engine | cells (min 20,480) or `0` | 0 | Keep N cells of KV in VRAM and the rest in pinned RAM. With `parallel` and `kv` `int8`, every slot streams its own K/V this way. |
 | `rope-scaling` | engine | `none`, `linear`, `yarn` | model's, else `none` | Extend past the trained length. Fixed for the run, and it changes every position's rotation, short prompts too. |
 | `rope-scale` | engine | number | model's, else 1 | Factor for `linear` and `yarn`. |
@@ -138,7 +139,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prefill` | engine | `auto`, `auto:N` (N = 8192, 16384 or 32768), or tokens | `auto` | Prompt chunk size. |
-| `prefill-layer-major` | engine | tokens | 0 (off) | On one card without `parallel`. A prompt of several chunks is read in groups of up to N tokens, each group layer by layer: every chunk through layer 1, then every chunk through layer 2, and so on, with the rows waiting in N x 40 KiB of pinned RAM between layers. A layer's experts then stream once per group instead of once per chunk (the streamed ring holds 512 experts, so the chunk comes out a little smaller). The output is the same as chunk by chunk. Checkpoints and progress come at group ends, and a cancel takes effect between groups; a draft layer takes each chunk's rows in the last layer's pass. With it on, a chunk from 2,048 tokens streams every expert (6,144 otherwise); so do a group's shorter first and last chunks, unless the pack has experts on the MMQ kernels (EXL3 experts are not). |
+| `prefill-layer-major` | engine | tokens | 0 (off); Mistral 5 Nano: 32768 | On one card without `parallel`. A prompt of several chunks is read in groups of up to N tokens, each group layer by layer: every chunk through layer 1, then every chunk through layer 2, and so on, with the rows waiting in N x 40 KiB of pinned RAM between layers. A layer's experts then stream once per group instead of once per chunk (the streamed ring holds 512 experts, so the chunk comes out a little smaller). The output is the same as chunk by chunk. Checkpoints and progress come at group ends, and a cancel takes effect between groups; a draft layer takes each chunk's rows in the last layer's pass. With it on, a chunk from 2,048 tokens streams every expert (6,144 otherwise); so do a group's shorter first and last chunks, unless the pack has experts on the MMQ kernels (EXL3 experts are not). |
 | `prefill-cpu-share` | engine | 0 to 1 | 0.6 | Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | engine | tokens | 64 (`0` = off) | A fresh part of at most N tokens is read through decode windows. |
 
@@ -148,7 +149,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `spec` | engine | integer | 8 with the pack's MTP drafter, else 0 | Verify windows of at most N tokens. `0` or `1` turns it off. |
+| `spec` | engine | integer | 8 with the pack's MTP drafter, else 0; Mistral 5 Nano: 0 | Verify windows of at most N tokens. `0` or `1` turns it off. |
 | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
 | `mtp-max-t` | engine | integer | 0 (= `spec`) | Caps the MTP's own windows. |
 | `mtp-window` | engine | cells | 32768 (`0` = all) | The drafter attends to the last N cells. |

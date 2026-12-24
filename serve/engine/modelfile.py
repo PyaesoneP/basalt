@@ -71,11 +71,18 @@ def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
 
 def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
-    ValueError names what is missing."""
+    ValueError names what is missing. A pack whose model keeps its tower among its own tensors (its meta states
+    `<arch>.vision.block_count`, Mistral 5's) has no projector section: only the engine's encoder ("dynamic") runs it."""
     engine = Path(engine_bin).resolve()
     side = engine.parent / VISION_EXE
+    kv = (json.loads(mf.read("meta")).get("gguf_kv") or {}) if "meta" in mf.sections else {}
+    tower = f"{kv.get('general.architecture')}.vision.block_count" in kv
     if "vision/mmproj" not in mf.sections:
-        raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+        if not tower:
+            raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+        if sidecar:
+            raise ValueError('this model\'s vision tower runs inside the engine: set vision to "dynamic"')
+        return {"model": os.path.abspath(mf.path)}
     if sidecar and not side.is_file():
         raise ValueError(f"{side} not found (build the vision sidecar), or drop --vision")
     return {"vision_bin": str(side), "model": os.path.abspath(mf.path)}

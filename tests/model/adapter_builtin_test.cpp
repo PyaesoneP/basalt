@@ -41,6 +41,11 @@ int main() {
 #else
     expect("qwen4exp", false);
 #endif
+#ifdef BASALT_MODEL_MISTRAL5
+    expect("mistral5", true);
+#else
+    expect("mistral5", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     // the flags as the command line gives them, through the model's own parser and finish_flags
     const auto lossy_of = [](const model::ModelAdapter& a, std::vector<std::string> words) {

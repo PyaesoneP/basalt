@@ -71,6 +71,7 @@ class ChatRoutes:
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
         self.svc.require_grammar(req.get("response_format"))
+        kw = {**kw, **self.svc.dialect.format_kwargs(req.get("response_format"))}   # a template that states the format
         checked_sampling(req)                             # a sampling value out of range is a 400 likewise
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         checked_return_progress(req)                      # and a return_progress that is not a boolean
@@ -231,6 +232,7 @@ class ChatRoutes:
             self.svc.require_grammar(responses_api.text_format(req))
         except ValueError as e:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        kw = {**kw, **self.svc.dialect.format_kwargs(responses_api.text_format(req))}
         try:
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
                 tools, req.get("tool_choice"), req.get("tools"), responses_api.text_format(req)))
@@ -556,6 +558,7 @@ class ChatRoutes:
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
         tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
+        kw = {**kw, **self.svc.dialect.format_kwargs(anthropic_format(req))}
         self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
     def _anthropic(self, req):
@@ -569,6 +572,7 @@ class ChatRoutes:
             raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
             tools, req.get("tool_choice"), req.get("tools"), response_format))
+        kw = {**kw, **self.svc.dialect.format_kwargs(response_format)}
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         checked_sampling(req)                             # likewise a sampling value out of range
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for

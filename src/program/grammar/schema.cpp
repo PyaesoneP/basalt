@@ -280,6 +280,27 @@ ToolForm g_tool_form;
 void set_tool_form(const ToolForm& form) { g_tool_form = form; }
 const ToolForm& tool_form() { return g_tool_form; }
 
+namespace {
+
+// Every object of a document takes its keys in any order (a tool's JSON arguments).
+void mark_any_order_node(SchemaNode& node) {
+    if (node.kind == SchemaNode::Object) node.keys_any_order = true;
+    for (auto& prop : node.properties)
+        if (prop.schema) mark_any_order_node(*prop.schema);
+    if (node.additional_properties) mark_any_order_node(*node.additional_properties);
+    if (node.items) mark_any_order_node(*node.items);
+    for (auto& child : node.children)
+        if (child) mark_any_order_node(*child);
+}
+
+void mark_any_order(SchemaDocument& doc) {
+    if (doc.root) mark_any_order_node(*doc.root);
+    for (auto& kv : doc.refs)
+        if (kv.second) mark_any_order_node(*kv.second);
+}
+
+}  // namespace
+
 std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
     const ToolForm& form = tool_form();
     if (form.call_open.empty()) {
@@ -313,6 +334,27 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             for (const JsonValue& n : r->items) if (n.is(Type::String)) required.insert(n.s);
         }
         std::string fn_id = "fn" + std::to_string(ti);
+        if (form.json_args) {   // one JSON object of the parameter schema (any object when the tool declares none)
+            JsonValue any;
+            any.type = Type::Object;
+            any.set("type", json_string("object"));
+            const JsonValue* schema = params && params->is(Type::Object) ? params : &any;
+            std::string args;
+            try {
+                SchemaDocument d = build_schema_document(*schema);
+                mark_any_order(d);
+                args = c.add_schema(fn_id + "-args", *d.root);
+            } catch (const std::exception& e) {
+                err = "tools: " + nm->s + ": " + e.what();
+                return "";
+            }
+            std::string mid = form.fn_mid;
+            const std::string quoted = json_string(nm->s).dump();
+            for (size_t p = mid.find("{name}"); p != std::string::npos; p = mid.find("{name}", p + quoted.size()))
+                mid.replace(p, 6, quoted);
+            fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
+            continue;
+        }
         std::vector<std::string> req_items, opt_items;
         if (props && props->is(Type::Object)) {
             for (const auto& m : props->members) {

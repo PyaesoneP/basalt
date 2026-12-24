@@ -28,6 +28,10 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs that state a JSON response format in the prompt ({}: the template does not)."""
+        return {}
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
@@ -71,6 +75,9 @@ class Dialect:
 
 def dialect_for(arch: str | None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch in ("qwen4exp", "qwen4moe", None):
         from serve.models.qwen import Qwen
         return Qwen()

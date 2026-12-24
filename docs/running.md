@@ -175,9 +175,10 @@ Basalt refuses settings that would leave the machine without memory, and never s
 ## Vision: `--vision`
 
 `--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in `server`). The encoder is Basalt's own, and all modes give bitwise
-identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
-differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
-last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
+identical embeddings. All of them read the projector in place from the model file: the `vision/mmproj` section, or
+`gguf` in a Mistral 5 pack, which takes `dynamic` alone. The text can still differ between modes: the sidecar's VRAM
+cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the last bits of the logits, so a
+greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
 
 | Mode | Encoder runs | VRAM cost | Fresh-image latency |
 | --- | --- | --- | --- |
@@ -191,7 +192,7 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, both models read video (one vision tower and chat format); it is measured on Flash-Next. A user message names a video as it names an image, from
+With image input on, both Qwen4 models read video (one vision tower and chat format); it is measured on Flash-Next. A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |

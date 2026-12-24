@@ -50,6 +50,14 @@ struct ProcessMemory {
 };
 ProcessMemory process_memory();
 
+/// This process's page faults and CPU time so far, over all its threads: cheap enough to read around one piece of work.
+/// Every field is 0 where the OS gives no reading.
+struct ProcessUse {
+    int64_t hard_faults = 0, soft_faults = 0;   ///< pages read from the disk; pages found in memory
+    double user_ms = 0, system_ms = 0;
+};
+ProcessUse process_use();
+
 /// Whether the file at `path` is on a rotational disk (1), not (0) or unknown (-1); `dev` names the disk when known.
 int disk_rotational(const std::string& path, std::string& dev);
 

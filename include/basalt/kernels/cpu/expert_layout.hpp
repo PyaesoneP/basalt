@@ -72,9 +72,11 @@ const ExpertLayout& expert_layout();
 /// `layer gu_type d_type offset blob_bytes`, from v7 then `swiglu up_type`; from v8, for EXL3 layers, then the
 /// parts' byte offsets in the blob (suh, svh, trellis for gate, up, down) and each role's (start, bytes) in the
 /// safetensors region; further columns are ignored).  A newer version is refused.
-/// `n_embd` / `n_ff` / `swiglu_limit`: the model's expert geometry.
+/// `n_embd` / `n_ff` / `swiglu_limit`: the model's expert geometry. `relu2_cap` > 0: every layer is gateless MXFP4
+/// experts, blob [up | down], h = relu(c tanh(u / c))^2 with c = relu2_cap, against MXFP8 activations
+/// (native_fmt_mxfp4_mx8).
 bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
-                             int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f);
+                             int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f, float relu2_cap = 0.f);
 /// The newest layout version this engine reads.
 inline constexpr int kExpertLayoutVersion = 8;   // v6: NVFP4 scale tail; v7: up_type; v8: EXL3 part offsets and roles
 /// The `experts.idx` section's text of a v8 (EXL3) pack, after expert_layout_load_text: a `# basalt exl3 experts v2`

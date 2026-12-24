@@ -67,6 +67,27 @@ uint64_t MappedFile::release(uint64_t off, uint64_t len) const {
     return end - start;
 }
 
+CachedPages cached_pages(const void* p, uint64_t bytes, std::vector<unsigned char>& map) {
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;
+    CachedPages c;
+    c.pages = (size_t) (((uintptr_t) p + bytes - a + 4095) / 4096);
+    map.assign(c.pages, 0);
+    if (mincore((void*) a, c.pages * 4096, map.data()) != 0) return c;
+    for (unsigned char& m : map) c.cached += (m &= 1u);
+    return c;
+}
+
+void prefetch_missing(const void* p, const std::vector<unsigned char>& map) {
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;
+    for (size_t i = 0; i < map.size();) {
+        if (map[i]) { ++i; continue; }
+        size_t k = i;
+        while (k < map.size() && !map[k]) ++k;
+        (void) madvise((void*) (a + i * 4096), (k - i) * 4096, MADV_WILLNEED);
+        i = k;
+    }
+}
+
 LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress) {
     if (p != nullptr && bytes != 0) madvise(p, (size_t) bytes, MADV_WILLNEED);
     return lock_resident(p, bytes, progress);

@@ -112,7 +112,6 @@ basalt_test(file_expert_repin_test gpu
             LIBS model_qwen4exp_engine
             SKIP77
             TIMEOUT 120)
-basalt_test(kv_arena_test gpu SOURCES tests/core/kv_arena_test.cpp LIBS model_qwen4exp_engine SKIP77 TIMEOUT 60)
 
 basalt_gpu_test(NAME generate_prompt_test
               COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/generate_prompt_test.py

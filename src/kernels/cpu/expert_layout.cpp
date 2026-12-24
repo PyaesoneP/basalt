@@ -119,7 +119,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 
 
 bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
-                             int64_t n_embd, int64_t n_ff, float swiglu_limit) {
+                             int64_t n_embd, int64_t n_ff, float swiglu_limit, float relu2_cap) {
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
@@ -165,7 +165,15 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
+        if (relu2_cap > 0.f) {   // gateless experts: MXFP4 [up | down] against MXFP8 activations
+            if (gt != 39 || dt != 39) {
+                err = "expert layout: layer " + std::to_string(l) + " of gateless experts is not MXFP4";
+                return false;
+            }
+            if (!native_fmt_mxfp4_mx8(n_embd, n_ff, relu2_cap, f, err)) return false;
+        } else if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) {
+            return false;
+        }
         if (f.exl3) {
             // v8: the blob is the expert's region as the engine assembles it - [gate | up | down], each role's suh,
             // svh, mul1 and trellis contiguous as in the file. The 9 columns are the parts' offsets in the assembled

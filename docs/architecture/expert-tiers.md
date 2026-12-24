@@ -61,6 +61,21 @@ application cache below the layer's own reads. A guessed expert the layer then r
 out. Output is unchanged. The pass needs Flash-Next's widths and every layer on one card; anywhere else the start warns and
 read-ahead is off.
 
+## Mistral 5 Nano
+
+It uses the same `ExpertCache` and `FileExpertSource`, under its own rules (`src/models/mistral5/experts.hpp`):
+
+- **RAM:** the file's pages in the OS page cache by default. The RAM copy and the application cache run when asked for.
+- **VRAM:** filled from the profile, or without one from the experts the windows route. A window's choices are counted
+  when the next begins and their copies land before the one after, so where an expert is computed never depends on a
+  copy's timing.
+- **Lending:** the last 512 slots go to a layer-by-layer prompt read, and to an image's encode, and get their experts
+  back after.
+- **Size:** the slots follow the conversation's length, as the caches that grow with it are backed in steps of 65,536
+  positions.
+
+There is no peer tier, re-rank or read-ahead.
+
 ## Tests
 
 `file_expert_source_test`, `file_expert_homes_test`, `file_expert_repin_test`, `ram_rerank_test`, `read_ahead_test` (EXL3 and

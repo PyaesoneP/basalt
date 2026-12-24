@@ -8,6 +8,7 @@
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint EXL3_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--name NAME] [--no-vision] [--workers N] [--force]
 
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
@@ -49,6 +50,10 @@ From an EXL3 (exllamav3) checkpoint (--checkpoint alone; tools/convert/checkpoin
 
 From Qwen's Qwen4-MoE checkpoint (no --sections-from; tools/convert/checkpoint_qwen4moe.py)
   --checkpoint DIR   a checkpoint whose config.json says model_type qwen4_moe: the whole pack from DIR
+
+From Mistral's consolidated release (Mistral 5 Nano; tools/convert/checkpoint_mistral5.py)
+  --checkpoint DIR   a directory with params.json, tekken.json and consolidated-*.safetensors: the whole pack from DIR
+                     (--no-vision leaves the image encoder out)
 
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
@@ -756,9 +761,13 @@ def main():
             import checkpoint_exl3_pack as XP
             XP.build(a, Job, fingerprint, die)
             return
+        if (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file():
+            import checkpoint_mistral5 as M5   # Mistral's consolidated release (Mistral 5 Nano)
+            M5.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) != "qwen4_moe":
-            ap.error("--checkpoint without --sections-from takes a qwen4_moe or an EXL3 checkpoint; an NVFP4 one takes "
-                     "--sections-from BASE.basalt (its drafter and vision come from BASE)")
+            ap.error("--checkpoint without --sections-from takes a qwen4_moe, an EXL3 or a Mistral 5 checkpoint; an "
+                     "NVFP4 one takes --sections-from BASE.basalt (its drafter and vision come from BASE)")
         import checkpoint_qwen4moe as Q4
         Q4.build(a, Job, fingerprint, die)
         return

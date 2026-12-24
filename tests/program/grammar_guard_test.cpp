@@ -126,6 +126,39 @@ int main() {
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
         CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][12]));
     }
+    {   // a model that opens its own thinking: <think> may be the reply's first token, then free text until </think>
+        ReplyForm rf = reply_form();
+        const ReplyForm saved = rf;
+        rf.reply_opens_think = true;
+        set_reply_form(rf);
+        const PackVocab own = load();
+        set_reply_form(saved);
+        CHECK(own.reply_opens_think && !pv.reply_opens_think);
+        Guard g(own);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        const int32_t out[] = {6, 12, 9, 7, 0, 1, 8};
+        CHECK(g.scan(out, 7, 0) == -1);
+        Guard m(own);   // the mask of the first row allows <think> beside the object's opener
+        CHECK(m.begin(jo, nullptr, 0, err));
+        const int32_t bad[] = {12};
+        CHECK(m.scan(bad, 1, 0) == 0);
+        Draws d{{6}, {}, {}};
+        int32_t tok = -1;
+        CHECK(m.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 6);
+        CHECK(d.masks[0][6] == 0.0f && d.masks[0][0] == 0.0f && std::isinf(d.masks[0][12]));
+        Guard late(own);   // only as the first token: after the answer started it is refused
+        CHECK(late.begin(jo, nullptr, 0, err));
+        const int32_t after[] = {0, 6};
+        CHECK(late.scan(after, 2, 0) == 1);
+        Guard off(own);    // a prompt that closed a thinking block right before (thinking off): not allowed
+        const int64_t closed[] = {6, 7};
+        CHECK(off.begin(jo, closed, 2, err));
+        const int32_t first[] = {6};
+        CHECK(off.scan(first, 1, 0) == 0);
+        Guard plain(pv);   // without reply_opens_think the first token must be the answer
+        CHECK(plain.begin(jo, nullptr, 0, err));
+        CHECK(plain.scan(first, 1, 0) == 0);
+    }
     {   // tool_choice none: no grammar, the guard stays off
         Guard g(pv);
         CHECK(g.begin(R"({"kind":"tools","tools":[{"name":"f","parameters":{}}],"tool_choice":"none"})", nullptr, 0, err));
