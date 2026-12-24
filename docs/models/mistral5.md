@@ -162,6 +162,31 @@ the release's processor sizes them: at most 1,540 pixels a side, in 28-pixel tok
 - Against an fp32 reference of the release's tower on a 168 x 112 picture: cosine similarity at least 0.998 per row, relative
   L2 error 2.1%. That is the BF16 activations between the tower's products.
 
+## Quality
+
+Scored with the [quality suite](../precision/quality-suite.md), all 417 conversations, assistant rows, against the release as
+published (MXFP4 experts, MXFP8 and BF16 for the rest, BF16 KV) in Mistral's vLLM fork. The release has no BF16 experts, so this
+is the distance to the release, not to BF16.
+
+| Kind | Rows | KLD | Top-1 | PPL ratio |
+| --- | --- | --- | --- | --- |
+| all | 491,059 | 0.0080 ± 0.0002 | 97.00 ± 0.07% | 1.0067 ± 0.0003 |
+| chat | 278,295 | 0.0091 ± 0.0003 | 96.55 ± 0.10% | 1.0078 ± 0.0004 |
+| code | 115,312 | 0.0052 ± 0.0002 | 97.89 ± 0.08% | 1.0039 ± 0.0004 |
+| multilingual | 65,485 | 0.0091 ± 0.0006 | 96.86 ± 0.14% | 1.0079 ± 0.0007 |
+| long | 12,530 | 0.0086 ± 0.0003 | 97.26 ± 0.12% | 1.0064 ± 0.0006 |
+| reasoning | 10,297 | 0.0019 ± 0.0001 | 98.97 ± 0.11% | 1.0008 ± 0.0003 |
+| tools | 9,140 | 0.0049 ± 0.0003 | 97.90 ± 0.16% | 1.0052 ± 0.0008 |
+
+- The KLD is 0.0026 over the first 64 positions, about 0.008 from position 256 on, and does not grow further.
+- The scores published with the reference file, for a pack whose mixers and head are MXFP8, are KLD 0.0060 and top-1 97.31%.
+  The 0.002 above them is not explained yet.
+- Two engine runs give the same rows bit for bit when the expert placement is the same (`--expert-profile`).
+- Reference: `ref_mistral5_nano_assistant.safetensors`, SHA-256
+  `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`, thinking on, effort `low`.
+- Command: `basalt-bench --model MODEL.basalt --quality REF --quality-max-context N -- --kv fp8 --kv-resident 1 --spec 4
+  --expert-profile FILE`, N 5,120 for the conversations up to that length and 34,816 for the 8 longer ones.
+
 ## Limits
 
 - One card: `gpu` with two or more is refused.
@@ -170,4 +195,3 @@ the release's processor sizes them: at most 1,540 pixels a side, in 28-pixel tok
 - `--idle-sleep`, parking (`model-cache-mib`) and `POST /v1/vram` do not work with it; `--idle-unload` does.
 - Images need `vision: dynamic`: the encoder is part of the engine, with no sidecar for another card or the CPU. Video
   is refused.
-- Its quality has not been scored against a BF16 reference yet ([quality suite](../precision/quality-suite.md)).

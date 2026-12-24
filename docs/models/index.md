@@ -23,6 +23,6 @@ share the engine code, chat format and flags, at two widths. Mistral 5 Nano runs
 | SSD experts | the application cache (`--direct-cache-gib`), the RAM copy's re-rank, layer-major prompt reads | as Flash-Next | the page cache, layer-major prompt reads (on by default); the application cache and the RAM copy run, slower ([measured](mistral5.md#experts)) |
 | Read-ahead (`--read-ahead gpu`) | yes, with the application cache | no: the approximate pass needs Flash-Next's widths (off, with a warning) | no |
 | Lossy flags | `--relaxed-drafting`, `--route-prior`, `--route-tail-skip`, `--route-skip-uncached` (off) | as Flash-Next | none |
-| `basalt-bench --quality` | yes | yes | not run yet |
+| `basalt-bench --quality` | yes | yes | yes |
 | Guide | [guide](qwen38-flash-next.md) | this page | [guide](mistral5.md) |
-| Precision | [precision](../precision/qwen38-flash-next.md) | not measured against BF16 yet | not measured against a BF16 reference yet |
+| Precision | [precision](../precision/qwen38-flash-next.md) | not measured against BF16 yet | [KLD 0.0080 to the release](mistral5.md#quality) |
