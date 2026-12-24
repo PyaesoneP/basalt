@@ -130,7 +130,7 @@ public:
     long long draft_steps_skipped() const { return ds_.skipped; }
     /// Bytes of the running state.
     size_t running_bytes() const;
-    bool fit(int64_t pos, bool shrink, std::string& err);
+    model::Result fit(int64_t pos, bool shrink);
     int window_room(int64_t pos) const;
     /// The session's stream (the serving loop's checkpoint copies order on it).
     cudaStream_t stream() const { return stream_; }

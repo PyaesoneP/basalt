@@ -233,7 +233,10 @@ bool Session::init(std::string& err) {
         for (size_t i = 0; i < caches_.size(); ++i) caches_[i].idx = idx_.array(i);
         if (m_.mtp()) mtp_cache_.idx = idx_.array(caches_.size());
     }
-    if (!fit(0, true, err)) return false;
+    if (const model::Result f = fit(0, true); !f.ok()) {
+        err = f.message;
+        return false;
+    }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
@@ -336,10 +339,12 @@ int Session::window_room(int64_t pos) const {
 
 // The caches backed for a conversation at `pos` (cells_for); `shrink` false: what is backed past it stays. The indexer's
 // keys and the VRAM expert tier share one room, split by the positions backed and nothing else: the same conversation
-// finds the same experts on the card. On failure all is as before and the conversation stands.
-bool Session::fit(int64_t pos, bool shrink, std::string& err) {
+// finds the same experts on the card. No room to grow is Refused: all is as before and the conversation stands. A shrink
+// that failed part way is an Error: what it left backed is less than `cells_`, so no later window may run on it.
+model::Result Session::fit(int64_t pos, bool shrink) {
     const int64_t want = cells_for(pos), had = cells_;
-    if (want == had || (want < had && !shrink)) return true;
+    if (want == had || (want < had && !shrink)) return {};
+    std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     const auto rows = [&](int64_t cells) {
         return host_kv_.valid() ? std::max<int64_t>(0, cells - m_.kv_card_rows()) : 0;
@@ -359,10 +364,9 @@ bool Session::fit(int64_t pos, bool shrink, std::string& err) {
     } else {
         ok = idx_.unmap(want, err) && tier(want, err) && (!host_kv_.valid() || host_kv_.unmap(rows(want), err));
     }
-    if (!ok) {
-        err = "room for " + std::to_string((long long) want) + " positions: " + err;
-        return false;
-    }
+    if (!ok)
+        return {want > had ? model::Status::Refused : model::Status::Error,
+                "mistral5: room for " + std::to_string((long long) want) + " positions: " + err};
     cells_ = want;
     if (had > 0)
         basalt::log::info("basalt mistral5", "caches backed for %lld positions (%lld before) in %.0f ms: %.2f GiB of rows in "
@@ -370,7 +374,7 @@ bool Session::fit(int64_t pos, bool shrink, std::string& err) {
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                           (double) host_kv_.mapped_bytes() / 1073741824.0, (double) idx_.mapped_bytes() / 1048576.0,
                           (long long) m_.experts()->card_slots());
-    return true;
+    return {};
 }
 
 int64_t Session::keys_of(int64_t last) const {

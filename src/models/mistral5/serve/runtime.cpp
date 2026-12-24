@@ -343,11 +343,15 @@ public:
         bool ok() const { return true; }
     };
     Flow decode_begin() {   // a prompt that read nothing: the caches as its position backs them
-        std::string e;
-        if (rt_.session().fit(fold_p0, true, e)) return Flow::proceed;
-        basalt::log::warn("basalt serve", "%s", e.c_str());
-        std::printf("ERR %s\n", e.c_str());
-        return Flow::next;
+        const basalt::model::Result r = rt_.session().fit(fold_p0, true);
+        if (r.ok()) return Flow::proceed;
+        std::printf("ERR %s\n", r.message.c_str());
+        if (r.status == basalt::model::Status::Refused) {
+            basalt::log::warn("basalt serve", "%s", r.message.c_str());
+            return Flow::next;
+        }
+        basalt::log::error("basalt serve", "%s", r.message.c_str());
+        return Flow::error;
     }
     void seed_tiers() {}
     void decode_state_begin() {
