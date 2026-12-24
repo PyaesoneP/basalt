@@ -164,9 +164,9 @@ the release's processor sizes them: at most 1,540 pixels a side, in 28-pixel tok
 
 ## Quality
 
-Scored with the [quality suite](../precision/quality-suite.md), all 417 conversations, assistant rows, against the release as
-published (MXFP4 experts, MXFP8 and BF16 for the rest, BF16 KV) in Mistral's vLLM fork. The release has no BF16 experts, so this
-is the distance to the release, not to BF16.
+Scored with the [quality suite](../precision/quality-suite.md), all 417 conversations, assistant rows, against the
+release as published (MXFP4 experts, MXFP8 and BF16 for the rest, BF16 KV) in Mistral's vLLM fork. The release has no
+BF16 experts, so this is the distance to the release, not to BF16.
 
 | Kind | Rows | KLD | Top-1 | PPL ratio |
 | --- | --- | --- | --- | --- |
@@ -179,8 +179,8 @@ is the distance to the release, not to BF16.
 | tools | 9,140 | 0.0049 ± 0.0003 | 97.90 ± 0.16% | 1.0052 ± 0.0008 |
 
 - The KLD is 0.0026 over the first 64 positions, about 0.008 from position 256 on, and does not grow further.
-- The scores published with the reference file, for a pack whose mixers and head are MXFP8, are KLD 0.0060 and top-1 97.31%.
-  The 0.002 above them is not explained yet.
+- The scores published with the reference file, for a pack whose mixers and head are MXFP8, are KLD 0.0060 and top-1
+  97.31%. The 0.002 above them is not explained yet.
 - Two engine runs give the same rows bit for bit when the expert placement is the same (`--expert-profile`).
 - Reference: `ref_mistral5_nano_assistant.safetensors`, SHA-256
   `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`, thinking on, effort `low`.
