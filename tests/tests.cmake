@@ -57,6 +57,8 @@ if(BASALT_EXL3)
     set_tests_properties(exl3_cpu_ref PROPERTIES TIMEOUT 300)
     # the pool's band-cut tasks on an EXL3 expert (row_unit 128): bitwise the serial rows, at every cut and width
     basalt_test(exl3_pool_test cpu SOURCES tests/exl3/exl3_pool_test.cpp LIBS kernels_cpu SKIP77 TIMEOUT 300)
+    # an expert unpacked for the prompt path in one launch: bitwise each of its matrices alone
+    basalt_test(exl3_dequant_test gpu SOURCES tests/exl3/exl3_dequant_test.cpp LIBS kernels SKIP77 TIMEOUT 300)
 endif()
 
 basalt_test(host_registration_test gpu SOURCES tests/core/host_registration_test.cpp LIBS tiers SKIP77 TIMEOUT 120)

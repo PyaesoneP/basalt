@@ -189,6 +189,10 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
 
 /// The full weight in the engine's row layout: dst[r][c] = W[c][r] (n rows of k values), BF16 or F16 bits.
 void reconstruct_rows(const Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
+/// reconstruct_rows (F16) of `n` matrices of one K in one launch, matrix i's rows ldd[i] values apart at dst[i]: the
+/// parts of an expert, each too few blocks to fill the device.  The same bits.
+constexpr int kReconSet = 3;
+void reconstruct_set(const Mat* m, uint16_t* const* dst, const size_t* ldd, int n, cudaStream_t s);
 /// The decoded W' alone in that layout: dst[c][r] = W'[r][c], F16 bits (exactly the decoded values) - for a product
 /// that rotates its activations and outputs instead of the weight (x W = H(H(x * suh) W') * svh): rows_rot_f16 before
 /// the GEMM, rows_rot_out after it.  No Hadamard over the k x n weight: a plain decode, at the memory's speed.

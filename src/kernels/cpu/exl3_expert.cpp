@@ -57,26 +57,30 @@ void rows(const x3c::Exl3Part& m, const float* const* x, int nt, int r0, int r1,
 
 bool exl3_cpu_available() noexcept { return true; }
 
-void exl3_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
-                  int r1) {
-    const int H = (int) f.n_embd, F = (int) f.n_ff;
-    thread_local std::vector<float> gbuf, ubuf;
-    gbuf.resize((size_t) nt * F);
-    ubuf.resize((size_t) nt * F);
-    std::vector<float*> gp((size_t) nt), up((size_t) nt);
+void exl3_half_rows(const NativeFmt& f, const uint8_t* blob, bool up, const void* const* act, int nt, float* const* y,
+                    int r0, int r1) {
     std::vector<const float*> xp((size_t) nt);
-    for (int t = 0; t < nt; ++t) {
-        gp[(size_t) t] = gbuf.data() + (size_t) t * F;
-        up[(size_t) t] = ubuf.data() + (size_t) t * F;
-        xp[(size_t) t] = (const float*) act[t];
-    }
-    rows(part(f, blob, 0, H, F), xp.data(), nt, r0, r1, gp.data());
-    rows(part(f, blob, 1, H, F), xp.data(), nt, r0, r1, up.data());
+    for (int t = 0; t < nt; ++t) xp[(size_t) t] = (const float*) act[t];
+    rows(part(f, blob, up ? 1 : 0, (int) f.n_embd, (int) f.n_ff), xp.data(), nt, r0, r1, y);
+}
+
+void exl3_glu(int nt, float* const* ff, const float* const* up, int r0, int r1) {
     for (int t = 0; t < nt; ++t)
         for (int r = r0; r < r1; ++r) {
-            const float g = gp[(size_t) t][r], u = up[(size_t) t][r];
+            const float g = ff[t][r], u = up[t][r];
             ff[t][r] = (g / (1.f + std::exp(-g))) * u;
         }
+}
+
+void exl3_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
+                  int r1) {
+    thread_local std::vector<float> ubuf;
+    ubuf.resize((size_t) nt * (size_t) f.n_ff);
+    std::vector<float*> up((size_t) nt);
+    for (int t = 0; t < nt; ++t) up[(size_t) t] = ubuf.data() + (size_t) t * (size_t) f.n_ff;
+    exl3_half_rows(f, blob, false, act, nt, ff, r0, r1);
+    exl3_half_rows(f, blob, true, act, nt, up.data(), r0, r1);
+    exl3_glu(nt, ff, up.data(), r0, r1);
 }
 
 void exl3_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
@@ -88,6 +92,14 @@ void exl3_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 #else
 bool exl3_cpu_available() noexcept { return false; }
 void exl3_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
+    basalt::log::error("basalt", "EXL3 experts: this engine was built without BASALT_EXL3");
+    std::abort();
+}
+void exl3_half_rows(const NativeFmt&, const uint8_t*, bool, const void* const*, int, float* const*, int, int) {
+    basalt::log::error("basalt", "EXL3 experts: this engine was built without BASALT_EXL3");
+    std::abort();
+}
+void exl3_glu(int, float* const*, const float* const*, int, int) {
     basalt::log::error("basalt", "EXL3 experts: this engine was built without BASALT_EXL3");
     std::abort();
 }

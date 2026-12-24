@@ -174,6 +174,9 @@ private:
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
     void native_gu_range(int e, int r0, int r1);
+    /// A gate/up task of expert `e`: its rows [r0, r1), or with the halves apart (fused_halves_) those of gate (0) or up
+    /// (1), and then the SwiGLU of the part whose other half was done first. The expert's last task quantizes.
+    void gu_task(int e, int half, int part, int r0, int r1);
     void native_quantize(int e);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
@@ -241,15 +244,17 @@ private:
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
+        alignas(64) float up[MAXT][kNativeMaxFF];   // the up rows of halves done apart, ff the gate's until the SwiGLU
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // native down activations
     };
     const NativeFmt* nfmt_ = nullptr;
-    // run_split_multi_native's one batch per layer (mode 8): per expert, the gate/up parts left to do and whether its
-    // intermediate is quantized
+    // run_split_multi_native's one batch per layer (mode 8): per expert, the gate/up tasks left to do, whether its
+    // intermediate is quantized, and per part the halves done
     struct alignas(64) FusedExpert {
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
+        std::atomic<uint8_t> half_done[kNativeMaxFF / 128] = {};
     };
     std::unique_ptr<FusedExpert[]> fused_;
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
@@ -273,7 +278,7 @@ private:
     std::atomic<int> warm_next_[kMaxGroups] = {};
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
-    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1, fused_halves_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.  An EXL3 layer's parts are whole `row_unit` bands, so no two parts compute
     /// one band.
