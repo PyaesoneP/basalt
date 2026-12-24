@@ -3,11 +3,14 @@
 // sessions on the same prompt) offers the path through its candidates: the reference's 15 draft ids exactly, their
 // confidences within 0.018, and the same block for both sessions bit for bit. A block drafted alone (draft_begin) offers
 // the candidates' best-first tree for a solo window instead: 15 nodes marked by the chance 2, the first the path's first
-// draft, and the same tree when drafted again. Needs a Muse Glimmer pack with its drafter (argument or
+// draft, and the same tree when drafted again; asked for 31 it offers a tree that starts with those 15. A greedy reply
+// decoded over 31-node trees, and its rows in one window of 32, give the picks, logits and log probabilities of one row a
+// window bit for bit. Needs a Muse Glimmer pack with its drafter (argument or
 // BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. The oracle follows PierpaoloPernici's community port (its
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -19,6 +22,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace basalt;
 
@@ -61,7 +65,7 @@ int main(int argc, char** argv) {
     req.max_context = 1024;
     req.sessions = 2;
     req.draft = true;
-    req.spec = 16;
+    req.spec = 32;
     req.ple_io = "ram";   // where the card cannot hold every layer
     model::Started started;
     need(a->start(req, started), "start");
@@ -115,6 +119,65 @@ int main(int argc, char** argv) {
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
     check(tn[0] > 0 && tids[0][0] == want_ids[0], "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    int32_t wids[31] = {};
+    float wconf[31] = {};
+    int wn = 0;
+    need(ss[0]->draft_begin(next[0], 5, 31), "draft_begin");
+    need(ss[0]->draft_end(wids, wconf, 31, wn, {}), "draft_end");
+    check(wn == 31 && std::memcmp(wids, tids[0], 15 * sizeof wids[0]) == 0, "asked for 31, a tree of 31 nodes that starts with the 15");
+
+    // a greedy reply a row a window on session 1, then over the trees on session 0
+    constexpr int kReply = 48, kTop = 5;
+    const size_t V = (size_t) started.model->desc().n_vocab, S = (size_t) kernels::kLogprobStride;
+    std::vector<int32_t> plain(kReply + 1, next[1]);   // [0] the prompt's pick
+    std::vector<std::vector<float>> logits(kReply, std::vector<float>(V)), lps(kReply, std::vector<float>(S));
+    for (int i = 0; i < kReply; ++i) {
+        model::DecodeRequest r;
+        r.tokens = &plain[(size_t) i], r.n_tokens = 1, r.pos = 5 + i, r.next_token = &plain[(size_t) i + 1], r.logits = logits[(size_t) i].data();
+        need(ss[1]->decode_window(r), "a row");
+        need(ss[1]->row_logprobs(0, 1, &plain[(size_t) i + 1], kTop, lps[(size_t) i].data()), "its log probabilities");
+    }
+    const auto same_lps = [&](const std::vector<float>& got, int at, int rows) {
+        bool same = true;
+        for (int t = 0; t < rows; ++t) same = same && std::memcmp(&got[(size_t) t * S], lps[(size_t) (at + t)].data(), (2 + 2 * kTop) * 4) == 0;
+        return same;
+    };
+    bool picks_ok = true, logits_ok = true, lps_ok = true;
+    int windows = 0, most = 0;
+    std::vector<float> last(V);
+    for (int i = 0; i < kReply - 32; ++windows) {
+        int32_t w[32] = {plain[(size_t) i]}, out[32] = {};
+        float c[32] = {};
+        int nd = 0, kept = -1;
+        need(ss[0]->draft_begin(w[0], 5 + i, 31), "draft_begin");
+        need(ss[0]->draft_end(w + 1, c, 31, nd, {}), "draft_end");
+        model::DecodeRequest r;
+        r.tokens = w, r.n_tokens = nd + 1, r.pos = 5 + i, r.row_tokens = out, r.tree_accepted = &kept, r.logits = last.data();
+        need(ss[0]->decode_window(r), "a tree window");
+        check(kept >= 0, "a window of " + std::to_string(nd + 1) + " rows verified as a tree, " + std::to_string(kept) + " drafts kept");
+        if (kept < 0) break;
+        std::vector<float> got((size_t) (kept + 1) * S);
+        need(ss[0]->row_logprobs(0, kept + 1, out, kTop, got.data()), "the kept rows' log probabilities");
+        for (int t = 0; t <= kept; ++t) picks_ok = picks_ok && out[t] == plain[(size_t) (i + t + 1)];
+        logits_ok = logits_ok && std::memcmp(last.data(), logits[(size_t) (i + kept)].data(), V * 4) == 0;
+        lps_ok = lps_ok && same_lps(got, i, kept + 1);
+        i += kept + 1, most = std::max(most, kept);
+    }
+    std::printf("  %d tree windows, at most %d drafts kept\n", windows, most);
+    check(picks_ok && logits_ok && lps_ok, "the trees' reply is the plain one: picks, logits and log probabilities");
+    {   // the reply's first 32 rows again, in one window
+        int32_t out[32] = {}, again = -1;
+        std::vector<float> got(32 * S);
+        model::DecodeRequest r;
+        r.tokens = plain.data(), r.n_tokens = 32, r.pos = 5, r.row_tokens = out, r.logits = last.data();
+        need(ss[0]->decode_window(r), "32 rows");
+        need(ss[0]->row_logprobs(0, 32, out, kTop, got.data()), "32 rows' log probabilities");
+        const std::vector<uint32_t> any((V + 31) / 32, ~0u);
+        need(ss[0]->resample_row(30, any.data(), nullptr, again), "a row drawn again");
+        check(std::memcmp(out, &plain[1], sizeof out) == 0 && std::memcmp(last.data(), logits[31].data(), V * 4) == 0,
+              "32 rows in one window: the picks and logits of one row a window");
+        check(same_lps(got, 0, 32) && again == plain[31], "... their log probabilities, and a row drawn again under a mask of every token");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

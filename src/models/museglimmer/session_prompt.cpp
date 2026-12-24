@@ -26,7 +26,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if (n > kRows) {   // the prompt path
+        if (n > kPieceRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
@@ -54,7 +54,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             ++windows;
         }
         t0 += n;
-        if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
+        if (r.progress && (n > kPieceRows || windows % 64 == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }

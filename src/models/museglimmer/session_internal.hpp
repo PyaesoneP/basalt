@@ -178,7 +178,7 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     void kv_room_take() override;
-    int first_window_rows() const override { return kRows; }   // prefill_chunk reads a piece this short in a decode window too
+    int first_window_rows() const override { return kPieceRows; }   // (prefill_chunk reads such a piece in a decode window too)
     std::string kv_pool_line() const override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }

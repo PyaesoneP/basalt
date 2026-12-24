@@ -26,7 +26,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Arithmetic
 
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
-- **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
+- **Decode:** the projections and the head read their weights once per window of up to 32 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it. Four rows share one read of the cache; a
   draft tree's rows share it up to the window's own cells, which each row reads by its path.
@@ -112,8 +112,10 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token.
+pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the
+target, so greedy output is the target's token for token. A request running alone checks the best-first tree of the
+block's candidates, `--spec N` rows of it (up to 32): the first nodes of a wider tree are the narrower one's, so it
+keeps at least as many drafts a step, for the time its rows take.
 
 ## Images and video
 

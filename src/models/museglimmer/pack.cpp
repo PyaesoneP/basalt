@@ -93,11 +93,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         bool targets_ok = (int) d.targets.size() == kTaps;
         for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
-        if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
+        if (d.layers < 1 || d.block < 2 || d.block > kBlockRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
             d.conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || d.hd != 128 || d.n_kv < 1 || d.n_head % d.n_kv ||
             d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
             err = path + ": a Muse Glimmer drafter this engine does not run (target layers 1, 13, 25, 37, 49, heads of 128, two-tap "
-                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
+                  "convolutions, blocks of at most " + std::to_string(kBlockRows) + " rows)";
             return false;
         }
     }

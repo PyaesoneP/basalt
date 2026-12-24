@@ -61,11 +61,11 @@ struct DraftScratch {
     void* dact = nullptr;        ///< bf16 rows [R][E] of a tap, then of the context's normed rows
     float *dk = nullptr, *dv = nullptr;   ///< [R][n_kv hd] the context's keys and values before their prep
     int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions
-    // a block (kRows rows)
+    // a pass's blocks (block_rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bh = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *bao = nullptr, *tmp = nullptr, *h = nullptr;
-    void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [kRows][max(E, qd, ff)]
-    float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
+    void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [block_rows][max(E, qd, ff)]
+    float* hraw = nullptr;                   ///< the head's rows [block_rows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     float* tree_pairs = nullptr;             ///< the same for the tree beside the path, on the tree's stream
@@ -86,11 +86,11 @@ struct DraftState {
     int64_t from = 0;                ///< the lowest position the rings hold for this conversation
     int64_t end = 0;                 ///< the position after the last committed row
     int32_t* anchor = nullptr;       ///< device: the block's anchor
-    int32_t* ids = nullptr;          ///< device [kRows]: the drafts
-    float* conf = nullptr;           ///< device [kRows]: their chances
+    int32_t* ids = nullptr;          ///< device [kBlockRows]: the drafts
+    float* conf = nullptr;           ///< device [kBlockRows]: their chances
     int32_t* ids_h = nullptr;        ///< pinned copies
     float* conf_h = nullptr;
-    int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kRows], positions [kRows][3], a commit's positions
+    int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kBlockRows], positions [kBlockRows][3], a commit's positions
     int32_t* pos_h = nullptr;
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
     int pending = 0;                 ///< drafts the last draft_begin started
@@ -215,12 +215,12 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
     ds.end = pos + n;
 }
 
-/// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
+/// The scratch for a forward of R rows and for B rows of blocks side by side (batch_draft.cpp), one allocation each
+/// through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>
-void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
+void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) {
     const DraftGeometry& d = g.draft;
-    // a pass's blocks side by side (batch_draft.cpp): R rows; a block's draft path at a time: kRows
-    const int64_t E = g.n_embd, B = R, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
+    const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
     s.dacc = f(R * E), s.dtmp = f(R * E);
@@ -235,8 +235,8 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.hraw = f(B * g.vocab_rows());
     s.sel = f(B * d.rank);
-    s.lp = f(kRows * kernels::kLogprobStride);
-    s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
+    s.lp = f(kBlockRows * kernels::kLogprobStride);   // a block's draft path at a time
+    s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kBlockRows, g.n_vocab));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tree_pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);

@@ -79,11 +79,11 @@ KvSegs Session::kv_segs(int l) const {
     return s;
 }
 
-// The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
+// The attention of `rows` rows in groups of up to kBlockRows (its split scratch holds so many), each group's segments
 // those of its rows: a row's arithmetic does not depend on the rows beside it.
 void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    for (int r0 = 0; r0 < rows; r0 += kRows) {
-        const int n = std::min(kRows, rows - r0);
+    for (int r0 = 0; r0 < rows; r0 += kBlockRows) {
+        const int n = std::min(kBlockRows, rows - r0);
         Attn g = a;
         g.q = a.q + (size_t) r0 * qd;
         g.pos = a.pos + r0;

@@ -16,10 +16,14 @@
 
 namespace basalt::models::museglimmer {
 
-constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kRows = 32;          ///< rows of one conversation's decode window at most (--spec): a draft tree, a lookup
+constexpr int kBlockRows = 16;     ///< rows of the drafter's block at most, of a slot's part of a batch and of an attention launch
+constexpr int kPieceRows = 16;     ///< a prompt piece of at most this many rows gets a decode window's arithmetic
 constexpr int kBatchRows = 64;     ///< the widest batch window
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
-constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kRows, kBatchRows); }
+constexpr int block_rows(int sessions) { return model::batch_window_rows(sessions, kBlockRows, kBatchRows); }
+/// Rows of the forward scratch they share: a batch window's or a lone conversation's.
+constexpr int window_rows(int sessions) { return block_rows(sessions) > kRows ? block_rows(sessions) : kRows; }
 constexpr int kHeadDim = 128;      ///< every layer's head width
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head

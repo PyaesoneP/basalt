@@ -95,7 +95,7 @@ private:
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
-        return n ? std::min(kRows, (int) n->num()) : 0;
+        return n ? std::min(kBlockRows, (int) n->num()) : 0;
     }
 };
 

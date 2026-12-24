@@ -49,7 +49,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a]]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
-    const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
+    const int per = std::max(1, std::min(block_rows(m_.sessions()) / B, kernels::kWindowSegsMax));
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
@@ -121,8 +121,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
                 cudaEventRecord(ds.tree_go, s);
                 cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
+                const int nodes = std::clamp(x.max_window(), 2, kTreeNodes);
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
-                                   std::min(B, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
+                                   nodes, ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
                                    d.tree_pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
                 cudaEventRecord(ds.tree_done, ds.tree_stream);
@@ -139,7 +140,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             ds.pending = kd[k];
-            if (count == 1) ds.tree_ready = true;
+            if (count == 1) {   // the tree's nodes after its root, as the context takes them
+                ds.pending = (int) std::min<int64_t>(x.max_window() - 1, m_.context() - pos[act[a0 + (size_t) k]] - 1);
+                ds.tree_ready = true;
+            }
         }
     }
     cudaEventRecord(sh.draft_done, s);

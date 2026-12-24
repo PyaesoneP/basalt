@@ -368,6 +368,8 @@ int main() {
                                    {mg::KvType::I8, "int8"}, {mg::KvType::F8, "fp8"}}) {
         for (const int w0 : {0, 5, 16, 1000, 5003}) tree(kt, name, 16, 0, w0);
         tree(kt, name, 7, 0, 4097);
+        tree(kt, name, 32, 0, 5003);
+        tree(kt, name, 32, 2048, 4120);
         for (const int w0 : {40, 2047, 4120, 9001}) tree(kt, name, 16, 2048, w0);
     }
     prompt(0, 200);
