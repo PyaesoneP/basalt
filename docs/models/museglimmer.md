@@ -190,6 +190,9 @@ all), 25 of the 52 layers copied each pass:
 | 2,770 tok/s | 17.2 tok/s | 251 ms | 0.49 s |
 
 The copies set a step's time: a window of 16 rows takes as long as one of a single row (242 and 241 ms at 3,000 tokens).
+`--spec 32` there takes 7% fewer steps, each 6% longer (267 ms against 253): over four other requests (41,710 to 59,643
+prompt tokens, 3,529 sampled) the decode time is 1.9% less, from 3.9% less to 3.2% more on one of them. Where every layer
+is on the card the rows are a larger part of a step, and the default of 16 is the setting measured.
 
 ## Not supported
 
