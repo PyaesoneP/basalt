@@ -197,6 +197,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+    m.begin_pass(st, paced);
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -205,7 +206,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
             model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
         }
-        const LayerWeights& w = m.stage_layer(l, st, paced);
+        const LayerWeights w = m.take_layer(l, st, paced);
         const LayerShape& s = w.sh;
         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
         // rounded to NVFP4 with per-token scales
@@ -234,6 +235,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        m.layer_done(l, st, paced);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

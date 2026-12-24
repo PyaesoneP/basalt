@@ -6,7 +6,7 @@ target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
-  src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
+  src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp src/models/museglimmer/layer_feed.cpp
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -26,6 +26,11 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_forward_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_forward COMMAND museglimmer_forward_test)
+  # the layers copied from RAM against the same layers on the card (needs a pack and a device, else skipped)
+  add_executable(museglimmer_ram_layers_test tests/models/museglimmer/ram_layers_test.cpp)
+  target_include_directories(museglimmer_ram_layers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_ram_layers_test PRIVATE model_museglimmer ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_ram_layers COMMAND museglimmer_ram_layers_test)
   # the drafter's block against a float reference (needs a pack with the drafter and a device, else skipped)
   add_executable(museglimmer_draft_test tests/models/museglimmer/draft_test.cpp)
   target_include_directories(museglimmer_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

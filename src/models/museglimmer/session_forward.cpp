@@ -119,6 +119,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
+    m_.begin_pass(stream_, x_ == sh_->side.get());
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
@@ -139,8 +140,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const bool beside = &x == sh_->side.get();
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
-        const LayerWeights& w = m_.stage_layer(l, st, &x == sh_->side.get());
+        const LayerWeights w = m_.take_layer(l, st, beside);
+        if (m_.in_ram(l)) bk::pdl_state().plain = 1;   // the layer's first kernel follows a wait for its copy
         const LayerShape& s = w.sh;
         product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
@@ -191,6 +194,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
         }
+        m_.layer_done(l, st, beside);
     }
 }
 

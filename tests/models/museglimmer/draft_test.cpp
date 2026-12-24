@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
+    req.ple_io = "ram";   // where the card cannot hold every layer
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");

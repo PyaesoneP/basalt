@@ -78,8 +78,8 @@ Basalt reserves room for the context, scratch, drafter and any enabled vision en
 stay on the GPU. Otherwise it first puts the token embedding in mapped RAM so the GPU reads only the requested rows.
 The loader checks free VRAM as it places layers. The output head, scales, norms and KV stay on the card.
 
-Each prompt chunk and decode window copies the streamed layers over PCIe into a reusable GPU buffer. More layers in
-RAM mean slower generation. Lowering `--max-context` or disabling the drafter with `--spec 0` frees VRAM, though
+Each prompt chunk and decode window copies the streamed layers over PCIe into two buffers on the card that take turns, on a
+stream of its own: a layer is copied while the layers before it compute. More layers in RAM mean slower generation. Lowering `--max-context` or disabling the drafter with `--spec 0` frees VRAM, though
 disabling drafts can also reduce throughput. The default (`--ple-io direct`) keeps all projections on the GPU.
 For several cards use [split](#several-cards) without `--ple-io ram`.
 

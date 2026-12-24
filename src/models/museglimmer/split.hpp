@@ -16,8 +16,11 @@
 
 namespace basalt::models::museglimmer {
 
-// All target layers have the same matrix shapes. Streaming needs one reusable device buffer
-// per concurrent forward pass. Keep every layer resident when the unmodified start fits.
+/// The layer buffers a pass copies the layers in RAM through (layer_feed.hpp), and one that runs beside it.
+constexpr int kPassBuffers = 2, kBesideBuffers = 1;
+
+// All target layers have the same matrix shapes, so the buffers (`staging`) take any of them. Keep every layer
+// resident when the unmodified start fits.
 inline int ram_layers(int layers, uint64_t layer_alloc, uint64_t staging, uint64_t need, uint64_t free) {
     if (need <= free || !layer_alloc) return 0;
     const uint64_t deficit = need - free + staging;
@@ -27,10 +30,15 @@ inline int ram_layers(int layers, uint64_t layer_alloc, uint64_t staging, uint64
 struct RamPlacement {
     uint64_t bytes = 0, embedding = 0;   ///< host bytes per streamed layer and for the mapped embedding
     uint64_t allocated = 0, small = 0;   ///< device bytes per layer for projections and for norms and scales
+    uint64_t mapped = 0;                 ///< device bytes per streamed layer for the page tables of its pinned RAM
     uint64_t staging = 0, keep = 0;      ///< streaming buffers and the space reserved for the session
 
+    /// How many of `layers` layers go to RAM when all of them on the card need `need` bytes.
+    int streamed(int layers, uint64_t need, uint64_t free) const {
+        return ram_layers(layers, allocated - mapped, staging, need, free);
+    }
     bool stream_next(int left, uint64_t free) const {
-        return ram_layers(left, allocated, staging, keep + left * (allocated + small), free) == left;
+        return streamed(left, keep + left * (allocated + small), free) == left;
     }
 };
 

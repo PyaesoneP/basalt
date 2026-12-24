@@ -27,6 +27,10 @@ int main() {
     check(!ram.stream_next(19, 2702 + 19 + 520), "room for another layer and staging");
     check(ram.stream_next(19, 2702 + 19 + 520 - 215), "a shrinking budget moves the cut before the next layer");
     check(!ram.stream_next(1, 2702 + 261), "the last layer fits without staging");
+    ram.mapped = 1;
+    check(ram.stream_next(19, 2702 + 19 + 520 + 17), "the page tables of the pinned layers move the cut too");
+    check(ram.streamed(52, 2702 + 19 * 261, 2702 + 19 + 260 + 19) == 19 && ram.streamed(52, 2702 + 19 * 261, 2702 + 19 + 260 + 18) == 20,
+          "a cut leaves room for its page tables, to the byte");
 
     Pack p;
     p.geo.n_layers = 4;

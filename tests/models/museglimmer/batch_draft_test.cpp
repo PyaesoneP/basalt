@@ -62,6 +62,8 @@ int main(int argc, char** argv) {
     req.sessions = 2 * kSlots;
     req.draft = true;
     req.spec = 16;
+    req.ple_io = "ram";   // where the card cannot hold every layer
+    req.kv_floor = 2 * kSlots * 1024;   // every slot open at once
     model::Started started;
     need(a->start(req, started), "start");
     check((int) started.sessions.size() == 2 * kSlots, "eight slots start");

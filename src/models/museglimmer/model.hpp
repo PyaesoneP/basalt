@@ -10,6 +10,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "models/museglimmer/layer_feed.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -66,9 +67,17 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    /// Layer l; one in RAM has no matrices here (take_layer).
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const LayerWeights& stage_layer(int l, cudaStream_t stream, bool beside) const;
     bool in_ram(int l) const { return l >= resident_; }
+    /// [--ple-io ram] A pass over every layer on `st`: begin_pass, then around each layer's work take_layer (its weights, a
+    /// layer in RAM on the card once the work queued on `st` from here on runs) and layer_done. `beside`: a pass that runs
+    /// beside a batch window's.
+    void begin_pass(cudaStream_t st, bool beside) const { feed_[beside].begin(resident_, st); }
+    LayerWeights take_layer(int l, cudaStream_t st, bool beside) const;
+    void layer_done(int l, cudaStream_t st, bool beside) const {
+        if (in_ram(l)) feed_[beside].release(l, st);
+    }
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; }
     uint64_t host_bytes() const { return ram_bytes_; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
@@ -143,8 +152,7 @@ private:
     uint64_t host_embedding_bytes_ = 0;
     uint8_t* ram_ = nullptr;
     uint64_t ram_bytes_ = 0, layer_size_ = 0;
-    uint8_t* stage_[2] = {};   ///< one layer per concurrent stream (batch and prompt)
-    std::vector<LayerWeights> beside_layers_;
+    mutable LayerFeed feed_[2];              ///< the layers in RAM: a pass's, and one's beside it
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;

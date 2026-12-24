@@ -82,6 +82,7 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     req.kv = kv;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.ple_io = "ram";   // where the card cannot hold every layer
     model::Started started;
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();

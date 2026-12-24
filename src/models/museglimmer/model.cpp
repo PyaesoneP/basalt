@@ -14,6 +14,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/host_plan.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/on_device.hpp"
@@ -35,6 +36,8 @@ namespace {
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kStreamMargin = 256 * kMiB;
+// What the layers' copy stream takes, and the 2 MiB page the small tensors behind the last layer on the card may open.
+constexpr uint64_t kFeedMargin = 4 * kMiB;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
@@ -251,8 +254,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
             err = "inconsistent RAM layout for " + name;
             return false;
         }
-        it.host = ram_ + *offset;
-        m.w = stage_[0] + *offset % layer_size_;
+        it.host = ram_ + *offset;   // (m.w: take_layer)
         *offset += t->bytes;
     } else {
         it.dev = device_buf(t->bytes);
@@ -279,11 +281,15 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     return attach_bytes(p, context, kv, sessions) + kStreamMargin;
 }
 
-const LayerWeights& MuseGlimmerModel::stage_layer(int l, cudaStream_t stream, bool beside) const {
-    if (!in_ram(l)) return layer(l);
-    // The copy is captured with the layer's products. A later layer reuses this buffer on the same stream.
-    cudaMemcpyAsync(stage_[beside], ram_ + (l - resident_) * layer_size_, layer_size_, cudaMemcpyHostToDevice, stream);
-    return beside ? beside_layers_[(size_t) (l - resident_)] : layer(l);
+LayerWeights MuseGlimmerModel::take_layer(int l, cudaStream_t st, bool beside) const {
+    LayerWeights w = layer(l);
+    if (!in_ram(l)) return w;
+    const uint8_t* at = feed_[beside].take(l, st);
+    for (Mat* m : {&w.qgkv, &w.o, &w.gate, &w.up, &w.down}) {   // end to end, as plan() laid them in RAM
+        m->w = at;
+        at += basalt::kernels::nvfp4p::bytes(m->rows, m->K);
+    }
+    return w;
 }
 
 static RamPlacement plan_card(const model::LoadRequest& req, const Pack& pack, int64_t want, KvType kv, model::CardMemory& c,
@@ -404,9 +410,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                     return fail("cannot pin " + std::to_string(ram_bytes_ >> 20) + " MiB for --ple-io ram: " +
                                 cudaGetErrorString(rc) + platform::commit_headroom_note());
                 ram_ = static_cast<uint8_t*>(host);
-                for (int i = 0; i < (req.sessions > 1 ? 2 : 1); ++i) {
-                    stage_[i] = static_cast<uint8_t*>(device_buf(layer_size_));
-                    if (!stage_[i]) return fail("out of device memory staging RAM layers");
+                for (const bool beside : {false, true}) {
+                    if (beside && req.sessions <= 1) break;
+                    std::vector<uint8_t*> bufs((size_t) std::min(left, beside ? kBesideBuffers : kPassBuffers));
+                    for (uint8_t*& b : bufs)
+                        if (!(b = static_cast<uint8_t*>(device_buf(layer_size_)))) return fail("out of device memory staging RAM layers");
+                    if (!feed_[beside].open(std::move(bufs), ram_, layer_size_, l, g.n_layers, err)) return fail(err);
                 }
             }
         }
@@ -436,11 +445,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
             !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
             return fail(err);
-        if (in_ram(l) && stage_[1]) {
-            LayerWeights& side = beside_layers_.emplace_back(w);
-            for (Mat* m : {&side.qgkv, &side.o, &side.gate, &side.up, &side.down})
-                m->w = stage_[1] + (m->w - stage_[0]);
-        }
     }
     weight_bytes_ -= ram_bytes_ + host_embedding_bytes_;
     load_dev_ = device_;
@@ -658,21 +662,24 @@ static RamPlacement plan_card(const model::LoadRequest& req, const Pack& pack, i
         const uint64_t floor = shape.plan.bytes(req.kv_floor);
         // shared_bytes includes the main stream's allocation margin. Leave the same margin for
         // the second stream when a prompt can run beside a batch window.
-        ram.staging = core::cuda_malloc_bytes(ram.bytes) * (n_sess > 1 ? 2 : 1) + (n_sess > 1 ? kStreamMargin : 0);
+        ram.mapped = core::pin_mapping_bytes(ram.bytes);
+        ram.staging = core::cuda_malloc_bytes(ram.bytes) * (kPassBuffers + (n_sess > 1 ? kBesideBuffers : 0)) +
+                      (n_sess > 1 ? kStreamMargin : 0) + kFeedMargin;
         ram.keep = need + (floor > held ? floor - held : 0);
         // The embedding reads just the requested rows. Move it before streaming whole layers.
         if (c.weights + ram.keep > c.free) {
             if (const auto* t = pack.find("token_embd.weight")) {
                 ram.embedding = t->bytes;
-                c.weights -= core::cuda_malloc_bytes(t->bytes);
+                c.weights -= core::cuda_malloc_bytes(t->bytes) - core::pin_mapping_bytes(t->bytes);
                 p.host.pinned += t->bytes;
             }
         }
-        const int layers = ram_layers(g.n_layers, ram.allocated, ram.staging, c.weights + ram.keep, c.free);
+        const int layers = ram.streamed(g.n_layers, c.weights + ram.keep, c.free);
         if (layers) {
             c.weights -= ram.allocated * layers;
-            c.workspace += ram.staging;
-            need += ram.staging;
+            const uint64_t extra = ram.staging + ram.mapped * (uint64_t) layers;
+            c.workspace += extra;
+            need += extra;
             p.host.pinned += ram.bytes * layers;
             p.streams_layers = true;
         }
