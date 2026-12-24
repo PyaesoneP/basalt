@@ -76,8 +76,14 @@ public:
     void stage_join(cudaStream_t stream);
     /// The expert slots on the card (0: every expert is computed by the CPU).
     int64_t card_slots() const;
-    /// The VRAM tier in `room` bytes of the card (the session's buffers are allocated), filled from the profile.
-    bool open_card(uint64_t room, std::string& err);
+    /// The VRAM tier in `room` bytes of the card (the session's buffers are allocated), filled from the profile; up to
+    /// `elastic` of them can be taken back (fit_card).
+    bool open_card(uint64_t room, uint64_t elastic, std::string& err);
+    /// The tier within `room` bytes, between requests or windows: its last slots given back to the driver, their experts
+    /// with the CPU, or backed again and their own experts read back into them. What is on the card follows `room` alone.
+    bool fit_card(uint64_t room, std::string& err);
+    /// The slots left once all of open_card's `elastic` is taken.
+    int64_t least_slots() const;
     /// The prompt path's loan: n_expert slots' addresses (empty: the tier has fewer slots). Their experts leave the
     /// tables (on `stream`) until give_back, which reads them back into the slots once `stream` is through the loan.
     std::vector<unsigned long long> lend(cudaStream_t stream, std::string& err);

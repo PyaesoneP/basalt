@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace basalt::platform {
 
@@ -63,6 +64,14 @@ private:
     void* region_ = nullptr;        ///< what the OS returned for the mapping
     uint64_t region_bytes_ = 0;
 };
+
+/// The pages of [p, p + bytes) of a mapped view: how many, and how many of them the OS file cache holds.
+struct CachedPages {
+    size_t pages = 0, cached = 0;
+};
+CachedPages cached_pages(const void* p, uint64_t bytes, std::vector<unsigned char>& map);
+/// Asks the OS to read in the pages `map` (cached_pages, of the same range) has missing, a run of them at a time.
+void prefetch_missing(const void* p, const std::vector<unsigned char>& map);
 
 /// Locks [p, p + bytes) of a mapped view into RAM after asking the OS to read it in, and reports how far it got
 /// (see lock_resident). Used for a table that decode touches at random.

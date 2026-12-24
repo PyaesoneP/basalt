@@ -17,9 +17,9 @@
 #include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/vision.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
-#include <sys/resource.h>
 #include <array>
 #include <cstring>
 
@@ -342,7 +342,17 @@ public:
         void finish() {}
         bool ok() const { return true; }
     };
-    Flow decode_begin() { return Flow::proceed; }
+    Flow decode_begin() {   // a prompt that read nothing: the caches as its position backs them
+        const basalt::model::Result r = rt_.session().fit(fold_p0, true);
+        if (r.ok()) return Flow::proceed;
+        std::printf("ERR %s\n", r.message.c_str());
+        if (r.status == basalt::model::Status::Refused) {
+            basalt::log::warn("basalt serve", "%s", r.message.c_str());
+            return Flow::next;
+        }
+        basalt::log::error("basalt serve", "%s", r.message.c_str());
+        return Flow::error;
+    }
     void seed_tiers() {}
     void decode_state_begin() {
         draws_ = 0;
@@ -360,13 +370,13 @@ public:
         counts0_ = rt_.lookup_counts();
         clock0_ = rt_.model().experts()->clock();
         tokens0_ = p;
-        getrusage(RUSAGE_SELF, &ru0_);
+        use0_ = platform::process_use();
     }
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max(1, max_window()); }
     int draft_window() {
         const int T = rt_.policy->window(conf_.data(), n_draft_);
-        return (int) std::max<int64_t>(1, std::min<int64_t>(T, runtime_.o.max_context - p));
+        return (int) std::max<int64_t>(1, std::min<int64_t>({T, runtime_.o.max_context - p, rt_.session().window_room(p)}));
     }
     void lookup_window(int&, bool&, int&) {}
     void fill_drafts(int T, bool) {
@@ -480,18 +490,14 @@ public:
                           rw / toks, (c.pool_ms - clock0_.pool_ms) / toks, mb > 0 ? rw / mb : 0.0);
         // the pool's time split: the process's page faults and CPU time per token against the pool's wall time on its
         // workers (CPU time well below it: the workers wait on the drive's reads behind their faults)
-        rusage ru{};
-        getrusage(RUSAGE_SELF, &ru);
-        const auto ms = [](const timeval& a, const timeval& b) {
-            return (double) (a.tv_sec - b.tv_sec) * 1e3 + (double) (a.tv_usec - b.tv_usec) / 1e3;
-        };
-        const double user = ms(ru.ru_utime, ru0_.ru_utime) / toks, sys = ms(ru.ru_stime, ru0_.ru_stime) / toks;
+        const platform::ProcessUse use = platform::process_use();
+        const double user = (use.user_ms - use0_.user_ms) / toks, sys = (use.system_ms - use0_.system_ms) / toks;
+        const double hard = (double) (use.hard_faults - use0_.hard_faults) / toks;
         const double pool = (c.pool_ms - clock0_.pool_ms) / toks;
         const int workers = rt_.model().experts()->pool() ? rt_.model().experts()->pool()->workers() : 1;
         basalt::log::info("basalt serve", "decode per token: %.1f major faults (at least %.1f MB), %.0f minor; CPU %.1f ms user + "
                           "%.1f ms system on all threads, %.0f%% of the pool's %d workers' wall time",
-                          (double) (ru.ru_majflt - ru0_.ru_majflt) / toks, (double) (ru.ru_majflt - ru0_.ru_majflt) / toks * 4096 / 1e6,
-                          (double) (ru.ru_minflt - ru0_.ru_minflt) / toks, user, sys,
+                          hard, hard * 4096 / 1e6, (double) (use.soft_faults - use0_.soft_faults) / toks, user, sys,
                           pool > 0 ? 100.0 * (user + sys) / (pool * workers) : 0.0, workers);
         {   // the pool's layer visits with a major fault against those without: the drive's latency on the critical path
             const int64_t fv = c.fault_visits - clock0_.fault_visits, v = c.visits - clock0_.visits, cv = v - fv;
@@ -595,7 +601,7 @@ private:
     double draft_ms_ = 0.0;
     long long steps0_ = 0, skipped0_ = 0;
     Experts::Clock clock0_;
-    rusage ru0_{};
+    platform::ProcessUse use0_;
     int64_t tokens0_ = 0;
     LookupCounts counts0_;
     std::string error_;

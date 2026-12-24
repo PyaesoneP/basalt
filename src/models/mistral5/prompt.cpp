@@ -6,12 +6,11 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/stager.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
-
-#include <sys/mman.h>
 
 #include <cublas_v2.h>
 
@@ -50,10 +49,7 @@ PromptPath::~PromptPath() {
         if (s) cudaStreamDestroy(s);
     for (void* p : bufs_) cudaFree(p);
     if (gio_h_) cudaFreeHost(gio_h_);
-    if (rows_h_) {
-        if (rows_lent_) m_.experts()->source().return_lent();
-        else cudaFreeHost(rows_h_);
-    }
+    if (rows_h_ && !rows_ram_.valid()) m_.experts()->source().return_lent();
 }
 
 namespace {
@@ -147,15 +143,13 @@ bool PromptPath::init(int rows, int64_t group, uint8_t* region, uint64_t region_
         return false;
     }
     b_h_ = gio_h_ + (size_t) chunks * 2 * rows;
-    // the group's rows: the file source's lendable segment when it has one that large, else RAM of their own
-    const uint64_t rb = (uint64_t) group_ * kStreams * E * 4;
-    rows_h_ = (float*) m_.experts()->source().lend(rb);
-    rows_lent_ = rows_h_ != nullptr;
-    if (!rows_h_ && cudaHostAlloc((void**) &rows_h_, rb, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
-        rows_h_ = nullptr;
-        err = "cannot pin " + std::to_string(rb >> 20) + " MiB of RAM for a layer-major group's rows (lower --prefill-layer-major)";
-        return false;
+    // the group's rows: the file source's lendable segment when it has one that large, else RAM of their own, backed for
+    // each read's rows
+    const uint64_t row = (uint64_t) kStreams * E * 4;
+    rows_h_ = (float*) m_.experts()->source().lend((uint64_t) group_ * row);
+    if (!rows_h_) {
+        if (!rows_ram_.open({row}, group_, 1, err, {}, core::vmm::Backing::Host) || !back_rows(0, 0, err)) return false;
+        rows_h_ = (float*) rows_ram_.array(0);
     }
     if (cublasCreate((cublasHandle_t*) &blas_) != CUBLAS_STATUS_SUCCESS) {
         err = "cannot start cuBLAS";
@@ -184,6 +178,20 @@ bool PromptPath::init(int rows, int64_t group, uint8_t* region, uint64_t region_
     return true;
 }
 
+bool PromptPath::back_rows(int64_t n, size_t stops, std::string& err) {
+    if (rows_h_ && !rows_ram_.valid()) return true;
+    // (a chunk holds a whole chunk's room however few rows it has: one short chunk before each stop and the read's end)
+    const int64_t room = (n / rows_ + (int64_t) stops + 1) * rows_;
+    const int64_t keep = std::min(kKeepRows, group_), want = std::min(std::max(room, keep), group_);
+    // (the kept rows are a mapping of their own, so the rest can go back)
+    if (rows_ram_.map(keep, err) && rows_ram_.map(want, err)) return true;
+    std::string e;
+    (void) rows_ram_.unmap(keep, e);
+    err = "cannot pin " + std::to_string((uint64_t) want * kStreams * m_.geo().n_embd * 4 >> 20) +
+          " MiB of RAM for the prompt's rows (lower --prefill-layer-major): " + err;
+    return false;
+}
+
 bool PromptPath::begin_read(cudaStream_t st, std::string& err) {
     hold();
     slots_ = m_.experts()->lend(st, err);
@@ -200,7 +208,11 @@ bool PromptPath::end_read(cudaStream_t st, std::string& err) {
     stager_start(-1);
     cudaStreamWaitEvent(st, layer_done_, 0);
     slots_.clear();
-    return m_.experts()->give_back(st, err);
+    std::string e;
+    const bool back = !rows_ram_.valid() || rows_ram_.unmap(std::min(kKeepRows, group_), e);   // (waits for the card)
+    if (!m_.experts()->give_back(st, err)) return false;
+    if (!back) err = "the prompt's rows: " + e;
+    return back;
 }
 
 void PromptPath::stager_start(int l) {
@@ -216,7 +228,6 @@ void PromptPath::stager_start(int l) {
     // its missing pages are asked of the drive at once (their runs alone, all the layer's together) and the stager
     // copies it from the mapping, waiting only on those; a blob held in RAM is copied from there too. The OS file
     // cache holds pages, not experts: most of its experts are partly there.
-    const size_t pg = 4096;
     for (int e = 0; e < m_.geo().n_expert; ++e) {
         int fd = -1;
         uint64_t off = 0;
@@ -224,21 +235,10 @@ void PromptPath::stager_start(int l) {
         const uint8_t* b = file ? src.mapped_blob(l, e) : src.blob(l, e);
         prefill::Stager::Job j = prefill::make_job(src, l, e, b, bb);
         if (file && b != nullptr) {
-            const uintptr_t a0 = (uintptr_t) b & ~(pg - 1);
-            const size_t np = ((uintptr_t) b + bb - a0 + pg - 1) / pg;
-            resident_.resize(np);
-            size_t have = 0;
-            if (mincore((void*) a0, np * pg, resident_.data()) == 0)
-                for (size_t i = 0; i < np; ++i) have += resident_[i] & 1u;
-            if (have * 2 >= np) {
-                for (size_t i = 0; i < np && have < np;) {
-                    if (resident_[i] & 1u) { ++i; continue; }
-                    size_t k = i;
-                    while (k < np && !(resident_[k] & 1u)) ++k;
-                    (void) madvise((void*) (a0 + i * pg), (k - i) * pg, MADV_WILLNEED);
-                    missing_ += (int64_t) (k - i);
-                    i = k;
-                }
+            const platform::CachedPages c = platform::cached_pages(b, bb, resident_);
+            if (c.cached * 2 >= c.pages) {
+                platform::prefetch_missing(b, resident_);
+                missing_ += (int64_t) (c.pages - c.cached);
                 j.fd = -1, j.off = 0;   // the mapping's bytes, from RAM
                 ++cached_;
             }

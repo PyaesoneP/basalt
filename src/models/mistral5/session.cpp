@@ -83,9 +83,9 @@ struct Own {
     float *bias = nullptr, *redraw_bias = nullptr;
 };
 
-// `h` allocates page-locked RAM: the attention rows of the positions from card_rows on.
-template <class A, class H>
-void lay_own(Own& o, const Geometry& g, int64_t context, int64_t card_rows, KvFmt kv, bool mtp, A&& a, H&& h) {
+// (the attention rows of the positions from card_rows on and the indexer's keys are the session's arenas': fit)
+template <class A>
+void lay_own(Own& o, const Geometry& g, int64_t context, int64_t card_rows, KvFmt kv, bool mtp, A&& a) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers(), ns = g.sdsa_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -93,11 +93,7 @@ void lay_own(Own& o, const Geometry& g, int64_t context, int64_t card_rows, KvFm
     const auto cache = [&](SdsaCache& c, KvFmt fmt) {
         c.fmt = fmt;
         c.kv = (uint8_t*) a((size_t) card_rows * kv_row_bytes(fmt));
-        if (card_rows < context) {
-            c.card_rows = card_rows;
-            c.kv_host = (uint8_t*) h((size_t) (context - card_rows) * kv_row_bytes(fmt));
-        }
-        c.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);   // scored whole by every query: on the card
+        if (card_rows < context) c.card_rows = card_rows;
     };
     for (SdsaCache& c : o.caches) cache(c, kv);
     if (mtp) cache(o.mtp, KvFmt::Bf16);
@@ -126,6 +122,10 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
 // A chunk's attention scores take at most this many floats: its rows go in passes of that many keys' rows.
 constexpr int64_t kChunkScores = 32ll << 20;
 
+// The caches' backing grows in steps of kFitStep positions, kFitHead of them past the conversation's end at least: more
+// than a window and its drafts reach.
+constexpr int64_t kFitStep = 65536, kFitHead = 1024;
+
 }  // namespace
 
 void lay_chunk_work(Work& w, const Geometry& g, int R, int64_t context, const std::function<void*(size_t)>& a) {
@@ -142,11 +142,12 @@ uint64_t session_bytes(const Geometry& g, int64_t context, int64_t card_rows, Kv
     Work w;
     lay_work(w, g, kRows, kRows, context, kRows * context, count);
     Own o;
-    lay_own(o, g, context, card_rows, kv, mtp, count, [&](size_t) -> void* { return mark; });
+    lay_own(o, g, context, card_rows, kv, mtp, count);
     if (mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
     }
+    for (int i = 0; i < g.sdsa_layers() + (mtp ? 1 : 0); ++i) count((size_t) context * kIdxRowBytes);   // the indexer's keys
     return sum + (128ull << 20);   // and the graphs
 }
 
@@ -207,22 +208,7 @@ bool Session::init(std::string& err) {
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
-    bool pinned = true;
-    lay_own(o, g_, m_.context(), m_.kv_card_rows(), m_.kv_fmt(), m_.mtp() != nullptr, a, [&](size_t b) -> void* {
-        void* p = nullptr;
-        if (!pinned || cudaHostAlloc(&p, b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
-            pinned = false;
-            return nullptr;
-        }
-        pinned_.push_back(p);
-        std::memset(p, 0, b);
-        return p;
-    });
-    if (!pinned) {
-        err = "cannot pin RAM for the attention rows past --kv-resident";
-        return false;
-    }
+    lay_own(o, g_, m_.context(), m_.kv_card_rows(), m_.kv_fmt(), m_.mtp() != nullptr, a);
     if (m_.mtp()) lay_drafts(ds_, g_, m_.context(), a);
     if (!ok) {
         cudaGetLastError();
@@ -231,6 +217,26 @@ bool Session::init(std::string& err) {
     }
     caches_ = o.caches;
     mtp_cache_ = o.mtp;
+    if (m_.kv_card_rows() < m_.context()) {   // the other positions' rows in RAM, backed as the conversation grows
+        std::vector<uint64_t> row;
+        for (const SdsaCache& c : caches_) row.push_back(kv_row_bytes(c.fmt));
+        if (m_.mtp()) row.push_back(kv_row_bytes(mtp_cache_.fmt));
+        if (!host_kv_.open(row, m_.context() - m_.kv_card_rows(), 1, err, {}, core::vmm::Backing::Host)) return false;
+        host_kv_.set_extent_cells(kFitStep);
+        for (size_t i = 0; i < caches_.size(); ++i) caches_[i].kv_host = host_kv_.array(i);
+        if (m_.mtp()) mtp_cache_.kv_host = host_kv_.array(caches_.size());
+    }
+    {   // the indexer's keys, scored whole by every query: on the card, backed with them
+        std::vector<uint64_t> row(caches_.size() + (m_.mtp() ? 1 : 0), kIdxRowBytes);
+        if (!idx_.open(row, m_.context(), 1, err)) return false;
+        idx_.set_extent_cells(kFitStep);
+        for (size_t i = 0; i < caches_.size(); ++i) caches_[i].idx = idx_.array(i);
+        if (m_.mtp()) mtp_cache_.idx = idx_.array(caches_.size());
+    }
+    if (const model::Result f = fit(0, true); !f.ok()) {
+        err = f.message;
+        return false;
+    }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
@@ -246,16 +252,10 @@ bool Session::init(std::string& err) {
         cudaMemcpyAsync(dense_blk_, k.data(), k.size() * 4, cudaMemcpyHostToDevice, stream_);
         cudaStreamSynchronize(stream_);
     }
-    // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
-    // finite
-    for (const SdsaCache& c : caches_) {
-        cudaMemsetAsync(c.kv, 0, (size_t) m_.kv_card_rows() * kv_row_bytes(c.fmt), stream_);
-        cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
-    if (mtp_cache_.kv) {
-        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.kv_card_rows() * kv_row_bytes(KvFmt::Bf16), stream_);
-        cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
-    }
+    // every cache zeroed once (the arenas' as they are backed): a key the indexer scores is always written before it is
+    // read, the zeros keep a stray read finite
+    for (const SdsaCache& c : caches_) cudaMemsetAsync(c.kv, 0, (size_t) m_.kv_card_rows() * kv_row_bytes(c.fmt), stream_);
+    if (mtp_cache_.kv) cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.kv_card_rows() * kv_row_bytes(KvFmt::Bf16), stream_);
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
     cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
     void* h = nullptr;
@@ -287,6 +287,8 @@ bool Session::init(std::string& err) {
     const Options& opt = static_cast<const Options&>(m_.options());
     const uint64_t reserve = (uint64_t) std::max(opt.vram_reserve_mib, 0) << 20;   // the graphs, cuBLAS
     const uint64_t layer = (uint64_t) g_.n_expert * ((kernels::cpu::expert_layout().blob_bytes(0) + 255) / 256 * 256);
+    // what the indexer's keys of the whole context take past the first step: the tier has it until a conversation needs it
+    const uint64_t idx_rest = idx_.grow_bytes(m_.context());
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     if (opt.prefill_chunk != 0) {
@@ -296,7 +298,7 @@ bool Session::init(std::string& err) {
         // (+ the staged share's slots: open_card reserves them from the same room, and the prompt layer's room
         // is counted before either, so a prompt kept here keeps its loan with staging in place)
         // (in the head's memory the path holds nothing beside its layer of slots: the tier keeps every slot for decode)
-        const uint64_t beside = layer + reserve + m_.experts()->stage_bytes();
+        const uint64_t beside = layer + reserve + m_.experts()->stage_bytes() + idx_rest;
         const bool own = pb.own + PromptPath::kSpare + beside <= free_b;
         if (own || (pb.packed <= m_.head_bytes() && beside <= free_b)) {
             prompt_ = std::make_unique<PromptPath>(m_);
@@ -313,13 +315,67 @@ bool Session::init(std::string& err) {
         }
         cudaMemGetInfo(&free_b, &total_b);
     }
-    // the VRAM expert tier in what is left
-    if (!m_.experts()->open_card(free_b > reserve ? free_b - reserve : 0, err)) return false;
-    if (prompt_ && m_.experts()->card_slots() < g_.n_expert) {
+    // the VRAM expert tier in what is left; its last slots go to the indexer's keys as they grow (fit)
+    tier_room_ = free_b > reserve ? free_b - reserve : 0;
+    tier_idx_ = idx_.mapped_bytes();
+    if (!m_.experts()->open_card(tier_room_, idx_rest, err)) return false;
+    if (prompt_ && m_.experts()->least_slots() < g_.n_expert) {
         prompt_.reset();
         basalt::log::warn("basalt mistral5", "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
     return true;
+}
+
+int64_t Session::cells_for(int64_t pos) const {
+    return std::min<int64_t>(m_.context(), (pos + kFitHead + kFitStep - 1) / kFitStep * kFitStep);
+}
+
+// The positions from `pos` on that a window starting there may cover: every one of them runs at the backing, so at the
+// expert placement, of its own position, however the windows before were cut.
+int Session::window_room(int64_t pos) const {
+    const int64_t cells = cells_for(pos);
+    return cells >= m_.context() ? INT32_MAX : (int) std::min<int64_t>(cells - kFitHead - pos + 1, INT32_MAX);
+}
+
+// The caches backed for a conversation at `pos` (cells_for); `shrink` false: what is backed past it stays. The indexer's
+// keys and the VRAM expert tier share one room, split by the positions backed and nothing else: the same conversation
+// finds the same experts on the card. No room to grow is Refused: what the conversation had stays backed and it stands
+// (when the way back fails too, the tier may stay smaller until the next resize). A shrink that failed part way is an
+// Error: what it left backed is less than `cells_`, so no later window may run on it.
+model::Result Session::fit(int64_t pos, bool shrink) {
+    const int64_t want = cells_for(pos), had = cells_;
+    if (want == had || (want < had && !shrink)) return {};
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto rows = [&](int64_t cells) {
+        return host_kv_.valid() ? std::max<int64_t>(0, cells - m_.kv_card_rows()) : 0;
+    };
+    const auto tier = [&](int64_t cells, std::string& e) {   // (no tier yet: the first step, before it opens)
+        const uint64_t idx = idx_.bytes_for(cells) - std::min(tier_idx_, idx_.bytes_for(cells));
+        return tier_room_ == 0 || m_.experts()->fit_card(tier_room_ - std::min(tier_room_, idx), e);
+    };
+    bool ok;
+    if (want > had) {
+        ok = (!host_kv_.valid() || host_kv_.map(rows(want), err)) && tier(want, err) && idx_.map(want, err);
+        if (!ok) {
+            std::string e;
+            (void) (idx_.unmap(had, e) && tier(had, e));
+            if (host_kv_.valid()) (void) host_kv_.unmap(rows(had), e);
+        }
+    } else {
+        ok = idx_.unmap(want, err) && tier(want, err) && (!host_kv_.valid() || host_kv_.unmap(rows(want), err));
+    }
+    if (!ok)
+        return {want > had ? model::Status::Refused : model::Status::Error,
+                "mistral5: room for " + std::to_string((long long) want) + " positions: " + err};
+    cells_ = want;
+    if (had > 0)
+        basalt::log::info("basalt mistral5", "caches backed for %lld positions (%lld before) in %.0f ms: %.2f GiB of rows in "
+                          "RAM, %.0f MiB of indexer keys, %lld expert slots", (long long) want, (long long) had,
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                          (double) host_kv_.mapped_bytes() / 1073741824.0, (double) idx_.mapped_bytes() / 1048576.0,
+                          (long long) m_.experts()->card_slots());
+    return {};
 }
 
 int64_t Session::keys_of(int64_t last) const {

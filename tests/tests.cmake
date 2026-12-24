@@ -78,6 +78,7 @@ basalt_test(conversation_memory_test cpu
             INCLUDES include)
 basalt_test(checkpoint_transfer_test gpu SOURCES tests/core/checkpoint_transfer_test.cpp LIBS core SKIP77 TIMEOUT 120)
 basalt_test(region_copy_test gpu SOURCES tests/core/region_copy_test.cpp LIBS core SKIP77 TIMEOUT 120)
+basalt_test(kv_arena_test gpu SOURCES tests/core/kv_arena_test.cpp LIBS core SKIP77 TIMEOUT 60)
 
 string(REPLACE "." "\\." _version_regex "${PROJECT_VERSION}")
 basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
