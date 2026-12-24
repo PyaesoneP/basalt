@@ -82,7 +82,7 @@ struct Shared {
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(MuseGlimmerModel& m) : m_(m), g_(m.geo()) {}
+    explicit Session(MuseGlimmerModel& m) : m_(m), g_(m.geo()), graphs_((size_t) window_graphs(m.flags().spec)) {}
     // session.cpp
     ~Session() override;
     bool init(std::string& err);
@@ -203,6 +203,7 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
+    const core::CapturedGraph* capture(int rows, int head, int64_t full_keys, bool tree, uint64_t key, std::string& err);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
@@ -249,9 +250,10 @@ private:
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
-    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
+    model::GraphLru<core::CapturedGraph, uint64_t> graphs_;   // by window shape: global layers' bound, head rows, rows
     uint64_t graphs_at_ = 0;                           // the model's layer_moves() they were captured at
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> graphless_;                     // the shapes whose graph found no device memory: direct until a layer moves
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;

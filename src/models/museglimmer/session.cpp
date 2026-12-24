@@ -171,7 +171,7 @@ bool Session::init(std::string& err) {
                 c.cs = c.vcs = full_cs;
             }
         }
-        pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
+        pooled.set_unmapped(session_graphs(m_.flags().spec));   // a running slot's window graphs, counted beside its pages
     }
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());

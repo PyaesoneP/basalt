@@ -91,6 +91,10 @@ one layer every 73,000 positions). The room kept for the image encoder is used t
 layer copied up keeps its copy in RAM, a reply has the same bits wherever the layers are, and the log gives the count
 each time it changes. A context of 524,288 therefore costs a short conversation little.
 
+A slot replays its decode windows from CUDA graphs, one a row count and power of two of the conversation's length. It
+keeps the last `--spec` + 8 of them (at least 24), whose memory counts in the KV pool. A window whose graph finds no
+memory runs without it, with the same bits, and the log says so once.
+
 Disabling the drafter with `--spec 0` frees VRAM, though it can also reduce throughput. The default (`--ple-io direct`)
 keeps all projections on the GPU. For several cards use [split](#several-cards) without `--ple-io ram`.
 

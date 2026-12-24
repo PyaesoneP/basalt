@@ -43,19 +43,34 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     follow_layers();
-    auto it = graphs_.find(key);
-    if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, keys, logits_, tree);
-        return check(err);
+    if (const core::CapturedGraph* g = graphs_.find(key)) return g->launch(stream_, err) && check(err);
+    // a shape's first window runs direct, as does one whose graph found no device memory
+    if (!direct_.insert(key).second && !graphless_.count(key)) {
+        if (const core::CapturedGraph* g = capture(rows, head, keys, tree, key, err)) return g->launch(stream_, err) && check(err);
+        if (!err.empty()) return false;
     }
-    core::CapturedGraph gr;
-    if (!gr.begin(stream_, err)) return false;
     body(rows, head, keys, logits_, tree);
-    if (!gr.end(stream_, err)) return false;
-    if (!gr.launch(stream_, err)) return false;
-    graphs_.emplace(key, std::move(gr));
     return check(err);
+}
+
+// The graph of a window's shape, kept under `key`; null when it cannot be had: with `err`, or without when the card has no
+// memory for it even once the least recently run graph has gone (nothing of the window has run).
+const core::CapturedGraph* Session::capture(int rows, int head, int64_t full_keys, bool tree, uint64_t key, std::string& err) {
+    graphs_.make_room();
+    for (bool retried = false;; retried = true) {
+        core::CapturedGraph g;
+        if (!g.begin(stream_, err)) return nullptr;
+        body(rows, head, full_keys, logits_, tree);
+        if (g.end(stream_, err)) return &graphs_.insert(key, std::move(g));
+        if (g.status() != cudaErrorMemoryAllocation) return nullptr;
+        (void) cudaGetLastError();
+        err.clear();
+        if (retried || !graphs_.evict_oldest()) break;
+    }
+    if (graphless_.empty())
+        basalt::log::warn("basalt museglimmer", "a window's graph found no device memory: windows of its shape run without one");
+    graphless_.insert(key);
+    return nullptr;
 }
 
 bool Session::check(std::string& err) {

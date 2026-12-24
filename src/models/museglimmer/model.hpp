@@ -193,8 +193,12 @@ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::
 
 /// What a session keeps beside the pool on the main card (the sampling buffers and staging).
 constexpr uint64_t kSessionOwn = 16ull << 20;
-/// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
-constexpr uint64_t kSessionGraphs = 48ull << 20;
+/// The decode windows' graphs a session keeps under --spec `spec`: one a row count, and a few of other heads and launch
+/// bounds. Past them the least recently run goes.
+constexpr int window_graphs(int spec) { return (spec < kPieceRows ? kPieceRows : spec) + 8; }
+/// The device bytes they take, counted in the pool beside a running slot's pages.
+constexpr uint64_t kGraphBytes = 3ull << 20;
+constexpr uint64_t session_graphs(int spec) { return (uint64_t) window_graphs(spec) * kGraphBytes; }
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so

@@ -77,9 +77,9 @@ uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sess
 }
 
 // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS and each slot's graphs.
-uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions) {
+uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions, int spec) {
     return later_card_bytes(g, sessions) + (uint64_t) (rope_lo_floats(g.hd) + rope_hi_floats(g.hd, context)) * 4 + kCardSlack +
-           (uint64_t) std::max(sessions, 1) * kSessionGraphs;
+           (uint64_t) std::max(sessions, 1) * session_graphs(spec);
 }
 
 uint64_t main_reserve(const model::LoadRequest& req) {
@@ -91,7 +91,7 @@ uint64_t main_reserve(const model::LoadRequest& req) {
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const int n = std::max(flags_.sessions, 1);
     return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision, flags_.draft && pack_.geo.draft.layers > 0),
-                         card_fixed_bytes(pack_.geo, split_want_, n), main_reserve(flags_));
+                         card_fixed_bytes(pack_.geo, split_want_, n, flags_.spec), main_reserve(flags_));
 }
 
 bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
@@ -172,7 +172,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
     const uint64_t reserve = main_reserve(ask.req);
     const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, ask.req.draft && g.draft.layers > 0),
-                                                card_fixed_bytes(g, want, n), reserve);
+                                                card_fixed_bytes(g, want, n, ask.req.spec), reserve);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];

@@ -499,7 +499,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             return {model::Status::Error, "museglimmer: cannot create a stream"};
     }
     // what one conversation of the whole context maps on card c, its window graphs counted
-    const auto one_conv = [&](int c) { return floor_shapes_[(size_t) c].plan.conv(ctx_) + kSessionGraphs; };
+    const auto one_conv = [&](int c) { return floor_shapes_[(size_t) c].plan.conv(ctx_) + session_graphs(req.spec); };
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
         // a slot costs only its own small buffers idle: slots past the first are made while every card's pool keeps one
         // conversation of the whole context
@@ -525,7 +525,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
         const uint64_t budget = pool_room(c);
-        const core::KvFloorPlan one{1, ctx_, [&, c](int64_t p) { return floor_shapes_[(size_t) c].plan.conv(p) + kSessionGraphs; }};
+        const core::KvFloorPlan one{1, ctx_, [&, c](int64_t p) { return floor_shapes_[(size_t) c].plan.conv(p) + session_graphs(req.spec); }};
         if (std::string e = core::kv_pool_context_refusal(cards > 1 ? floor_shapes_[(size_t) c].label : "", one, budget); !e.empty())
             return {model::Status::Error, e};
         kv_pool(c).pool.set_budget(budget);
@@ -534,7 +534,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             core::KvFloorShape held = floor_shapes_[(size_t) c];
             std::string e;
             if (!core::hold_kv_floor(kv_pool(c), kv_floor_, held, budget, e, true)) return {model::Status::Error, e};
-            floors.push_back({&kv_pool(c), (uint64_t) held.plan.slots * kSessionGraphs});
+            floors.push_back({&kv_pool(c), (uint64_t) held.plan.slots * session_graphs(req.spec)});
         }
     }
     if (std::string e; !floors.empty() && !core::check_kv_floors(floors, e)) return {model::Status::Error, e};
@@ -717,11 +717,11 @@ static RamPlacement plan_card(const model::LoadRequest& req, const Pack& pack, i
     if (p.why.empty()) {
         const uint64_t placed = c.workspace - kStreamMargin + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
-        const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
+        const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + session_graphs(req.spec); }};
         p.why = core::kv_pool_context_refusal("", one, budget);
         if (p.why.empty() && req.kv_floor != 0) {
             std::vector<model::KvFloorLaid> laid;
-            p.why = model::plan_kv_floor(req.kv_floor, {{shape, budget, budget, (uint64_t) shape.plan.slots * kSessionGraphs, 0}}, laid);
+            p.why = model::plan_kv_floor(req.kv_floor, {{shape, budget, budget, (uint64_t) shape.plan.slots * session_graphs(req.spec), 0}}, laid);
         }
     }
     return ram;

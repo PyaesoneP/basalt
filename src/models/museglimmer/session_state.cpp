@@ -178,6 +178,7 @@ static void drop_stale(Graphs& graphs, uint64_t& at, uint64_t moves, cudaStream_
 }
 
 void Session::follow_layers() {
+    if (graphs_at_ != m_.layer_moves()) graphless_.clear();
     drop_stale(graphs_, graphs_at_, m_.layer_moves(), stream_);
 }
 
@@ -191,6 +192,7 @@ void Session::kv_trim(int64_t positions) {
         cudaStreamSynchronize(stream_);
         split_sync();
         graphs_.clear();
+        graphless_.clear();
         direct_.clear();
         split_graphs_.clear();
         draft_reset(0);   // the drafter's rings go with the fixed region
