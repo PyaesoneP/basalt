@@ -339,8 +339,9 @@ int Session::window_room(int64_t pos) const {
 
 // The caches backed for a conversation at `pos` (cells_for); `shrink` false: what is backed past it stays. The indexer's
 // keys and the VRAM expert tier share one room, split by the positions backed and nothing else: the same conversation
-// finds the same experts on the card. No room to grow is Refused: all is as before and the conversation stands. A shrink
-// that failed part way is an Error: what it left backed is less than `cells_`, so no later window may run on it.
+// finds the same experts on the card. No room to grow is Refused: what the conversation had stays backed and it stands
+// (when the way back fails too, the tier may stay smaller until the next resize). A shrink that failed part way is an
+// Error: what it left backed is less than `cells_`, so no later window may run on it.
 model::Result Session::fit(int64_t pos, bool shrink) {
     const int64_t want = cells_for(pos), had = cells_;
     if (want == had || (want < had && !shrink)) return {};
