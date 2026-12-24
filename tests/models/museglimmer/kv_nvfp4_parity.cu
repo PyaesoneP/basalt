@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
@@ -227,6 +228,66 @@ void decode(int rows, int window, int pos0) {
         cudaFree(t);
 }
 
+// ---- a drafter's tree window from position w0, its rows together against each alone, over a cache of any format: the rows
+// share the tiles before the window and read its own cells through their key tables (a table's unused slots name no cell)
+void tree(mg::KvType kt, const char* name, int rows, int window, int w0) {
+    const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
+    const int cap = window > 0 ? 4128 : w0 + rows;
+    std::mt19937 g(9 + rows + window + w0);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const auto cells = [&] {
+        std::vector<uint8_t> c((size_t) cap * cb);
+        for (int i = 0; i < cap; ++i) {
+            uint8_t* cell = &c[(size_t) i * cb];
+            if (kt == mg::KvType::F16)
+                for (int d = 0; d < KV * HD; ++d) reinterpret_cast<__half*>(cell)[d] = __float2half(nd(g) * 0.5f);
+            else
+                for (int64_t b = 0; b < cb; ++b) cell[b] = (uint8_t) (g() & 0x77u);   // no NaN code in any format
+            if (kt == mg::KvType::I8)   // the groups' fp16 scales after the codes
+                for (int d = 0; d < KV * 2; ++d) reinterpret_cast<__half*>(cell + KV * HD)[d] = __float2half(0.01f);
+        }
+        return c;
+    };
+    std::vector<float> q((size_t) rows * H * HD), gate(q.size());
+    for (float& t : q) t = nd(g) * 0.3f;
+    for (float& t : gate) t = nd(g);
+    std::vector<int32_t> pos((size_t) rows), par((size_t) rows, -1), dep((size_t) rows), tab((size_t) rows * mg::kTreeSlots, -1);
+    for (int t = 0; t < rows; ++t) {
+        if (t > 0) par[(size_t) t] = (int) (g() % (unsigned) t), dep[(size_t) t] = dep[(size_t) par[(size_t) t]] + 1;
+        pos[(size_t) t] = w0 + dep[(size_t) t];
+        int32_t* row = &tab[(size_t) t * mg::kTreeSlots];
+        row[0] = w0;
+        for (int u = t; u >= 0; u = par[(size_t) u]) row[1 + dep[(size_t) u]] = w0 + u;
+    }
+    float *dq = up(q), *dg = up(gate), *scr = nullptr;
+    int32_t *dp = up(pos), *dt = up(tab);
+    uint8_t *dk = up(cells()), *dv = up(cells());
+    uint16_t *all = nullptr, *one = nullptr;
+    const size_t on = (size_t) rows * H * HD;
+    ck(cudaMalloc(&scr, mg::attn_scratch_floats(rows, H, HD) * 4));
+    ck(cudaMalloc(&all, on * 2)), ck(cudaMalloc(&one, on * 2));
+    mg::Attn a;
+    a.q = dq, a.pos = dp, a.gate = dg, a.ld_gate = H * HD, a.tree = dt;
+    a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = window > 0 ? 64 : 0, a.sh.window = window;
+    a.max_keys = window > 0 ? window : cap;
+    a.scratch = scr;
+    a.kv_type = kt;
+    a.kv.c[0].k = dk, a.kv.c[0].v = dv, a.kv.c[0].cap = cap, a.kv.c[0].cs = a.kv.c[0].vcs = cb;
+    a.act = all;
+    mg::attn_decode(a, rows, nullptr);
+    for (int r = 0; r < rows; ++r) {
+        mg::Attn o = a;
+        o.q = dq + (size_t) r * H * HD, o.pos = dp + r, o.gate = dg + (size_t) r * H * HD, o.act = one + (size_t) r * H * HD;
+        o.tree = dt + (size_t) r * mg::kTreeSlots;
+        mg::attn_decode(o, 1, nullptr);
+    }
+    ck(cudaDeviceSynchronize());
+    char what[96];
+    std::snprintf(what, sizeof what, "tree rows together == alone: %s rows %d window %d from %d", name, rows, window, w0);
+    check(down(all, on) == down(one, on), what);
+    for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) dt, (void*) dk, (void*) dv, (void*) all, (void*) one}) cudaFree(t);
+}
+
 // ---- the prompt attention over an NVFP4 global cache against a double reference over the decoded values
 void prompt(int64_t pos0, int rows) {
     const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD);
@@ -303,6 +364,12 @@ int main() {
     for (int rows : {1, 3, 4, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
+    for (const auto& [kt, name] : {std::pair<mg::KvType, const char*>{mg::KvType::N4, "nvfp4"}, {mg::KvType::F16, "fp16"},
+                                   {mg::KvType::I8, "int8"}, {mg::KvType::F8, "fp8"}}) {
+        for (const int w0 : {0, 5, 16, 1000, 5003}) tree(kt, name, 16, 0, w0);
+        tree(kt, name, 7, 0, 4097);
+        for (const int w0 : {40, 2047, 4120, 9001}) tree(kt, name, 16, 2048, w0);
+    }
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);

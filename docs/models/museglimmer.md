@@ -28,14 +28,15 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
+  and merges them, so a row's result does not depend on the rows beside it. Four rows share one read of the cache; a
+  draft tree's rows share it up to the window's own cells, which each row reads by its path.
 - **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece of 16 rows or fewer runs as a
   decode window), so a prompt's rows get the same arithmetic however it is split. Every product runs W4A4 on the FP4
   tensor cores: the MLP's activations rounded to NVFP4 with the release's static input scales (the SwiGLU and its
   rounding in one kernel), the attention projections' (the normed residual, the gated attention) with per-token scales.
-  The attention runs flash style on the fp16 tensor cores. The chunk does not run the head. A request's last rows past its
-  turn checkpoint (the header that opens the reply), up to 16 with the last token, are read in its first decode window,
-  with the bits and draws they have in a pass of their own; a batch slot reads them as a piece.
+  The attention runs flash style on the fp16 tensor cores. The chunk does not run the head. A request's last rows past
+  its turn checkpoint (the header that opens the reply), up to 16 with the last token, are read in its first decode
+  window, with the bits and draws they have in a pass of their own; a batch slot reads them as a piece.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -80,15 +81,15 @@ Basalt reserves room for the context, scratch, drafter and any enabled vision en
 stay on the GPU. Otherwise it first puts the token embedding in mapped RAM so the GPU reads only the requested rows.
 The loader checks free VRAM as it places layers. The output head, scales, norms and KV stay on the card.
 
-Each prompt chunk and decode window copies the streamed layers over PCIe into two buffers on the card that take turns, on a
-stream of its own: a layer is copied while the layers before it compute. More layers in RAM mean slower generation.
+Each prompt chunk and decode window copies the streamed layers over PCIe into two buffers on the card that take turns,
+on a stream of its own: a layer is copied while the layers before it compute. More layers in RAM mean slower generation.
 
-The layers that fit beside a conversation of the whole `--max-context` stay on the card. While the conversations are shorter,
-the KV pool's free room holds more of them: before a prompt is read, layers are copied up until the pool keeps room for
-16,384 more positions, and as a conversation grows the last of them makes way for its cells (with `--kv nvfp4` one layer
-every 73,000 positions). The room kept for the image encoder is used the same way between pictures. Every layer copied
-up keeps its copy in RAM, a reply has the same bits wherever the layers are, and the log gives the count each time it
-changes. A context of 524,288 therefore costs a short conversation little.
+The layers that fit beside a conversation of the whole `--max-context` stay on the card. While the conversations are
+shorter, the KV pool's free room holds more of them: before a prompt is read, layers are copied up until the pool keeps
+room for 16,384 more positions, and as a conversation grows the last of them makes way for its cells (with `--kv nvfp4`
+one layer every 73,000 positions). The room kept for the image encoder is used the same way between pictures. Every
+layer copied up keeps its copy in RAM, a reply has the same bits wherever the layers are, and the log gives the count
+each time it changes. A context of 524,288 therefore costs a short conversation little.
 
 Disabling the drafter with `--spec 0` frees VRAM, though it can also reduce throughput. The default (`--ple-io direct`)
 keeps all projections on the GPU. For several cards use [split](#several-cards) without `--ple-io ram`.
