@@ -179,6 +179,16 @@ all slots together), tok/s of all of them; every slot's tokens are the ones it d
 The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
 five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 8% of each other.
 
+With layers in RAM: an RTX 5070 Ti Laptop (12 GB, PCIe 5.0 x16) at 130 W, `--ple-io ram --kv nvfp4 --max-context 524288
+--vision --spec 16`, two coding-agent requests with tools (45,504 and 35,564 prompt tokens, 1,047 sampled tokens in
+all), 25 of the 52 layers copied each pass:
+
+| Prompt read | Decode | A decode step | First token of a 27-token follow-up |
+| ---: | ---: | ---: | ---: |
+| 2,770 tok/s | 17.2 tok/s | 251 ms | 0.49 s |
+
+The copies set a step's time: a window of 16 rows takes as long as one of a single row (242 and 241 ms at 3,000 tokens).
+
 ## Not supported
 
 - `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
