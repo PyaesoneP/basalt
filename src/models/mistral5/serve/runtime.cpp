@@ -14,6 +14,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/serve/shared_names.hpp"
 #include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/vision.hpp"
 #include "basalt/platform/file.hpp"
@@ -26,7 +27,6 @@
 namespace basalt::models::mistral5 {
 namespace {
 
-using namespace basalt::program::serve;
 using Clock = std::chrono::steady_clock;
 
 class M5Runtime final : public Runtime {
