@@ -50,10 +50,11 @@ def control_literals(tok) -> list[str]:
 
 class Detokenizer:
     """Constant-time incremental decode: token bytes go through an incremental UTF-8 decoder that holds a split
-    multi-byte character. A tokenizer without `token_bytes` re-decodes instead."""
+    multi-byte character. A tokenizer without `token_bytes` re-decodes instead. `marks` ({id: text}) are the tokens
+    written as a mark instead of their own text (Dialect.marks)."""
 
-    def __init__(self, tok):
-        self.tok, self.ids, self.sent = tok, [], 0
+    def __init__(self, tok, marks: dict[int, str] | None = None):
+        self.tok, self.ids, self.sent, self.marks = tok, [], 0, marks or {}
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
 
     def pending(self) -> bool:
@@ -63,6 +64,12 @@ class Detokenizer:
         return self.tok.decode(self.ids).endswith("\ufffd")
 
     def push(self, t: int) -> str:
+        mark = self.marks.get(t)
+        if mark is not None:                # a character split before it ends there
+            if self.inc is not None:
+                return self.inc.decode(b"", final=True) + mark
+            held, self.ids, self.sent = self.tok.decode(self.ids)[self.sent:], [], 0
+            return held + mark
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)

@@ -12,6 +12,9 @@ class Dialect:
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
+    # the control tokens the parser knows by id: each one's text and the mark it reaches the parser as, a character no
+    # decoded text holds, so the same text written in ordinary tokens stays text
+    marks: dict[str, str] = {}
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)

@@ -111,6 +111,8 @@ public:
 
     /// Adds a rule (the name is made safe; an existing rule with other content gets a numeric suffix); returns the name.
     std::string add_rule(const std::string& name, const std::string& rule);
+    /// Adds the rule for the name of a tool parameter that is none of `declared`; returns the rule name.
+    std::string add_other_name(const std::string& name, const std::vector<std::string>& declared);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
     /// Throws std::invalid_argument when the schema produced errors.

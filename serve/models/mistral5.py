@@ -17,6 +17,7 @@ tokenizer puts it. The release takes no picture in an assistant turn.
 from __future__ import annotations
 
 import json
+import re
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -32,19 +33,18 @@ THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
-HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
+# what the parser reads for each control token: lone surrogates, which no UTF-8 decodes to
+MARKS = {THINK: "\udc00", THINK_END: "\udc01", CALL: "\udc02", ARGS: "\udc03"}
+_THINK, _THINK_END, _CALL, _ARGS = MARKS.values()
+_UNMARK = {ord(mark): text for text, mark in MARKS.items()}
+# a call's name ends at [ARGS]: the engine's grammar takes it in ordinary tokens too
+_NAME_END = re.compile(f"{_ARGS}|{re.escape(ARGS)}")
+_HEADER = re.compile(f"{_CALL}[^{_CALL}]*{_ARGS}")
 
 
-def _hold_back(text: str, tags: tuple) -> int:
-    """Length of the longest suffix of `text` that is a proper prefix of one of `tags`: what a streaming parser holds
-    back until it knows whether a tag follows."""
-    best = 0
-    for t in tags:
-        for n in range(min(len(t) - 1, len(text)), best, -1):
-            if text.endswith(t[:n]):
-                best = n
-                break
-    return best
+def _plain(text: str) -> str:
+    """The text with its marks as the control tokens' own text."""
+    return text.translate(_UNMARK)
 
 
 def _text(content) -> list:
@@ -215,13 +215,13 @@ class Mistral5Template:
 class Mistral5Parser:
     """Incremental parser of the model's text. `state` is "reasoning", "content" or "call". The model opens its thinking
     with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object.
-    Text that may still grow into a marker is held back.
+    Those control tokens come as their MARKS: the same text in ordinary tokens is text, such as an example of a call.
 
     A call's arguments are read as JSON as they come: a marker inside a string is the arguments' text, and the call
     ends where its object closes. A call is reported (tool_start, then its arguments in tool_args pieces) only once its
     arguments open with `{`, and its tool_call follows only when they parse. Arguments that do not open an object are
-    text; a reported call whose arguments do not parse, or never close, ends without a tool_call, as a cut-off one
-    does, and without streaming it is text."""
+    text; a reported call whose arguments do not parse, never close, or hold the header of another call (a string left
+    open ran over it), ends without a tool_call, as a cut-off one does, and without streaming it is text."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "content"
@@ -247,7 +247,7 @@ class Mistral5Parser:
             if not text:
                 return
             self.lead = False
-        out.append(Event(kind, text))
+        out.append(Event(kind, _plain(text)))
 
     def _as_text(self, out: list, rest: str = "") -> None:
         """The call so far is text: as content unless it was reported, which then ends without a tool_call."""
@@ -259,10 +259,10 @@ class Mistral5Parser:
     def _close(self, out: list) -> None:
         raw = "".join(self._args)
         try:
-            args = json.loads(raw)
+            args = json.loads(_plain(raw))
         except ValueError:
             args = None
-        if not isinstance(args, dict):
+        if not isinstance(args, dict) or _HEADER.search(raw):
             self._as_text(out)
             self.after = True
             return
@@ -300,12 +300,9 @@ class Mistral5Parser:
                     self._esc = True
                 elif c == '"':
                     self._in_str = False
-            elif c == "[" and CALL.startswith(buf[i:i + len(CALL)]):
-                if buf.startswith(CALL, i):
-                    broke = True          # the next call before this one's object closed
-                    break
-                if not final:
-                    break                 # a marker may be arriving: wait
+            elif c == _CALL:
+                broke = True              # the next call before this one's object closed
+                break
             elif c == '"':
                 self._in_str = True
             elif c in "{[":
@@ -320,7 +317,7 @@ class Mistral5Parser:
         if piece:
             self._args.append(piece)
             if self.stream_tools:
-                out.append(Event("tool_args", piece, call=self.call))
+                out.append(Event("tool_args", _plain(piece), call=self.call))
         self.buf = buf[len(piece):]
         if end >= 0:
             self._close(out)
@@ -335,14 +332,13 @@ class Mistral5Parser:
         if not buf:
             return False
         if self.state == "reasoning":
-            end = buf.find(THINK_END)
+            end = buf.find(_THINK_END)
             if end >= 0:
                 self._emit(out, "reasoning", buf[:end])
-                self.buf, self.state = buf[end + len(THINK_END):], "content"
+                self.buf, self.state = buf[end + 1:], "content"
                 return True
-            keep = 0 if final else _hold_back(buf, HOLD)
-            self._emit(out, "reasoning", buf[:len(buf) - keep])
-            self.buf = buf[len(buf) - keep:]
+            self._emit(out, "reasoning", buf)
+            self.buf = ""
             return False
         if self.state == "content":
             if self.after:                # the blank after a call, unless text follows it
@@ -352,33 +348,31 @@ class Mistral5Parser:
                         self.buf = ""
                     return False
                 self.after = False
-                if not rest.startswith(CALL) and not (CALL.startswith(rest) and not final):
-                    rest = buf
-                self.buf = buf = rest
-            think, call = buf.find(THINK), buf.find(CALL)
+                if rest[0] == _CALL:
+                    self.buf = buf = rest
+            think, call = buf.find(_THINK), buf.find(_CALL)
             if think >= 0 and (call < 0 or think < call):
                 self._emit(out, "content", buf[:think])
-                self.buf, self.state = buf[think + len(THINK):], "reasoning"
+                self.buf, self.state = buf[think + 1:], "reasoning"
                 return True
             if call >= 0:
                 self._emit(out, "content", buf[:call].rstrip("\n") if self.lead else buf[:call])
-                self.buf, self.state = buf[call + len(CALL):], "call"
+                self.buf, self.state = buf[call + 1:], "call"
                 return True
-            keep = 0 if final else _hold_back(buf, HOLD)
-            self._emit(out, "content", buf[:len(buf) - keep])
-            self.buf = buf[len(buf) - keep:]
+            self._emit(out, "content", buf)
+            self.buf = ""
             return False
         # a call: its name up to [ARGS], then its arguments' object
         if not self.name_done:
-            at = buf.find(ARGS)
-            if at < 0:
+            end = _NAME_END.search(buf)
+            if end is None:
                 if final:
                     self._emit(out, "content", CALL + buf)
                     self.buf, self.state = "", "content"
                 return False
-            self.call = ToolCall(buf[:at].strip(), {})
+            self.call = ToolCall(_plain(buf[:end.start()].strip()), {})
             self.name_done = True
-            self.buf = buf[at + len(ARGS):]
+            self.buf = buf[end.end():]
             return True
         return self._scan_args(out, final)
 
@@ -407,6 +401,7 @@ class Mistral5(Dialect):
     stop_texts = (EOS,)
     reasoning_close = THINK_END
     reasoning_ban = THINK
+    marks = MARKS
     call_newlines = 0
     image_pad = IMAGE
     image_start = ""                  # every [IMG] the template writes is a picture: the server expands it to its rows

@@ -67,5 +67,24 @@ int main() {
     const std::vector<int64_t> tail = {5, 901, 901};
     check(mrope_positions(tail.data(), 3, pads, {{2, 2, 1}}, 64, pos.data(), runs).find("cannot end") != std::string::npos,
           "a prompt ending in a run");
+    // pictures that touch: each takes as many pads as its grid has, equal or not
+    const auto starts = [&](const std::vector<int64_t>& ids, const std::vector<MediaGrid>& grids, std::string& err) {
+        std::vector<int64_t> at;
+        err = media_runs(ids.data(), (int64_t) ids.size(), {900}, grids, at);
+        return at;
+    };
+    std::string err;
+    std::vector<int64_t> touching = {5, 900, 900, 900, 900, 900, 900, 5};
+    check(starts(touching, {{2, 2, 1}, {4, 2, 2}}, err) == std::vector<int64_t>{1, 3} && err.empty(), "two sizes that touch");
+    check(starts(touching, {{2, 2, 1}, {2, 2, 1}, {2, 1, 2}}, err) == std::vector<int64_t>{1, 3, 5} && err.empty(), "three that touch");
+    check(starts(touching, {{6, 3, 2}}, err) == std::vector<int64_t>{1} && err.empty(), "the same pads as one picture");
+    starts(touching, {{2, 2, 1}, {3, 3, 1}}, err);
+    check(err.find("more images than the embeddings") != std::string::npos, "a pad too many after pictures that touch");
+    starts(touching, {{2, 2, 1}, {5, 5, 1}}, err);
+    check(err.find("fewer pad tokens") != std::string::npos, "a pad too few after pictures that touch");
+    // a picture right after another starts past the first one's larger side
+    check(mrope_positions(touching.data(), 8, pads, {{2, 2, 1}, {4, 2, 2}}, 8, pos.data(), runs).empty() &&
+          std::vector<int32_t>(pos.begin(), pos.begin() + 24) ==
+              std::vector<int32_t>{0,0,0, 1,1,1, 1,1,2, 3,3,3, 3,3,4, 3,4,3, 3,4,4, 5,5,5}, "positions of two that touch");
     return failures ? 1 : 0;
 }
