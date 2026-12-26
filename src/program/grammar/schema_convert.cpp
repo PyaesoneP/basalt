@@ -1359,6 +1359,32 @@ std::string SchemaConverter::add_rule(const std::string& name, const std::string
     return impl_->add_rule(name, rule);
 }
 
+std::string SchemaConverter::add_other_name(const std::string& name, const std::vector<std::string>& declared) {
+    const std::string_view first = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    const std::string_view rest = "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    const std::string tail = "[a-zA-Z0-9_.-]*";
+    std::vector<std::string> spelled;   // a declared name outside this alphabet cannot be written here
+    for (const std::string& d : declared)
+        if (!d.empty() && first.find(d[0]) != first.npos && d.find_first_not_of(rest) == d.npos) spelled.push_back(d);
+    const Trie trie(spelled);
+    // one rule a trie node: a character no declared name goes on with leaves them all behind; ending is allowed where no
+    // declared name ends. A node's children come after it, so their rules exist first.
+    std::vector<std::string> rule(trie.nodes.size());
+    for (size_t i = trie.nodes.size(); i-- > 0;) {
+        const auto& node = trie.nodes[i];
+        std::string others;
+        for (char ch : i == 0 ? first : rest)
+            if (!node.children.count((uint32_t) ch)) others += ch == '-' ? "\\-" : std::string(1, ch);
+        std::vector<std::string> alts;
+        if (!others.empty()) alts.push_back("[" + others + "] " + tail);
+        for (const auto& [ch, child] : node.children)
+            alts.push_back(gbnf_format_literal(std::string(1, (char) ch)) + " " + rule[child]);
+        if (i != 0 && node.pattern < 0) alts.push_back("\"\"");
+        rule[i] = add_rule(i == 0 ? name : name + "-" + std::to_string(i), join(alts, " | "));
+    }
+    return rule[0];
+}
+
 std::string SchemaConverter::add_schema(const std::string& name, const SchemaNode& schema) {
     struct ScopeClear {
         Impl& impl;

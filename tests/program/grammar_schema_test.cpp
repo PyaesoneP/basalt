@@ -143,10 +143,10 @@ static void test_tools() {
     CHECK(!pre(g, head + city + "<parameter=days>\n\"3\""));
     // enum values are the listed ones
     CHECK(!pre(g, head + city + metric + "<parameter=unit>\nk"));
-    // unknown function and unknown parameter
+    // unknown function
     CHECK(!pre(g, "<tool_call>\n<function=get_wether>"));
     CHECK(pre(g, "<tool_call>\n<function=get_w"));
-    CHECK(!pre(g, head + "<parameter=zip>"));
+    CHECK(!pre(g, head + "<parameter=zip>"));                                        // an undeclared one before the required
     // required parameters in any order, each once; optional ones after them, any order, repeatable
     CHECK(call_ok(g, head + metric + city + "</function>\n</tool_call>"));
     CHECK(call_ok(g, head + metric + city + "<parameter=days>\n2\n</parameter>\n<parameter=unit>\nc\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"));
@@ -270,6 +270,59 @@ static void test_union_parameters() {
     CHECK(!pre(g, head + par("mode", "create") + par("every", "x")));   // a merged parameter keeps its type
 }
 
+// A parameter the tool does not declare is free text after the required ones, unless the schema or a strict tool rules
+// it out; a schema for additionalProperties types it, and a declared name keeps its own type.
+static void test_open_parameters() {
+    std::string err;
+    auto tool = [&](const std::string& params, const std::string& more = "") {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"run","parameters":)" + params + more + "}]", ToolGrammarOptions{}, err), err);
+    };
+    const std::string head = "<tool_call>\n<function=run>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    const std::string mode = R"({"type":"object","properties":{"mode":{"type":"string"},"max":{"type":"integer"}},"required":["mode"])";
+    for (const std::string& more : {std::string("}"), std::string(R"(,"additionalProperties":true})"), std::string(R"(,"additionalProperties":{}})")}) {
+        auto g = tool(mode + more);
+        CHECK(g);
+        if (!g) { std::printf("%s\n", err.c_str()); continue; }
+        CHECK(call_ok(g, head + par("mode", "x") + tail));
+        CHECK(call_ok(g, head + par("mode", "x") + par("detail", "all of\nit") + par("max", "3") + par("a.b-c_9", "1") + tail));
+        // names around the declared ones: longer, shorter and branching off
+        for (const char* name : {"modes", "mod", "m", "ma", "maximum", "mix", "Mode", "_mode"})
+            CHECK(call_ok(g, head + par("mode", "x") + par(name, "y") + tail));
+        CHECK(!pre(g, head + par("detail", "early")));
+        CHECK(!pre(g, head + par("mode", "x") + "<parameter=mode>"));    // declared: written once
+        CHECK(!pre(g, head + par("mode", "x") + par("max", "three")));   // declared: keeps its type
+        CHECK(!pre(g, head + par("mode", "x") + "<parameter=>"));
+        CHECK(!pre(g, head + par("mode", "x") + "<parameter=9a"));
+    }
+    for (const char* none : {R"({"type":"object"})", R"({"type":"object","properties":{}})", "{}"}) {
+        auto g = tool(none);
+        CHECK(g && call_ok(g, head + tail) && call_ok(g, head + par("action", "list") + par("filter", "a b") + tail));
+    }
+    auto typed = tool(R"({"type":"object","additionalProperties":{"$ref":"#/$defs/n"},"$defs":{"n":{"type":"integer"}}})");
+    CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail) && !pre(typed, head + par("start", "three")));
+    auto text = tool(R"({"type":"object","additionalProperties":{"type":"string"}})");
+    CHECK(text && call_ok(text, head + par("start", "\"3\"") + tail) && !pre(text, head + par("start", "3")));
+    for (auto& closed : {tool(mode + R"(,"additionalProperties":false})"), tool(mode + "}", R"(,"strict":true)")}) {
+        CHECK(closed && call_ok(closed, head + par("mode", "x") + tail));
+        CHECK(closed && call_ok(closed, head + par("mode", "x") + par("max", "3") + tail));
+        CHECK(closed && !pre(closed, head + par("mode", "x") + "<parameter=e"));
+    }
+    CHECK(tool(mode + "}", R"(,"strict":false)") && call_ok(tool(mode + "}", R"(,"strict":false)"), head + par("mode", "x") + par("extra", "1") + tail));
+    CHECK(!tool(mode + R"(,"additionalProperties":3})") && !err.empty());
+    // a union takes an undeclared parameter where one of its variants does
+    const std::string a = R"({"type":"object","properties":{"id":{"type":"string"}},"required":["id"])";
+    auto uni = [&](const std::string& second) {
+        return tool(R"({"type":"object","properties":{},"oneOf":[)" + a + R"(,"additionalProperties":false},)" + a + second + "}]}");
+    };
+    auto u_open = uni(""), u_closed = uni(R"(,"additionalProperties":false)");
+    CHECK(u_open && call_ok(u_open, head + par("id", "x") + par("extra", "1") + tail));
+    CHECK(u_closed && call_ok(u_closed, head + par("id", "x") + tail) && !pre(u_closed, head + par("id", "x") + "<parameter=e"));
+}
+
 static void test_request() {
     std::string err;
     auto r = grammar_from_request(R"({"kind":"tools","tool_choice":"auto","tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}},{"type":"function","function":{"name":"pong","parameters":{"type":"object","properties":{}}}}]})", err);
@@ -381,7 +434,10 @@ static void test_json_args() {
     const char* tools = R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{
         "city":{"type":"string"},"unit":{"enum":["c","f"]},"days":{"type":"integer"},
         "at":{"type":"object","properties":{"lat":{"type":"number"},"lon":{"type":"number"}},"required":["lat","lon"]}},
-        "required":["city","unit"]}}},{"name":"ping"}])";
+        "required":["city","unit"]}}},{"name":"ping"},
+        {"name":"shut","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}},
+        {"name":"strict","strict":true,"parameters":{"type":"object","properties":{"a":{"type":"integer"}}}},
+        {"name":"typed","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"boolean"}}}])";
     ToolGrammarOptions opt;
     opt.multiple_calls = true;
     const std::string gbnf = tool_call_gbnf(tools, opt, err);
@@ -398,7 +454,15 @@ static void test_json_args() {
     CHECK(!ok(g, w + R"({"city":"Rome"})"));                                              // a required key missing
     CHECK(!pre(g, w + R"({"city":"Rome","unit":"k")"));                                   // outside the enum
     CHECK(!pre(g, w + R"({"city":"Rome","city")"));                                       // a required key twice
-    CHECK(!pre(g, w + R"({"town")"));                                                     // an undeclared key
+    CHECK(ok(g, w + R"({"town":"x","city":"Rome","unit":"c","more":[1,{"b":null}]})"));   // undeclared keys, any value
+    CHECK(!ok(g, w + R"({"town":"x","city":"Rome"})"));                                   // they stand in for no required key
+    CHECK(!pre(g, w + R"({"days":"3")"));                                                 // a declared key keeps its type
+    CHECK(!pre(g, w + R"({"at":{"alt")"));                                                // a nested object stays as declared
+    for (const char* closed : {"shut", "strict"}) {
+        const std::string h = std::string("[TOOL_CALLS]") + closed + "[ARGS]";
+        CHECK(ok(g, h + R"({"a":1})") && ok(g, h + "{}") && !pre(g, h + R"({"b")"));
+    }
+    CHECK(ok(g, R"([TOOL_CALLS]typed[ARGS]{"b":true,"a":1})") && !pre(g, R"([TOOL_CALLS]typed[ARGS]{"b":1)"));
     CHECK(ok(g, "[TOOL_CALLS]ping[ARGS]{}"));
     CHECK(ok(g, R"([TOOL_CALLS]ping[ARGS]{"anything": [1, {"x": null}]})"));
     CHECK(ok(g, "[TOOL_CALLS]ping[ARGS]{}[TOOL_CALLS]" + w.substr(12) + R"({"city":"a","unit":"c"})"));   // two calls
@@ -825,6 +889,7 @@ int main() {
     test_tools();
     test_text_unions();
     test_union_parameters();
+    test_open_parameters();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
