@@ -23,7 +23,7 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++failures;
 }
-// ids 1-9 spell bytes; 3 is "ab", what the tokenizer makes of a+b; 10 and 11 open a prompt; 12 is a picture's id, no bytes
+// ids 1-9 spell bytes; 3 is "ab", what the tokenizer makes of a+b; 10 and 11 open a prompt; 12 is a picture's or a marker's id, no bytes
 const std::map<int32_t, std::string> kBytes = {{1, "a"}, {2, "b"}, {3, "ab"}, {4, "<end>"}, {5, "\n"}, {6, "c"}, {7, "\n\n"},
                                                {10, "<sys>"}, {11, "hi"}};
 std::string_view bytes(int32_t id) {
@@ -88,13 +88,34 @@ int main() {
     check(meet({10, 11, 3, 4}, {10, 11, 1, 2}, false).held == 0, "without a tokenizer table only a prefix meets");
     check(meet({10, 11, 3, 4}, {10, 11, 1, 12}).held == 0, "an id without bytes (a picture's): the prompt is as it is");
     check(meet({10, 11, 12, 4}, {10, 11, 1, 2}).held == 0, "a prompt id without bytes: the prompt is as it is");
-    {   // a reply of 1<<17 + 1 pieces is another conversation, not a reply sent back
+    {   // an earlier turn's reply in the model's pieces, then a turn marker (no bytes) and a later turn
+        const Ids held = {10, 11, 1, 2, 12, 6}, prompt = {10, 11, 3, 12, 6, 4};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "an earlier respelled reply stays respelled past turn markers");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 12, 6, 4}), "the held ids, then the prompt from the boundary");
+        check(meet({10, 11, 3, 13, 6, 4}, held).held == 0, "another id without bytes does not stand for the marker");
+        check(meet({10, 11, 3, 12}, {10, 11, 1, 2, 12}).held == 0, "a marker that ends both leaves the prompt no token to read");
+        check(meet({10, 11, 1, 12, 2, 4}, {10, 11, 3, 6}).held == 0, "a marker inside a held token's bytes: the prompt is as it is");
+        check(meet({10, 11, 3, 6, 4}, {10, 11, 1, 12, 2, 6}).held == 0, "a held marker inside a prompt token's bytes: as it is");
+    }
+    {   // two respelled replies with turns between them
+        const Ids held = {10, 11, 1, 2, 12, 6, 13, 5, 5}, prompt = {10, 11, 3, 12, 6, 13, 7, 4};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 9 && m.resume == 7 && m.respelled(), "every respelled reply of the conversation is met");
+    }
+    {   // the span is as long as the conversation
         Ids held = {10, 11}, prompt = {10, 11};
-        for (int i = 0; i < (1 << 17) + 1; ++i) held.push_back(5);
-        for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(5);
-        prompt[2] = 3;
+        for (int i = 0; i < (1 << 17) + 1; ++i) {
+            held.insert(held.end(), {1, 2});
+            prompt.push_back(3);
+        }
         prompt.push_back(4);
-        check(meet(prompt, held).held == 0, "more than a reply's worth past the shared start: as it is");
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == (int64_t) held.size() && m.resume == (int64_t) prompt.size() - 1, "the same bytes in other pieces meet at any length");
+        held.back() = 6;
+        check(meet(prompt, held).held == 0, "another byte at the end of a long span is another conversation");
     }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
