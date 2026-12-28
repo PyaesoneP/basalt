@@ -321,6 +321,21 @@ static void test_open_parameters() {
     auto u_open = uni(""), u_closed = uni(R"(,"additionalProperties":false)");
     CHECK(u_open && call_ok(u_open, head + par("id", "x") + par("extra", "1") + tail));
     CHECK(u_closed && call_ok(u_closed, head + par("id", "x") + tail) && !pre(u_closed, head + par("id", "x") + "<parameter=e"));
+    // a variant without properties counts: open it takes any parameter, closed it takes none
+    auto any_of = [&](const std::string& variants) { return tool(R"({"type":"object","anyOf":[)" + variants + "]}"); };
+    const std::string x = R"({"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":false})";
+    const std::string empty = R"({"type":"object","additionalProperties":false})";
+    for (const char* any : {R"({"type":"object"})", R"({"type":["object","null"]})", "{}", "true", R"({"$ref":"#/$defs/gone"})"}) {
+        auto g = any_of(any + ("," + x));
+        CHECK(g && call_ok(g, head + tail) && call_ok(g, head + par("x", "3") + par("other", "a b") + tail));
+        CHECK(g && !pre(g, head + par("x", "three")));
+    }
+    for (const std::string& none : {empty, std::string(R"({"type":"null"})"), std::string("false")}) {
+        auto g = any_of(none + "," + x);
+        CHECK(g && call_ok(g, head + tail) && call_ok(g, head + par("x", "3") + tail) && !pre(g, head + "<parameter=o"));
+    }
+    auto no_params = any_of(empty + "," + empty);
+    CHECK(no_params && call_ok(no_params, head + tail) && !pre(no_params, head + "<parameter="));
 }
 
 static void test_request() {
@@ -437,7 +452,11 @@ static void test_json_args() {
         "required":["city","unit"]}}},{"name":"ping"},
         {"name":"shut","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}},
         {"name":"strict","strict":true,"parameters":{"type":"object","properties":{"a":{"type":"integer"}}}},
-        {"name":"typed","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"boolean"}}}])";
+        {"name":"typed","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"boolean"}}},
+        {"name":"either","parameters":{"type":"object","anyOf":[{"type":"object"},
+            {"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}]}},
+        {"name":"none","parameters":{"type":"object","anyOf":[{"type":"object","additionalProperties":false},
+            {"type":"object","additionalProperties":false}]}}])";
     ToolGrammarOptions opt;
     opt.multiple_calls = true;
     const std::string gbnf = tool_call_gbnf(tools, opt, err);
@@ -463,6 +482,8 @@ static void test_json_args() {
         CHECK(ok(g, h + R"({"a":1})") && ok(g, h + "{}") && !pre(g, h + R"({"b")"));
     }
     CHECK(ok(g, R"([TOOL_CALLS]typed[ARGS]{"b":true,"a":1})") && !pre(g, R"([TOOL_CALLS]typed[ARGS]{"b":1)"));
+    CHECK(ok(g, R"([TOOL_CALLS]either[ARGS]{"b":"x","a":1})") && !pre(g, R"([TOOL_CALLS]either[ARGS]{"a":"x")"));
+    CHECK(ok(g, "[TOOL_CALLS]none[ARGS]{}") && !pre(g, R"([TOOL_CALLS]none[ARGS]{"a)"));
     CHECK(ok(g, "[TOOL_CALLS]ping[ARGS]{}"));
     CHECK(ok(g, R"([TOOL_CALLS]ping[ARGS]{"anything": [1, {"x": null}]})"));
     CHECK(ok(g, "[TOOL_CALLS]ping[ARGS]{}[TOOL_CALLS]" + w.substr(12) + R"({"city":"a","unit":"c"})"));   // two calls

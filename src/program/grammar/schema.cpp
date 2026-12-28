@@ -80,11 +80,11 @@ std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err
 
 namespace {
 
-// True when the schema is a type that is raw text in a parameter: "string", or a type list naming "string".
-bool is_text_type(const JsonValue& t) {
-    if (t.is(Type::String)) return t.s == "string";
+// True when a schema's `type` is `name` or a list naming it.
+bool names_type(const JsonValue& t, const char* name) {
+    if (t.is(Type::String)) return t.s == name;
     return t.is(Type::Array) && std::any_of(t.items.begin(), t.items.end(),
-                                            [](const JsonValue& v) { return v.is(Type::String) && v.s == "string"; });
+                                            [&](const JsonValue& v) { return v.is(Type::String) && v.s == name; });
 }
 
 // One branch of an anyOf/oneOf/allOf: a plain string (type "string" or a list of string and null, no enum/const/
@@ -170,10 +170,17 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag) {
     return "free-text-0";
 }
 
-// The object variants of a oneOf/anyOf union, nested unions flattened.
+// The object variants of a oneOf/anyOf union, nested unions flattened. One without properties is a variant too: it
+// takes any property unless it is closed. `true` and a missing target are the empty schema.
 void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<const JsonValue*>& out, int depth) {
+    static const JsonValue any = [] {
+        JsonValue v;
+        v.type = Type::Object;
+        return v;
+    }();
     s = deref(root, s);
-    if (!s || !s->is(Type::Object) || depth > 8) return;
+    if (!s || s->is_true()) s = &any;
+    if (!s->is(Type::Object) || depth > 8) return;
     bool is_union = false;
     for (const char* k : {"oneOf", "anyOf"}) {
         if (const JsonValue* u = s->get(k); u && u->is(Type::Array)) {
@@ -181,8 +188,8 @@ void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<con
             for (const JsonValue& alt : u->items) collect_variants(root, &alt, out, depth + 1);
         }
     }
-    const JsonValue* p = s->get("properties");
-    if (!is_union && p && p->is(Type::Object)) out.push_back(s);
+    const JsonValue* t = s->get("type");
+    if (!is_union && (!t || names_type(*t, "object"))) out.push_back(s);
 }
 
 bool string_enum(const JsonValue& s) {
@@ -241,13 +248,15 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     props.type = Type::Object;
     std::map<std::string, size_t> required_by;   // property -> number of variants that require it
     for (const JsonValue* v : variants) {
-        for (const auto& m : v->get("properties")->members) {
-            const JsonValue* r = deref(params, &m.second);
-            JsonValue value;
-            if (r) value = *r;
-            else value.type = Type::Object;
-            const JsonValue* cur = props.get(m.first);
-            props.set(m.first, cur ? merge_property(*cur, value) : value);
+        if (const JsonValue* own = v->get("properties"); own && own->is(Type::Object)) {
+            for (const auto& m : own->members) {
+                const JsonValue* r = deref(params, &m.second);
+                JsonValue value;
+                if (r) value = *r;
+                else value.type = Type::Object;
+                const JsonValue* cur = props.get(m.first);
+                props.set(m.first, cur ? merge_property(*cur, value) : value);
+            }
         }
         if (const JsonValue* req = v->get("required"); req && req->is(Type::Array)) {
             for (const JsonValue& n : req->items)
@@ -403,7 +412,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
-                } else if (ty && is_text_type(*ty)) {
+                } else if (ty && names_type(*ty, "string")) {
                     raw = true;
                 } else if (text_union(ps, params)) {
                     raw = true;
