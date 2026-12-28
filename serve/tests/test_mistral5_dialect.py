@@ -1,12 +1,18 @@
 """The Mistral 5 dialect: prompts as mistral_common's v15 instruct tokenizer writes them (each expected string below was
 checked against mistral_common 1.13.1), and the incremental parser of reasoning, content and calls."""
+import sys
 import threading
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import tokenizer as ST  # noqa: E402
 
 from serve import frontend
 from serve.engine.mock import MockEngine
 from serve.models import dialect_for
-from serve.models.mistral5 import CALL, EOS, IMAGE, MARKS, Mistral5, Mistral5Parser, Mistral5Template
+from serve.models.mistral5 import (ARGS, CALL, EOS, IMAGE, MARKS, THINK, THINK_END, Mistral5, Mistral5Parser,
+                                   Mistral5Template)
 from serve.service import Service
 from serve.util.text import ByteTokenizer, Detokenizer
 
@@ -160,6 +166,20 @@ class ReplyTests(unittest.TestCase):
         tok = ByteTokenizer()
         with self.assertRaisesRegex(ValueError, "no control token"):
             Service(MockEngine(tok, "ok"), tok, Mistral5Template(), dialect=Mistral5())
+
+    def test_a_marker_that_is_no_control_token_is_refused(self):
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + [EOS, *MARKS]
+
+        def marks(types):       # 1 ordinary, 3 control, 4 added
+            tok = ST.Tokenizer(tokens, [], [1] * 256 + [3] + [types.get(t, 3) for t in MARKS], pre="mistral5")
+            return Service(MockEngine(tok, "ok"), tok, Mistral5Template(), dialect=Mistral5()).marks
+
+        want = {257 + k: mark for k, mark in enumerate(MARKS.values())}
+        for types in ({}, {THINK: 4, THINK_END: 4}):         # the release has the thinking tags as added tokens
+            self.assertEqual(marks(types), want)
+        for text, kind in ((CALL, 4), (ARGS, 4), (CALL, 1), (ARGS, 1), (THINK, 1), (THINK_END, 1)):
+            with self.subTest(text=text, kind=kind), self.assertRaisesRegex(ValueError, "no control token"):
+                marks({text: kind})
 
     def test_a_mark_ends_a_split_character(self):
         class Bytes(Tokenizer):

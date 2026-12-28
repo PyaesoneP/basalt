@@ -15,6 +15,7 @@ class Dialect:
     # the control tokens the parser knows by id: each one's text and the mark it reaches the parser as, a character no
     # decoded text holds, so the same text written in ordinary tokens stays text
     marks: dict[str, str] = {}
+    added_marks: tuple[str, ...] = ()       # the marks that may be added tokens instead, as in the engine (thinking tags)
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)

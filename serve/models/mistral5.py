@@ -402,6 +402,7 @@ class Mistral5(Dialect):
     reasoning_close = THINK_END
     reasoning_ban = THINK
     marks = MARKS
+    added_marks = (THINK, THINK_END)
     call_newlines = 0
     image_pad = IMAGE
     image_start = ""                  # every [IMG] the template writes is a picture: the server expands it to its rows
