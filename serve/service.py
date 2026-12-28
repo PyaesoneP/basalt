@@ -104,7 +104,8 @@ class Service:
                  more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
-        self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
+        controls = control_literals(tokenizer)
+        self.literals = self.dialect.literal_tags(controls)   # control texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -174,6 +175,12 @@ class Service:
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
+        self.marks: dict[int, str] = {}                  # the dialect's marks by token id
+        special = getattr(tokenizer, "special_tokens", ())   # added tokens too
+        for text, mark in self.dialect.marks.items():
+            if text not in controls and not (text in self.dialect.added_marks and text in special):
+                raise ValueError(f"the tokenizer has no control token {text}, which this model's replies are read by")
+            self.marks[tokenizer.encode(text, parse_special=True)[0]] = mark
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -1436,7 +1443,7 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
         answered = False                               # any content or tool event emitted
@@ -1448,7 +1455,7 @@ class Service:
         forced_now = bool(force and not thinking)
         opening_text = force if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
-            opening, force = parser.feed(opening_text), None
+            opening, force = parser.feed("".join(map(detok.push, self.tok.encode(opening_text, parse_special=True)))), None
         tail = ""                                       # the last characters written (the newlines before a call)
         reused0 = None                                  # reused prefix of the request's first engine run
         prompt_ms0 = None                               # the first engine run's prompt read time

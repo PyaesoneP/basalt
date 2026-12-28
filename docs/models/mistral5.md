@@ -31,7 +31,8 @@ release alone ([model file](../model-file.md#mistral-5-pack)).
 Reasoning effort is `low`, `high` or `max`, in the release's instruct format (`none` runs as `low`, `medium` as
 `high`); tools use `[TOOL_CALLS]NAME[ARGS]{...}`. Prompts render as the release's v15 instruct tokenizer writes them:
 consecutive user or assistant messages join into one turn, a JSON response format's schema goes into the model
-settings, and control-token text inside a message stays text. Pictures go in user turns and tool results; one in an
+settings, and control-token text inside a message stays text. In a reply too, only the control tokens themselves open a call
+or end the thinking: the same text in ordinary tokens, such as a quoted example of a call, is part of the answer. Pictures go in user turns and tool results; one in an
 assistant turn is refused, as the release refuses it.
 
 ### Long contexts

@@ -12,6 +12,7 @@
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/vision/mrope_positions.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/serve/shared_names.hpp"
@@ -154,7 +155,7 @@ public:
 
     Session& session() { return s_; }
     Mistral5Model& model() { return m_; }
-    /// A GENI request's picture rows: the records of `path` laid on the runs of the picture token in ids[0, n).
+    /// A GENI request's picture rows: the records of `path` laid on the picture tokens in ids[0, n), in order.
     bool place_pictures(const std::string& path, const int64_t* ids, int64_t n, std::string& e);
     void clear_pictures() {
         pictures_.clear();
@@ -280,8 +281,8 @@ void M5Runtime::enc_command(const std::string& cmd) {
 bool M5Runtime::place_pictures(const std::string& path, const int64_t* ids, int64_t n, std::string& e) {
     clear_pictures();
     const int E = m_.geo().n_embd;
-    struct Rec { int64_t n, nx, ny; size_t off; };
-    std::vector<Rec> recs;
+    std::vector<basalt::vision::MediaGrid> grids;   // a record each, its rows at offs[r]
+    std::vector<size_t> offs;
     std::FILE* f = platform::open_file_utf8(path, "rb");
     if (!f) e = "cannot open " + path;
     while (f && e.empty()) {
@@ -295,33 +296,22 @@ bool M5Runtime::place_pictures(const std::string& path, const int64_t* ids, int6
         const size_t off = picture_rows_.size(), cnt = (size_t) hdr[1] * E;
         picture_rows_.resize(off + cnt);
         if (std::fread(picture_rows_.data() + off, 4, cnt, f) != cnt) e = "short embeddings file";
-        recs.push_back({hdr[1], hdr[2], hdr[3], off});
+        grids.push_back({hdr[1], hdr[2], hdr[3]});
+        offs.push_back(off);
     }
     if (f) std::fclose(f);
-    // each run of the picture token takes the next record, whole
     pictures_.assign((size_t) n, nullptr);
-    size_t r = 0;
-    for (int64_t i = 0; e.empty() && i < n;) {
-        if (ids[i] != o.image_pad_id) {
-            ++i;
-            continue;
-        }
-        int64_t len = 0;
-        while (i + len < n && ids[i + len] == o.image_pad_id) ++len;
-        if (r >= recs.size() || recs[r].n != len) {
-            e = "the prompt's picture " + std::to_string(r + 1) + " has " + std::to_string(len) + " tokens, its record " +
-                (r < recs.size() ? std::to_string(recs[r].n) : std::string("none"));
-            break;
-        }
-        const int64_t grid[4] = {ids[i], recs[r].n, recs[r].nx, recs[r].ny};
+    std::vector<int64_t> starts;
+    if (e.empty()) e = basalt::vision::media_runs(ids, n, {o.image_pad_id}, grids, starts);
+    for (size_t r = 0; e.empty() && r < grids.size(); ++r) {
+        const basalt::vision::MediaGrid& m = grids[r];
+        const float* rows = picture_rows_.data() + offs[r];
+        const int64_t grid[4] = {o.image_pad_id, m.rows, m.nx, m.ny};
         uint64_t h = fnv1a(grid, sizeof grid);
-        h = fnv1a(picture_rows_.data() + recs[r].off, (size_t) recs[r].n * E * 4, h);
-        req_imgs.push_back({i, h});
-        for (int64_t j = 0; j < len; ++j) pictures_[(size_t) (i + j)] = picture_rows_.data() + recs[r].off + (size_t) j * E;
-        i += len;
-        ++r;
+        h = fnv1a(rows, (size_t) m.rows * E * 4, h);
+        req_imgs.push_back({starts[r], h});
+        for (int64_t j = 0; j < m.rows; ++j) pictures_[(size_t) (starts[r] + j)] = rows + (size_t) j * E;
     }
-    if (e.empty() && r != recs.size()) e = "the embeddings file holds more pictures than the prompt";
     if (!e.empty()) {
         clear_pictures();
         return false;

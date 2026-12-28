@@ -126,6 +126,34 @@ int main() {
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
         CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][12]));
     }
+    CHECK(pv.call_trigger == -1);   // the opener is an added token here: its text is the trigger
+    {   // an opener that is a control token starts a call by its id: its text in ordinary tokens is the answer's
+        const ToolForm saved = tool_form();
+        ToolForm f;
+        f.call_open = f.trigger = "[CALLS]";
+        f.fn_mid = "[ARGS]";
+        f.json_args = true;
+        set_tool_form(f);
+        // ids: 0 [CALLS] 1 [ARGS] 2 "[" 3 "CALLS" 4 "]" 5 f 6 {} 7 </s> 8 hello
+        PackVocab cv;
+        CHECK(vocab_from_pack(R"({"[CALLS]": 0, "[ARGS]": 1, "[": 2, "CALLS": 3, "]": 4, "f": 5, "{}": 6, "</s>": 7, "hello": 8})",
+                              "[3, 3, 1, 1, 1, 1, 1, 3, 1]", 9, {7}, cv, err));
+        CHECK(cv.call_trigger == 0 && cv.vocab->bytes(0) == "[CALLS]" && cv.vocab->bytes(1) == "[ARGS]");
+        const std::string req = R"({"kind":"tools","tools":[{"name":"f"}],"tool_choice":"auto"})";
+        Guard g(cv);
+        CHECK(g.begin(req, nullptr, 0, err) && g.on());
+        const int32_t quoted[] = {8, 2, 3, 4, 8, 1, 8};
+        CHECK(g.scan(quoted, 7, 0) == -1);
+        const int32_t call[] = {0, 5, 1, 6};
+        CHECK(g.scan(call, 4, 0) == -1);
+        const int32_t bad[] = {0, 8};      // after the opener the layout is enforced again
+        CHECK(g.scan(bad, 2, 0) == 1);
+        Guard h(cv);
+        CHECK(h.begin(req, nullptr, 0, err));
+        const int32_t done[] = {2, 3, 4, 7};
+        CHECK(h.scan(done, 4, 0) == -1);   // a reply that ends on the quoted text
+        set_tool_form(saved);
+    }
     {   // a model that opens its own thinking: <think> may be the reply's first token, then free text until </think>
         ReplyForm rf = reply_form();
         const ReplyForm saved = rf;

@@ -1,8 +1,11 @@
 // tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp - qsa_dec_kv_post / qsa_dec_q_post against the separate kernels the verify
-// window ran, including rotated Q4_0 or NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
-// 1..8 rows at every block phase, then measures the separate and fused stages.
-//   qsa_dec_fused_parity [iters] [split] [q4] [fp4]   (fp4: NVFP4 blocks instead of Q4_0; needs q4)
+// window ran, including rotated Q4_0 or NVFP4, INT8 or FP16 appends with a host copy. Checks bitwise parity for windows
+// of 1..8 rows at every block phase (V values past fp16's range among them for INT8 and FP16, whose stored values must
+// stay finite), then measures the separate and fused stages.
+//   qsa_dec_fused_parity [iters] [split] [q4] [fp4] [fp16]   (fp4: NVFP4 blocks instead of Q4_0; needs q4. fp16: the
+//   FP16 pools of a batch window, one slot)
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -11,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 
 #include <algorithm>
@@ -55,6 +59,7 @@ struct State {
     int8_t *kq, *vq, *hkq, *hvq;
     uint8_t *k4, *v4, *hk4, *hv4;
     uint16_t *ks, *vs, *hks, *hvs;
+    uint16_t *kp, *vp, *hkp, *hvp;
     float *tail, *dead, *pooled, *snap;
     int32_t* bpos;
 };
@@ -65,8 +70,9 @@ int main(int argc, char** argv) {
     const bool split = argc > 2 && std::atoi(argv[2]) != 0;   // kv_post as its two parts
     const bool q4 = argc > 3 && std::atoi(argv[3]) != 0;
     const bool fp4 = argc > 4 && std::atoi(argv[4]) != 0;   // NVFP4 in the same 18-byte slots
-    if (fp4 && !q4) {
-        std::fprintf(stderr, "fp4 needs q4\n");
+    const bool fp16 = argc > 5 && std::atoi(argv[5]) != 0;
+    if ((fp4 && !q4) || (fp16 && q4)) {
+        std::fprintf(stderr, "fp4 needs q4, fp16 excludes it\n");
         return 2;
     }
     const k::QsaShapes s = k::qsa_real_shapes();
@@ -89,6 +95,9 @@ int main(int argc, char** argv) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             x.k4 = dalloc<uint8_t>(bytes); x.v4 = dalloc<uint8_t>(bytes);
             x.hk4 = dalloc<uint8_t>(bytes); x.hv4 = dalloc<uint8_t>(bytes);
+        } else if (fp16) {
+            x.kp = dalloc<uint16_t>(rows * HD); x.vp = dalloc<uint16_t>(rows * HD);
+            x.hkp = dalloc<uint16_t>(rows * HD); x.hvp = dalloc<uint16_t>(rows * HD);
         } else {
             x.kq = dalloc<int8_t>(rows * HD); x.vq = dalloc<int8_t>(rows * HD);
             x.hkq = dalloc<int8_t>(rows * HD); x.hvq = dalloc<int8_t>(rows * HD);
@@ -114,6 +123,20 @@ int main(int argc, char** argv) {
         up(d, h);
     };
     rnd(knorm, HD, 0.2f, 1.f); rnd(iknorm, ID, 0.2f, 1.f); rnd(qnorm, HD, 0.2f, 1.f); rnd(iqnorm, ID, 0.2f, 1.f);
+    // the FP16 pools' window: every row in slot 0, segs[n - 1] the one segment of n rows
+    k::QsaSegSlot* d_slot = dalloc<k::QsaSegSlot>(1);
+    k::QsaSeg *d_rows = dalloc<k::QsaSeg>(MT), *d_segs = dalloc<k::QsaSeg>(MT);
+    if (fp16) {
+        const State& x = st[1];
+        k::QsaSegSlot sl;
+        sl.k_pool = x.kp; sl.v_pool = x.vp; sl.host.k_pool = x.hkp; sl.host.v_pool = x.hvp; sl.page_table = d_table;
+        sl.tail = x.tail; sl.dead = x.dead; sl.pooled = x.pooled; sl.tail_snap = x.snap; sl.block_pos = x.bpos;
+        sl.max_cells = max_cells;
+        up(d_slot, std::vector<k::QsaSegSlot>{sl});
+        std::vector<k::QsaSeg> segs(MT);
+        for (int n = 1; n <= MT; ++n) segs[(size_t) n - 1].len = n;
+        up(d_segs, segs);
+    }
     cudaStream_t cs;
     ck(cudaStreamCreate(&cs), "stream");
     std::vector<float> k_before_rotation, q_before_rotation;
@@ -125,6 +148,7 @@ int main(int argc, char** argv) {
         const int32_t* pos_i = pos + MT * (NH + NKV);
         k::KvHostPools hp;
         if (q4) { hp.k_q4 = x.hk4; hp.v_q4 = x.hv4; }
+        else if (fp16) { hp.k_pool = x.hkp; hp.v_pool = x.hvp; }
         else { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
         if (which == 0) {
             k::native_qsa_rms_norm_weighted(kc, knorm, kc, HD, n * NKV, 1e-6f, cs);
@@ -140,6 +164,10 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
                                          vrot + t * NKV * HD, s, cs, &hp, fp4);
+            } else if (fp16) {
+                for (int t = 0; t < n; ++t)
+                    k::kv_append_step(x.kp, x.vp, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
+                                      vcur + t * NKV * HD, s, cs, &hp);
             } else {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
@@ -169,12 +197,16 @@ int main(int argc, char** argv) {
             a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
+            const auto post = [&] {
+                if (fp16) k::qsa_dec_kv_post_seg(a, {d_slot, d_rows, d_segs + n - 1, n, 1}, n, s, sc, false, cs);
+                else k::qsa_dec_kv_post(a, n, s, sc, cs);
+            };
             if (split) {   // the indexer part, then the K/V part
                 a.part = 2;
-                k::qsa_dec_kv_post(a, n, s, sc, cs);
+                post();
                 a.part = 1;
             }
-            k::qsa_dec_kv_post(a, n, s, sc, cs);
+            post();
             k::QsaDecQPost b;
             b.q_full = qfull; b.qcur = qcur[1]; b.pos_q = pos_q; b.q_norm = qnorm; b.q_idx = qidx[1]; b.pos_i = pos_i;
             b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4;
@@ -200,6 +232,11 @@ int main(int argc, char** argv) {
             up(pos, hp);
             rnd(kcur0, (size_t) n * NKV * HD, 1.5f);
             rnd(vcur, (size_t) n * NKV * HD, (rep % 5 == 0) ? 1e-3f : 1.0f);
+            if (!q4 && rep % 4 == 1) {   // past fp16's range, and past an fp16 scale's
+                const float big[] = {1e5f, -8.4e6f, 1e8f, -3e38f};
+                for (int i = 0; i < 4 && i < n * NKV; ++i)
+                    ck(cudaMemcpy(vcur + (size_t) i * HD + 70 * i, big + i, sizeof(float), cudaMemcpyHostToDevice), "big");
+            }
             rnd(raw, (size_t) n * ID, 2.0f);
             rnd(qfull, (size_t) n * NH * 2 * HD, 1.2f);
             rnd(qidx0, (size_t) n * IQ * ID, 1.2f);
@@ -257,6 +294,11 @@ int main(int argc, char** argv) {
             compare_pool("packed V", st[0].v4, st[1].v4, bytes);
             compare_pool("host packed K", st[0].hk4, st[1].hk4, bytes);
             compare_pool("host packed V", st[0].hv4, st[1].hv4, bytes);
+        } else if (fp16) {
+            compare_pool("k values", st[0].kp, st[1].kp, rows * HD);
+            compare_pool("v values", st[0].vp, st[1].vp, rows * HD);
+            compare_pool("host k values", st[0].hkp, st[1].hkp, rows * HD);
+            compare_pool("host v values", st[0].hvp, st[1].hvp, rows * HD);
         } else {
             compare_pool("k codes", st[0].kq, st[1].kq, rows * HD);
             compare_pool("v codes", st[0].vq, st[1].vq, rows * HD);
@@ -266,6 +308,12 @@ int main(int argc, char** argv) {
             compare_pool("v scales", st[0].vs, st[1].vs, rows * HD / 64);
             compare_pool("host k scales", st[0].hks, st[1].hks, rows * HD / 64);
             compare_pool("host v scales", st[0].hvs, st[1].hvs, rows * HD / 64);
+        }
+        if (!q4) {
+            size_t inf = 0;
+            for (const uint16_t* pool : {fp16 ? st[1].vp : st[1].vs, fp16 ? st[1].hvp : st[1].hvs})
+                for (uint16_t b : down(pool, fp16 ? rows * HD : rows * HD / 64)) inf += !std::isfinite(k::f32_from_f16(b));
+            cmp(fp16 ? "V values that are not finite" : "V scales that are not finite", inf);
         }
         auto af = down(st[0].pooled, (size_t) (max_cells / 4 + 2) * ID), bf = down(st[1].pooled, (size_t) (max_cells / 4 + 2) * ID);
         cmp("pooled", ndiff(af.data(), bf.data(), af.size()));
@@ -285,7 +333,7 @@ int main(int argc, char** argv) {
         cmp("q_idx (last window)", ndiff(af.data(), bf.data(), af.size()));
     }
     if (bad) ++g_fail;
-    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0"), windows, (long long) p,
+    std::printf("%s: %d windows, %lld cells: %s\n", fp16 ? "fp16" : !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0"), windows, (long long) p,
                 bad ? "FAIL" : "bitwise");
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
@@ -305,6 +353,7 @@ int main(int argc, char** argv) {
         // Main input/output rows and both packed pools. Ignore indexer metadata and cached norm weights.
         const size_t row_bytes = NKV * HD * 4 * 3 + ID * 4 + NH * HD * 4 * 2 + IQ * ID * 4 * 2;
         const size_t pool_bytes = q4 ? 4 * NKV * k::kv_q4_bytes_per_head(HD)
+                               : fp16 ? 4 * NKV * HD * sizeof(uint16_t)
                                      : 4 * NKV * (HD + HD / k::KV_Q8_GROUP * sizeof(uint16_t));
         const double bytes = (double) n * (row_bytes + pool_bytes);
         std::printf("n %d: separate kernels %7.2f us | fused %6.2f us (%.1f GB/s) | %.2fx\n", n, 1e3 * ms[0] / iters,

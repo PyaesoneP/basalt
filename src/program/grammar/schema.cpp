@@ -80,11 +80,11 @@ std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err
 
 namespace {
 
-// True when the schema is a type that is raw text in a parameter: "string", or a type list naming "string".
-bool is_text_type(const JsonValue& t) {
-    if (t.is(Type::String)) return t.s == "string";
+// True when a schema's `type` is `name` or a list naming it.
+bool names_type(const JsonValue& t, const char* name) {
+    if (t.is(Type::String)) return t.s == name;
     return t.is(Type::Array) && std::any_of(t.items.begin(), t.items.end(),
-                                            [](const JsonValue& v) { return v.is(Type::String) && v.s == "string"; });
+                                            [&](const JsonValue& v) { return v.is(Type::String) && v.s == name; });
 }
 
 // One branch of an anyOf/oneOf/allOf: a plain string (type "string" or a list of string and null, no enum/const/
@@ -170,10 +170,17 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag) {
     return "free-text-0";
 }
 
-// The object variants of a oneOf/anyOf union, nested unions flattened.
+// The object variants of a oneOf/anyOf union, nested unions flattened. One without properties is a variant too: it
+// takes any property unless it is closed. `true` and a missing target are the empty schema.
 void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<const JsonValue*>& out, int depth) {
+    static const JsonValue any = [] {
+        JsonValue v;
+        v.type = Type::Object;
+        return v;
+    }();
     s = deref(root, s);
-    if (!s || !s->is(Type::Object) || depth > 8) return;
+    if (!s || s->is_true()) s = &any;
+    if (!s->is(Type::Object) || depth > 8) return;
     bool is_union = false;
     for (const char* k : {"oneOf", "anyOf"}) {
         if (const JsonValue* u = s->get(k); u && u->is(Type::Array)) {
@@ -181,8 +188,8 @@ void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<con
             for (const JsonValue& alt : u->items) collect_variants(root, &alt, out, depth + 1);
         }
     }
-    const JsonValue* p = s->get("properties");
-    if (!is_union && p && p->is(Type::Object)) out.push_back(s);
+    const JsonValue* t = s->get("type");
+    if (!is_union && (!t || names_type(*t, "object"))) out.push_back(s);
 }
 
 bool string_enum(const JsonValue& s) {
@@ -226,7 +233,7 @@ JsonValue merge_property(const JsonValue& cur, const JsonValue& add) {
 
 // Parameters sent as a union of objects ({"properties": {}, "oneOf": [...]}, as zod-generated tools do) become one
 // object: every property of every variant, and required only what every variant requires (the client still checks
-// the variant). False when the parameters are not such a union.
+// the variant); it takes no other property when no variant does. False when the parameters are not such a union.
 bool flatten_union(const JsonValue* params, JsonValue& out) {
     if (!params || !params->is(Type::Object)) return false;
     if (const JsonValue* p = params->get("properties"); p && p->is(Type::Object) && !p->members.empty()) return false;
@@ -241,13 +248,15 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     props.type = Type::Object;
     std::map<std::string, size_t> required_by;   // property -> number of variants that require it
     for (const JsonValue* v : variants) {
-        for (const auto& m : v->get("properties")->members) {
-            const JsonValue* r = deref(params, &m.second);
-            JsonValue value;
-            if (r) value = *r;
-            else value.type = Type::Object;
-            const JsonValue* cur = props.get(m.first);
-            props.set(m.first, cur ? merge_property(*cur, value) : value);
+        if (const JsonValue* own = v->get("properties"); own && own->is(Type::Object)) {
+            for (const auto& m : own->members) {
+                const JsonValue* r = deref(params, &m.second);
+                JsonValue value;
+                if (r) value = *r;
+                else value.type = Type::Object;
+                const JsonValue* cur = props.get(m.first);
+                props.set(m.first, cur ? merge_property(*cur, value) : value);
+            }
         }
         if (const JsonValue* req = v->get("required"); req && req->is(Type::Array)) {
             for (const JsonValue& n : req->items)
@@ -266,6 +275,15 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     out.set("type", json_string("object"));
     out.set("properties", props);
     out.set("required", required);
+    const auto closed = [](const JsonValue* v) {
+        const JsonValue* a = v->get("additionalProperties");
+        return a && a->is(Type::Bool) && !a->b;
+    };
+    if (closed(params) || std::all_of(variants.begin(), variants.end(), closed)) {
+        JsonValue no;
+        no.type = Type::Bool;
+        out.set("additionalProperties", no);
+    }
     for (const char* k : {"$defs", "definitions"})
         if (const JsonValue* d = params->get(k)) out.set(k, *d);
     return true;
@@ -328,6 +346,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         if (!params) params = tool->get("input_schema");
         JsonValue flat;
         if (flatten_union(params, flat)) params = &flat;
+        // an undeclared parameter is allowed unless the schema or a strict tool rules it out
+        const JsonValue* strict = tool->get("strict");
+        bool open = !(strict && strict->is(Type::Bool) && strict->b);
+        const JsonValue* addl = params && params->is(Type::Object) ? params->get("additionalProperties") : nullptr;
         const JsonValue* props = params && params->is(Type::Object) ? params->get("properties") : nullptr;
         std::set<std::string> required;
         if (const JsonValue* r = params && params->is(Type::Object) ? params->get("required") : nullptr) {
@@ -342,6 +364,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             std::string args;
             try {
                 SchemaDocument d = build_schema_document(*schema);
+                if (open && !addl && d.root->kind == SchemaNode::Object && !d.root->additional_properties)
+                    d.root->additional_properties = std::make_unique<SchemaNode>();
                 mark_any_order(d);
                 args = c.add_schema(fn_id + "-args", *d.root);
             } catch (const std::exception& e) {
@@ -355,9 +379,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
             continue;
         }
-        std::vector<std::string> req_items, opt_items;
+        std::vector<std::string> req_items, opt_items, declared;
         if (props && props->is(Type::Object)) {
             for (const auto& m : props->members) {
+                declared.push_back(m.first);
                 const JsonValue* ps = deref(params, &m.second);
                 JsonValue any_schema;   // `true` and a missing target are the empty schema
                 if (ps && ps->is(Type::Bool) && !ps->b) {   // `false`: no value is valid
@@ -387,7 +412,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
-                } else if (ty && is_text_type(*ty)) {
+                } else if (ty && names_type(*ty, "string")) {
                     raw = true;
                 } else if (text_union(ps, params)) {
                     raw = true;
@@ -414,6 +439,32 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 (required.count(m.first) ? req_items : opt_items)
                     .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
             }
+        }
+        if (addl && addl->is(Type::Bool)) {
+            open = addl->b;
+        } else if (addl && !addl->is(Type::Object)) {
+            err = "tools: " + nm->s + ": additionalProperties must be a boolean or a schema";
+            return "";
+        }
+        // as an optional parameter: free text, or a JSON value of the schema (the name has no type to read raw text by)
+        if (open || (addl && addl->is(Type::Object))) {
+            const bool typed = addl && addl->is(Type::Object) && !addl->members.empty();
+            std::string value;
+            if (typed) {
+                try {
+                    SchemaDocument d = build_schema_document(*addl, params);
+                    value = c.add_schema(fn_id + "-other", *d.root);
+                } catch (const std::exception& e) {
+                    err = "tools: " + nm->s + ".additionalProperties: " + e.what();
+                    return "";
+                }
+            } else {
+                if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+                value = text_rule;
+            }
+            opt_items.push_back(literal(form.param_open) + " " + c.add_other_name(fn_id + "-other-name", declared) + " " +
+                                literal(typed ? form.param_mid_value : form.param_mid_text) + " " + value + " " +
+                                literal(form.param_close));
         }
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
         // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared

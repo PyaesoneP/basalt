@@ -196,10 +196,10 @@ class Placement(Base):
                                    dialect.result_close)
 
     def test_mistral5_tool_result_image_is_expanded(self):
-        from serve.models.mistral5 import IMAGE, Mistral5, Mistral5Template
+        from serve.models.mistral5 import IMAGE, MARKS, Mistral5, Mistral5Template
 
         class Tokenizer(ByteTokenizer):
-            SPECIALS = ByteTokenizer.SPECIALS + [IMAGE]
+            SPECIALS = ByteTokenizer.SPECIALS + [IMAGE, *MARKS]
 
         d = tempfile.mkdtemp(prefix="tool-images-test-")
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)

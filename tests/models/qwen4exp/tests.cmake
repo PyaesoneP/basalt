@@ -331,7 +331,7 @@ endif()
 # INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
 basalt_test(kv_q8_parity gpu
             SOURCES tests/models/qwen4exp/kernels/kv_q8_parity.cpp
-            LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
+            LIBS model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories})
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
@@ -349,6 +349,8 @@ basalt_gpu_test(NAME qsa_dec_fused_q4_parity COMMAND qsa_dec_fused_parity 20 0 1
 basalt_gpu_test(NAME qsa_dec_fused_q4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1 1)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_parity COMMAND qsa_dec_fused_parity 20 0 0 0 1)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_split_parity COMMAND qsa_dec_fused_parity 20 1 0 0 1)
 basalt_test(qsa_seg_parity gpu
             SOURCES tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}

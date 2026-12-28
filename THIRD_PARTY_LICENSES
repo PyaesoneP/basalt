@@ -88,7 +88,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-stb_image (https://github.com/nothings/stb), v2.30, in src/vision/stb_image.h
+stb_image (https://github.com/nothings/stb), v2.34 with the progressive JPEG fix of its commit f6021840, in
+src/vision/stb_image.h
 Dual-licensed by its author (MIT or public domain); used here under the MIT licence.
 ================================================================================
 

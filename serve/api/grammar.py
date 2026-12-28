@@ -7,25 +7,34 @@ from __future__ import annotations
 
 import json
 
-from serve.frontend import tool_choice_of
+from serve.frontend import _object_list, tool_choice_of
 
 REQUEST_KEY = "_grammar"        # in the request dict handed to the engine
 GPROMPT_KEY = "_gprompt"        # token count of the original prompt when generated/forced tokens follow it
 
 
-def _strict(value) -> bool:
-    """True when a tool list (any API shape, namespaces included) or a schema spec has strict: true."""
-    if isinstance(value, dict):
-        return value.get("strict") is True or _strict(value.get("function")) or _strict(value.get("tools"))
-    if isinstance(value, list):
-        return any(_strict(v) for v in value)
-    return False
+def _function(tool: dict) -> dict:
+    """The function object of a tool in the OpenAI chat shape; a tool of any other shape is its own."""
+    return tool["function"] if tool.get("type") == "function" and isinstance(tool.get("function"), dict) else tool
 
 
-def _as_function(tool: dict) -> dict:
-    """A tool in the OpenAI function-object shape."""
-    return tool if tool.get("type") == "function" and isinstance(tool.get("function"), dict) \
-        else {"type": "function", "function": tool}
+def _strict_names(raw_tools, space: str = "") -> set[str]:
+    """The names, as the template has them, of a request's tools with strict: true (any API shape: on the tool or on
+    its function object; a namespace's tools are "space.name")."""
+    names = set()
+    for tool in _object_list(raw_tools, "tools"):
+        fn = _function(tool)
+        if tool.get("type") == "namespace":
+            names |= _strict_names(tool.get("tools"), tool["name"] + ".")
+        elif fn.get("name") and (tool.get("strict") is True or fn.get("strict") is True):
+            names.add(space + fn["name"])
+    return names
+
+
+def _as_function(tool: dict, strict: set[str]) -> dict:
+    """A tool in the OpenAI function-object shape, strict: true on the function when its name is in `strict`."""
+    fn = _function(tool)
+    return {"type": "function", "function": {**fn, "strict": True} if fn.get("name") in strict else fn}
 
 
 def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) -> dict | None:
@@ -43,11 +52,12 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
         answer = {"kind": "json_object"}
     if not tools:
         return answer
-    calls = [_as_function(t) for t in tools]
+    strict = _strict_names(raw_tools)
+    calls = [_as_function(t, strict) for t in tools]
     kind_tc, forced_name = tool_choice_of(tool_choice)
     if answer and kind_tc == "auto":
         return dict(answer, tools=calls)
-    if enabled or _strict(raw_tools):
+    if enabled or strict:
         tc = "auto" if tool_choice is None else tool_choice
         if kind_tc == "named" and isinstance(tool_choice, dict) and tool_choice.get("namespace"):
             tc = {"type": "function", "function": {"name": forced_name}}

@@ -115,22 +115,37 @@ class GrammarOff(Fixture, unittest.TestCase):
         g = self.chat(tools=[STRICT_TOOL], tool_choice="required")
         self.assertEqual(g, {"kind": "tools", "tools": [STRICT_TOOL], "tool_choice": "required"})
 
+    def strict_of(self, g):
+        """{tool name: the strict the engine reads, on the function object} of a tools grammar."""
+        return {t["function"]["name"]: t["function"].get("strict") for t in g["tools"]}
+
+    def test_strict_beside_the_function_object(self):
+        plain = {"type": "function", "function": {**FN, "name": "plain"}}
+        tools = [{**TOOL, "strict": True}, plain]
+        for sent in (tools, json.dumps(tools)):         # a tool list may come as JSON text
+            g = self.chat(tools=sent)
+            self.assertEqual(self.strict_of(g), {"get_weather": True, "plain": None})
+        g = self.chat(tools=tools, response_format=self.json_schema(strict=True))
+        self.assertEqual(self.strict_of(g), {"get_weather": True, "plain": None})
+
     def test_anthropic_strict_tool(self):
         g = self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
-                                       "tools": [{"name": "get_weather", "strict": True,
-                                                  "input_schema": FN["parameters"]}]})
+                                       "tools": [{"name": "get_weather", "strict": True, "input_schema": FN["parameters"]},
+                                                 {"name": "plain", "input_schema": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+        self.assertEqual(self.strict_of(g), {"get_weather": True, "plain": None})
 
     def test_anthropic_tools_without_strict(self):
         self.assertIsNone(self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
                                                      "tools": [{"name": "t", "input_schema": {"type": "object"}}]}))
 
     def test_responses_strict_tool(self):
-        g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [{"type": "function", "name": "get_weather", "strict": True,
-                                                                   "parameters": FN["parameters"]}]})
+        tool = {"type": "function", "name": "get_weather", "parameters": FN["parameters"]}
+        g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [
+            {**tool, "strict": True}, {**tool, "name": "plain"}, {"type": "web_search", "strict": True},
+            {"type": "namespace", "name": "home", "tools": [{**tool, "strict": True}, {**tool, "name": "plain"}]}]})
         self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+        self.assertEqual(self.strict_of(g), {"get_weather": True, "plain": None, "home.get_weather": True, "home.plain": None})
 
     def test_strict_json_format_with_plain_tools(self):
         g = self.chat(tools=[TOOL], response_format=self.json_schema(strict=True))

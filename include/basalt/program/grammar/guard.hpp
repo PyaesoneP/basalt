@@ -25,6 +25,7 @@ struct PackVocab {
     int32_t think_open = -1;    ///< the token that opens a thinking block, or -1
     int32_t think_close = -1;   ///< the token that closes it, or -1
     bool reply_opens_think = false;   ///< the model may write think_open as its reply's first token (reply_form())
+    int32_t call_trigger = -1;  ///< the control token whose text is tool_form()'s trigger, or -1: only that token starts a call
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is

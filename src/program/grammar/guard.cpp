@@ -72,7 +72,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
     }
     std::vector<std::string> bytes(n_vocab);
-    out.think_open = out.think_close = -1;
+    out.think_open = out.think_close = out.call_trigger = -1;
     out.reply_opens_think = reply_form().reply_opens_think;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
@@ -96,6 +96,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 // Control tokens referenced by the active tool form keep their literal text so tool grammars and
                 // triggers can match them; turn-ending control tokens stay non-text.
                 if (!is_end_id[(size_t) id] && in_tool_form(tform, key)) b = key;
+                if (!b.empty() && key == tform.trigger) out.call_trigger = (int32_t) id;
                 continue;
             }
             if (ty == 4) {
@@ -122,6 +123,7 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
     if (!rg.grammar) return true;
+    if (rg.triggers.lazy() && pv_.call_trigger >= 0) rg.triggers = Triggers{{}, {pv_.call_trigger}};
     st_ = GrammarState(rg.grammar, rg.triggers);
     // generation starts inside a thinking block when the prompt's last think tag opens one
     thinking_ = false;

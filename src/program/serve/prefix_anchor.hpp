@@ -4,12 +4,12 @@
 // in other pieces than the tokenizer cuts it into (two ids where the tokenizer makes one); a client that sends the
 // reply back unchanged is tokenized canonically, so the prompt stops matching the held ids inside the reply although
 // the bytes agree. `meet_held` finds that case: the held ids past the common prefix spell exactly the bytes of the
-// prompt's next tokens and end on a prompt token boundary, so the held ids stand for those tokens.
+// prompt's next tokens and end on a prompt token boundary, so the held ids stand for those tokens. A client sends every
+// earlier reply back, so the span can run over many turns: their markers, which spell nothing, are met by id.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,33 +28,41 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
-/// The held ids past the common prefix that may be respelled: a reply's worth.
-constexpr int64_t kRespellMax = 1 << 17;
-
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
-/// prefix meets the prompt.
+/// prefix meets the prompt. Past the common prefix both sides are read as bytes, a token of one across tokens of the
+/// other; an id without bytes meets only the same id, where both sides are at a token's start.
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
-    if (!respell || k == 0 || h - k > kRespellMax) return {};
-    std::string want;
-    for (int64_t i = k; i < h; ++i) {
-        const std::string_view b = bytes(held[i]);
-        if (b.empty()) return {};
-        want.append(b);
+    if (!respell || k == 0) return {};
+    int64_t i = k, j = k;
+    size_t hoff = 0, poff = 0;   // the bytes already met of held[i] and prompt[j]
+    while (i < h) {
+        if (j >= n) return {};
+        const std::string_view hb = bytes(held[i]), pb = bytes(prompt[j]);
+        if (hb.empty() || pb.empty()) {
+            if (hoff != 0 || poff != 0 || held[i] != prompt[j]) return {};
+            ++i;
+            ++j;
+            continue;
+        }
+        const size_t take = std::min(hb.size() - hoff, pb.size() - poff);
+        if (hb.compare(hoff, take, pb, poff, take) != 0) return {};
+        hoff += take;
+        poff += take;
+        if (hoff == hb.size()) {
+            hoff = 0;
+            ++i;
+        }
+        if (poff == pb.size()) {
+            poff = 0;
+            ++j;
+        }
     }
-    size_t got = 0;
-    int64_t j = k;
-    while (got < want.size() && j < n) {
-        const std::string_view piece = bytes(prompt[j]);
-        if (piece.empty() || piece.size() > want.size() - got || want.compare(got, piece.size(), piece) != 0) return {};
-        got += piece.size();
-        ++j;
-    }
-    if (got != want.size() || j >= n) return {};
+    if (poff != 0 || j >= n) return {};
     return {h, j, false};
 }
 
