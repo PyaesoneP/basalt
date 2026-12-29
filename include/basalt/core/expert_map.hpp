@@ -12,8 +12,8 @@
 
 namespace basalt::core {
 
-/// Where an expert lives, as the map draws it.
-enum class ExpertHome : uint8_t { Vram = 0, Peer = 1, Ram = 2, File = 3 };
+/// Where an expert lives, as the map draws it (the values are the serve protocol's).
+enum class ExpertHome : uint8_t { Vram = 0, Ram = 2, File = 3 };
 
 /// The sample's pairs (layer * n_expert + expert), `cells` of them spread evenly over `total`, or all when fewer.
 inline std::vector<int32_t> expert_map_pairs(int64_t total, int cells) {

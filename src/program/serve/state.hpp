@@ -195,9 +195,6 @@ public:
     std::vector<ConvCheckpoint> checks{};
     /// The checkpoint save in flight (see ckd_finish).  Declared after `checks`: its wait runs before their bytes are freed.
     basalt::core::CheckpointDeferral ckd{};
-    /// A model split across two cards: the second card's part of that save, on its device.
-    basalt::core::CheckpointDeferral ckd_peer{};
-    int ckd_peer_dev = -1;
     /// A checkpoint of `to` tokens already in the chain is used again (and keeps the higher `source`): true.
     bool touch_check(int64_t to, ConvCheckpoint::Source source);
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache, and past the pool
@@ -395,8 +392,8 @@ public:
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {
         int b = -1;
-        std::vector<basalt::core::ConversationCheckpoint> ck;
-        std::vector<std::vector<basalt::core::ConversationKv>> kv;
+        basalt::core::ConversationCheckpoint ck;
+        std::vector<basalt::core::ConversationKv> kv;
     };
     SlotHeld slot_held{};
     std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L);

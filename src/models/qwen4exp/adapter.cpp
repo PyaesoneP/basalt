@@ -26,17 +26,12 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    int run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
-        return run_engine(static_cast<Options&>(o), cards);
-    }
+    int run(program::CommonOptions& o) const override { return run_engine(static_cast<Options&>(o)); }
 
     int max_slots() const override { return kernels::kVerifyMaxT; }   // rows of a batch window
 
-    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
-    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
-
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
-    const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
+    const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --resident-experts"; }
     int quality_window() const override { return 0; }
 
     const char* model_name(const core::Json& kv) const override {

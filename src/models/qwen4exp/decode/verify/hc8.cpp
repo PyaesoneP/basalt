@@ -2,9 +2,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
@@ -79,7 +77,7 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPl
     const std::vector<Hc8Tensor> tensors = hc8_tensors(g);
     for (const Hc8Tensor& t : tensors) {
         const WeightRef* r = wt.find(t.name);
-        if (r == nullptr || r->data == nullptr) continue;   // not held on this device
+        if (r == nullptr || r->data == nullptr) continue;
         if (hc8_table_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols, reads) == nullptr) {
             err = "hc8: no 8-bit copy of " + t.name;
             return false;

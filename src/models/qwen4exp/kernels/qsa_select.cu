@@ -1066,7 +1066,7 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
 
 namespace {
 // This card runs block_scores_tc_kernel: TF32 MMA needs a recent card (an older one keeps the warp kernel), and the
-// kernel's shared memory is opted in per device (a layer split runs it on several).
+// kernel's shared memory is opted in per device.
 bool tc_device_ok() {
     static std::atomic<int> cc_major[64];
     int dev = 0;
@@ -1135,7 +1135,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     if (per_cta > 0xffff) return false;   // at most this many blocks can land in a single 16-bit bin
     const size_t smem = (size_t) per_cta * sizeof(uint32_t);
     const auto kern = block_topk_cluster_kernel;
-    // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not. It needs thread-block clusters (the
+    // Per device: 1 the cluster kernel runs here, 2 it does not. It needs thread-block clusters (the
     // card's) AND code built for it: a build with only older code JIT-compiles their PTX, whose
     // copy of this kernel is a trap - the function's PTX version says which. `opt`: the dynamic shared memory opted in.
     static std::atomic<int> ok[64];

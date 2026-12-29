@@ -1337,7 +1337,7 @@ void hc8_prepare(const uint16_t* w, int rows, int cols) {
     cudaGetDevice(&dev);
     if (cudaPointerGetAttributes(&pa, w) != cudaSuccess || pa.type != cudaMemoryTypeDevice || pa.device != dev) {
         cudaGetLastError();
-        return;   // another card's matrix: its reads stay bf16
+        return;   // not on this device: its reads stay bf16
     }
     Hc8Copy c;
     if (!hc8_make(w, rows, cols, c)) return;   // that read stays bf16

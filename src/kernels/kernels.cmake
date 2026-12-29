@@ -1,41 +1,5 @@
 # The shared CUDA kernels, the vendored EXL3 family, the CPU expert kernels and the extracted ggml parts.
 
-# Peer-tier compilation: the expert-window decode kernels, the peer prefill mmq/iota kernels and the
-# small utility kernels that run on the peer card additionally compile for sm_89 (Ada), so a non-Blackwell
-# card can serve as the expert tier. Must be set BEFORE the targets that compile these files are defined.
-if(PEER_ADA)
-  add_compile_definitions(BASALT_PEER_ADA=1)
-  set_source_files_properties(
-    src/prefill/moe_mmq.cu
-    src/prefill/mmq/mmq_host.cu
-    src/prefill/mmq/quantize.cu
-    src/prefill/mmq/instances/mmq_q2_0.cu
-    src/prefill/mmq/instances/mmq_iq1_s.cu
-    src/prefill/mmq/instances/mmq_iq1_m.cu
-    src/prefill/mmq/instances/mmq_iq2_xxs.cu
-    src/prefill/mmq/instances/mmq_iq2_xs.cu
-    src/prefill/mmq/instances/mmq_iq2_s.cu
-    src/prefill/mmq/instances/mmq_iq3_xxs.cu
-    src/prefill/mmq/instances/mmq_iq3_s.cu
-    src/prefill/mmq/instances/mmq_iq4_nl.cu
-    src/prefill/mmq/instances/mmq_mxfp4.cu
-    src/prefill/mmq/instances/mmq_iq4_xs.cu
-    src/prefill/mmq/instances/mmq_q8_0.cu
-    src/prefill/mmq/instances/mmq_q5_0.cu
-    src/prefill/mmq/instances/mmq_q5_1.cu
-    src/prefill/mmq/instances/mmq_q2_k.cu
-    src/prefill/mmq/instances/mmq_q3_k.cu
-    src/prefill/mmq/instances/mmq_q4_k.cu
-    src/prefill/mmq/instances/mmq_q5_k.cu
-    src/prefill/mmq/instances/mmq_q6_k.cu
-    src/kernels/cuda/iq_kernels.cu
-    src/kernels/cuda/quantize_act.cu
-    src/kernels/cuda/wait_abort.cu
-    src/kernels/cuda/sampler.cu
-    src/kernels/cuda/elementwise.cu
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
-endif()
-
 # EXL3 (exllamav3): the vendored kernel family:
 # Project Maya's EXL3 kernels (MIT, v1.1.17; see THIRD_PARTY_LICENSES), namespace- and path-adjusted only. One CUDA
 # library for the engine's facade and the tests to link, and the CPU kernels on their own so the CPU pool links them

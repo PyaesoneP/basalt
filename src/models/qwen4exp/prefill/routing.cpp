@@ -5,7 +5,6 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -71,31 +70,14 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
         ++m.cnt[(size_t) e];
     }
-    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
-    if (ppc && pre_mmq) {
-        on_peer.assign((size_t) m.g->n_expert, 0);
-        for (int32_t e = 0; e < m.g->n_expert; ++e) {
-            const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
-                !ppc->peer || !ppc->peer->has(l, e))
-                continue;
-            if (rows_peer + c > ppc->cap_rows) { continue; }
-            on_peer[(size_t) e] = 1;
-            rows_peer += c;
-        }
-        rows_local = T * K - rows_peer;
-    }
     cpu_select();
     {
         int32_t r = 0;
         for (int32_t e = 0; e < m.g->n_expert; ++e)
-            if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
+            if (on_cpu.empty() || !on_cpu[(size_t) e]) {
                 m.off[(size_t) e] = r;
                 r += m.cnt[(size_t) e];
             }
-        // the peer's rows in order_peer's order: its groups need them contiguous
-        for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)
-            if (on_peer[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty(); ++e)   // the CPU's block, last
             if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         m.off[(size_t) m.g->n_expert] = r;
@@ -117,8 +99,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // the experts, in id order: resident ones from VRAM, the others through the staging ring
     for (int32_t e = 0; e < m.g->n_expert; ++e)
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
-            (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
-    // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
+            order.push_back(e);
     return true;
 }
 

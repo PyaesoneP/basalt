@@ -88,8 +88,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     std::vector<uint8_t> gdn(z.gdn, 0xa5), history(ple ? z.ple : 0, 0xa5);
     SessionState ss;
     ss.max_cells = 96; ss.gdn_state = (float*) gdn.data();
-    // the whole-model carve, as session_init leaves a one-GPU session
-    ss.layer_hi = g.n_layers; ss.gdn_alloc = g.n_gdn_layers(); ss.qsa_alloc = g.n_qsa_layers();
+    ss.n_gdn = g.n_gdn_layers(); ss.n_qsa = g.n_qsa_layers();
     ss.ple_hist = ple ? (float*) history.data() : nullptr;
     ss.qsa_states = zero_qsa ? nullptr : layers.data();
     SavedConversation image;
@@ -111,9 +110,9 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     image.kv.reserve((size_t) g.n_qsa_layers() + 1);
     if (!zero_qsa) { image.kv.push_back(first.image(g, true)); image.kv.push_back(last.image(g, true)); }
     image.kv.push_back(draft.image(g, false));
-    check(conversation_snapshot_validate(image, ss, g, draft.st, error), "complete image validates without CUDA");
+    check(conversation_snapshot_validate(image, ss, g, &draft.st, error), "complete image validates without CUDA");
     size_t estimate = 0;
-    check(conversation_snapshot_bytes({image.live.ids,image.live.imgs,image.checkpoints,true},ss,g,draft.st,estimate,error),
+    check(conversation_snapshot_bytes({image.live.ids,image.live.imgs,image.checkpoints,true},ss,g,&draft.st,estimate,error),
           "capture estimate works without CUDA");
     check(estimate == image.bytes(), "estimate covers checkpoint/indexer/spare payloads");
     auto unchanged = [&] {
@@ -124,13 +123,11 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     };
     auto reject = [&](const std::function<void(SavedConversation&)>& mutate, const char* label) {
         auto bad = image; mutate(bad);
-        check(conversation_snapshot_restore(bad,ss,g,draft.st,error) == ConversationRestore::invalid,label);
+        check(conversation_snapshot_restore(bad,ss,g,&draft.st,error) == ConversationRestore::invalid,label);
         check(unchanged(), "invalid restore did not touch any layer or running-state buffer");
     };
     reject([](auto& s){s.kv.back().k.pop_back();}, "late draft corruption rejected before first layer write");
     reject([](auto& s){s.geometry[16] = 128;}, "different expert geometry rejected");
-    reject([](auto& s){s.live.stage_parts.emplace_back();}, "layer-split live state rejected before writes");
-    reject([](auto& s){s.checkpoints[0].stage_parts.emplace_back();}, "layer-split checkpoint rejected before writes");
     reject([](auto& s){s.kv.pop_back();}, "missing KV layer rejected");
     reject([](auto& s){s.live.state_a.pop_back();}, "bad live recurrence rejected");
     reject([](auto& s){s.checkpoints.back().state_a.pop_back();}, "bad retained checkpoint rejected");
@@ -145,25 +142,14 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         reject([](auto& s){s.live.state_d.pop_back();}, "missing indexer spare key rejected");
         reject([](auto& s){s.live.state_e.pop_back();}, "missing indexer metadata rejected");
         ss.qsa_states = nullptr;
-        check(!conversation_snapshot_validate(image,ss,g,draft.st,error), "missing QSA targets rejected");
+        check(!conversation_snapshot_validate(image,ss,g,&draft.st,error), "missing QSA targets rejected");
         ss.qsa_states = layers.data();
         reject([](auto& s){s.layer_lo = 4;}, "snapshot from another layer range rejected");
-        // The carve: a split stage owning layers [4, 8) holds GDN rows 3..5 and QSA ordinal 1 only
-        SessionState stage = ss;
-        stage.layer_lo = 4; stage.gdn_alloc = 3; stage.qsa_ord0 = 1; stage.qsa_alloc = 1;
-        ConversationStateSizes zs;
-        check(conversation_session_sizes(g,stage,zs,error) && zs.gdn == z.gdn / 6 * 3 && zs.tail == z.tail,
-              "carved session sizes cover the owned rows only");
-        check(!conversation_checkpoint_validate(image.live,stage,g,error), "whole-model checkpoint rejected by a carve");
-        ConversationCheckpoint part = image.live;
-        part.state_a.resize(zs.gdn); part.state_c.resize(zs.tail); part.state_d.resize(zs.dead);
-        part.state_e.resize(zs.block_pos);
-        check(conversation_checkpoint_validate(part,stage,g,error), "carve-sized checkpoint validates");
-        check(!conversation_snapshot_validate(image,stage,g,draft.st,error), "whole-model snapshot rejected by a carve");
-        stage.qsa_alloc = 2;
-        check(!conversation_session_sizes(g,stage,zs,error), "carve past the last QSA ordinal rejected");
-        stage.qsa_alloc = 1; stage.gdn_alloc = 7;
-        check(!conversation_session_sizes(g,stage,zs,error), "carve past the GDN rows rejected");
+        // a session of other layer counts takes neither the checkpoint nor the image
+        SessionState fewer = ss;
+        fewer.n_gdn = 3; fewer.n_qsa = 1;
+        check(!conversation_checkpoint_validate(image.live,fewer,g,error), "checkpoint of other layer counts rejected");
+        check(!conversation_snapshot_validate(image,fewer,g,&draft.st,error), "snapshot of other layer counts rejected");
     }
     auto bad_geometry = g; bad_geometry.ssm_state_size = std::numeric_limits<int64_t>::max();
     check(!conversation_state_sizes(bad_geometry,z,error), "running-state arithmetic overflow rejected");
@@ -179,23 +165,23 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         copy_calls = sync_calls = fail_copy = fail_sync = 0;
     };
     reset(); fail_sync = 1;
-    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
+    check(conversation_snapshot_restore(image,ss,g,&draft.st,error)==ConversationRestore::transfer_failed,
           "pre-transfer CUDA synchronization failure is fatal");
     check(copy_calls==0 && unchanged(), "pre-sync failure did not mutate state");
     reset(); fail_copy = 1;
-    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
+    check(conversation_snapshot_restore(image,ss,g,&draft.st,error)==ConversationRestore::transfer_failed,
           "first CUDA transfer failure is fatal");
     check(unchanged(), "first-copy failure did not mutate state");
     reset(); fail_copy = 2;
-    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
+    check(conversation_snapshot_restore(image,ss,g,&draft.st,error)==ConversationRestore::transfer_failed,
           "partial CUDA transfer failure is fatal, not an invalid-image fallback");
     check(!unchanged(), "fault fixture genuinely produced partial state");
     reset(); fail_sync = 2;
-    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
+    check(conversation_snapshot_restore(image,ss,g,&draft.st,error)==ConversationRestore::transfer_failed,
           "post-transfer CUDA synchronization failure is fatal");
     check(copy_calls>0 && !unchanged(), "post-sync failure occurred after state writes");
     reset();
-    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::restored,
+    check(conversation_snapshot_restore(image,ss,g,&draft.st,error)==ConversationRestore::restored,
           "injected host transfer backend completes a valid restore");
     auto same=[](const auto& a,const auto& b){ return std::equal(a.begin(),a.end(),b.begin(),b.end()); };
     check(same(gdn,image.live.state_a) && same(history,image.live.state_b) && ss.ple_prev[0]==8 && ss.ple_prev[1]==9,
@@ -210,13 +196,13 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     reset(); copied_bytes = 0;
     const ConversationView view{image.live.ids,image.live.imgs,image.checkpoints,true};
     SavedConversation full,incremental;
-    check(conversation_snapshot_save(full,view,ss,g,draft.st,error), "full capture through host transfer backend");
+    check(conversation_snapshot_save(full,view,ss,g,&draft.st,error), "full capture through host transfer backend");
     const size_t full_copies = copied_bytes;
-    ConversationKvReuse reuse{full.kv,9,9,{}};
+    ConversationKvReuse reuse{full.kv,9,9};
     size_t peak = 0, reused = 0;
-    check(conversation_snapshot_capture_bytes(reuse,view,ss,g,draft.st,peak,error), "incremental capture admission without transfers");
+    check(conversation_snapshot_capture_bytes(reuse,view,ss,g,&draft.st,peak,error), "incremental capture admission without transfers");
     copied_bytes = 0;
-    const bool saved_incrementally = conversation_snapshot_save(incremental,view,ss,g,draft.st,error,std::move(reuse),&reused);
+    const bool saved_incrementally = conversation_snapshot_save(incremental,view,ss,g,&draft.st,error,std::move(reuse),&reused);
     if (!saved_incrementally) std::fprintf(stderr,"capture error: %s\n",error.c_str());
     check(saved_incrementally, "incremental capture through host backend");
     check(reused > 0 && copied_bytes + reused == full_copies, "reused byte count measures transfers actually omitted");
@@ -225,15 +211,15 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         check(incremental.kv[i].k==full.kv[i].k && incremental.kv[i].v==full.kv[i].v &&
               incremental.kv[i].k_scale==full.kv[i].k_scale && incremental.kv[i].v_scale==full.kv[i].v_scale &&
               incremental.kv[i].pooled==full.kv[i].pooled, "incremental and full capture agree across every payload");
-    reuse = {full.kv,9,9,{}};
+    reuse = {full.kv,9,9};
     reuse.kv.back().k.pop_back();
     copy_calls = sync_calls = 0;
-    check(!conversation_snapshot_capture_bytes(reuse,view,ss,g,draft.st,peak,error), "malformed retained draft rejected before admission");
+    check(!conversation_snapshot_capture_bytes(reuse,view,ss,g,&draft.st,peak,error), "malformed retained draft rejected before admission");
     check(!copy_calls && !sync_calls, "invalid retained storage performs no CUDA calls");
-    reuse = {full.kv,9,9,{}};
+    reuse = {full.kv,9,9};
     fail_copy = copy_calls + 1;
     SavedConversation unpublished;
-    check(!conversation_snapshot_save(unpublished,view,ss,g,draft.st,error,std::move(reuse)), "incremental capture copy failure is reported");
+    check(!conversation_snapshot_save(unpublished,view,ss,g,&draft.st,error,std::move(reuse)), "incremental capture copy failure is reported");
     check(unpublished.kv.empty() && unpublished.live.ids.empty(), "failed incremental capture cannot publish a partial image");
 #endif
 }

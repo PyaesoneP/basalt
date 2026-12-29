@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
 #include <algorithm>
 #include <string>
@@ -18,13 +17,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 }
 
 bool Prefill::Run::execute() {
-    // The direct successor's future lives on the Prefill object. Intermediate
-    // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
-    owner.rows_in_place_ = false;
-    // a kept chunk's tokens counted in the run that kept it; a layer-major read's in its first pass
-    if (m.hist_on && !rows_in_place && !(owner.lm_out_ != nullptr && owner.stage_lb_ > 0)) m.hist_tokens += n;
+    if (m.hist_on && embeds) m.hist_tokens += n;   // a layer-major read's tokens in its first pass
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);
@@ -35,16 +30,12 @@ bool Prefill::Run::execute() {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);
         if (!chunk.execute()) return false;
-        const int flow = chunk.finish();
-        if (flow < 0) return false;
-        if (flow > 0) break;
+        if (!chunk.finish()) return false;
     }
     return finish();
 }
 
 bool Prefill::Run::finish() {
-    // Do not drain the successor here. This is the overlap: an intermediate
-    // stage can return while later GPUs are still processing the previous chunk.
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {

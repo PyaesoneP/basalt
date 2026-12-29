@@ -25,10 +25,6 @@ basalt_test(batch_window_test cpu
             INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 # the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
 basalt_test(adapter_builtin_test gpu SOURCES tests/model/adapter_builtin_test.cpp LIBS models)
-# the split of a layer's RAM experts between the cards (no GPU)
-add_executable(peer_take_test tests/prefill/peer_take_test.cpp)
-target_include_directories(peer_take_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-basalt_cpu_test(NAME peer_take_test COMMAND peer_take_test)
 # the two-pass QSA scorer's bound and cut-off rule (no GPU)
 add_executable(qsa_two_pass_test tests/models/qwen4exp/kernels/qsa_two_pass_test.cpp)
 target_include_directories(qsa_two_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -349,10 +345,6 @@ basalt_test(engine_session_test cpu
 
 # the engine log helper: the line each level renders (CPU only)
 basalt_test(log_test cpu SOURCES tests/core/log_test.cpp LIBS warnings INCLUDES include TIMEOUT 60)
-# the expert tiers' admission and placement rules on synthetic id streams (no GPU)
-add_executable(tier_policy_test tests/core/tier_policy_test.cpp)
-target_include_directories(tier_policy_test PRIVATE include)
-basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
 # the prompt stager's unbuffered descriptor cache: identity, demotion and safe retirement (CPU only)
 basalt_test(prefill_stager_direct_test cpu
             SOURCES tests/prefill/stager_direct_test.cpp
@@ -374,17 +366,6 @@ basalt_test(quality_suite_test cpu
             SOURCES tests/program/quality_suite_test.cpp src/program/quality_suite.cpp
             LIBS platform warnings
             INCLUDES src/program include
-            TIMEOUT 60)
-basalt_test(multi_gpu_test cpu
-            SOURCES tests/model/multi_gpu_test.cpp src/model/multi_gpu.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp
-            LIBS warnings
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include
-            TIMEOUT 60)
-
-basalt_test(stage_tuner_test cpu
-            SOURCES tests/model/stage_tuner_test.cpp src/model/stage_tuner.cpp
-            LIBS warnings
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include
             TIMEOUT 60)
 basalt_test(chunk_plan_test cpu
             SOURCES tests/prefill/chunk_plan_test.cpp
@@ -501,12 +482,6 @@ basalt_cpu_test(NAME route_lossy_test COMMAND route_lossy_test)
 basalt_test(prefill_cpu_share_test gpu
             SOURCES tests/cuda/prefill_cpu_share_test.cpp
             LIBS mmq kernels_cpu ${_gpu_runtime_target}
-            SKIP77
-            TIMEOUT 600)
-# a second card's share of a chunk's experts against the main card's MMQ and a double-precision reference (two GPUs)
-basalt_test(peer_share_parity gpu
-            SOURCES tests/prefill/peer_share_parity.cu
-            LIBS peer_share core ggml_quants ${_gpu_runtime_target}
             SKIP77
             TIMEOUT 600)
 

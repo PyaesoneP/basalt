@@ -6,16 +6,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss) {
-    ConvStateSizes z;
-    std::string error;
-    // a split stage's session owns only its layer range's state (see SessionState's carve note); the geometry
-    // and the carve have already passed engine validation
-    basalt::core::conversation_session_sizes(g, ss, z, error);
-    return z;
-}
-
-/// Copies the running state out (this session's carve only).  The caller has synchronized the device.
+/// Copies the running state out.  The caller has synchronized the device.
 bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g) {
     std::string error;
     if (basalt::core::conversation_checkpoint_save(c, ss, g, error)) return true;
@@ -77,63 +68,21 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
         basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                      "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
-    // A layer split parks one image per stage: the first stage's (with the draft layer's K/V, the drafter
-    // runs on CUDA0) and one per later stage (without it).  The checkpoints are moved apart into their
-    // stage parts for the capture and put back together whichever way this ends (no running state copied).
-    const size_t n_st = stages.size();
-    const basalt::core::QsaState* draft0 = mtp_kv;
-    auto draft_of = [&](size_t) -> const basalt::core::QsaState* { return nullptr; };
-    basalt::core::ConversationCheckpointSplit cs;
-    if (n_st > 0) cs = basalt::core::conversation_checkpoints_split(std::move(checks), n_st);
-    struct MergeBack {
-        basalt::core::ConversationCheckpointSplit& cs; std::vector<ConvCheckpoint>& checks; bool on;
-        ~MergeBack() { if (on && !basalt::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
-    } merge_back{cs, checks, n_st > 0};
-    const basalt::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
+    const basalt::core::ConversationView view{live, live_imgs, checks, cvec_cached};
     auto reuse = conversations->take_reuse(rsp);
-    std::vector<basalt::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
-    stage_reuse.resize(n_st);
-    reuse.stages.clear();
-    // the later stages' estimates, each with its own retained K/V when it still fits
-    size_t stage_estimate = 0, stage_retained = 0;
-    for (size_t k = 0; k < n_st; ++k) {
-        auto& st = stages[k];
-        const basalt::core::OnDevice on(st->dev);
-        const basalt::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
-        size_t b = 0;
-        if (!basalt::core::conversation_snapshot_bytes(view_k, st->ss, g, draft_of(k), b, err)) {
-            basalt::log::warn("basalt serve", "conversation cache: skip parking (stage CUDA%d: %s)",
-                         st->dev, err.c_str());
-            err.clear();
-            return true;
-        }
-        if (!stage_reuse[k].kv.empty()) {
-            size_t r = 0;
-            if (basalt::core::conversation_snapshot_capture_bytes(stage_reuse[k], view_k, st->ss, g, draft_of(k),
-                                                                  r, err)) {
-                b = r;
-                stage_retained += stage_reuse[k].bytes();
-            } else {
-                stage_reuse[k] = {};
-                err.clear();
-            }
-        }
-        stage_estimate += b;
-    }
     size_t estimate = 0;
-    if (!basalt::core::conversation_snapshot_bytes(view, *rsp, g, draft0, estimate, err)) {
+    if (!basalt::core::conversation_snapshot_bytes(view, *rsp, g, mtp_kv, estimate, err)) {
         basalt::log::warn("basalt serve", "conversation cache: skip parking (%s)", err.c_str());
         err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
         return true;
     }
     const size_t fresh_estimate = estimate;
     if (!reuse.kv.empty() && !basalt::core::conversation_snapshot_capture_bytes(
-            reuse, view, *rsp, g, draft0, estimate, err)) {
+            reuse, view, *rsp, g, mtp_kv, estimate, err)) {
         reuse = {};
         estimate = fresh_estimate;
         err.clear();
     }
-    estimate += stage_estimate;
     // A park carrying its own retained K/V replaces memory the cache
     // already held, so capacity is make_room's call - it runs next either
     // way, and put()'s accounting still bounds the budget. The with-reuse
@@ -151,7 +100,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     try {
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024,
                                                   disk.enabled() ? disk_floor : 0);
-        const size_t retained = reuse.bytes() + stage_retained;
+        const size_t retained = reuse.bytes();
         const size_t additional = estimate > retained ? estimate - retained : 0;
         if (basalt::core::Admission why; !capture_admit(additional, floor, &why)) {
             refuse_parking(why, "parking", live.size(), estimate);
@@ -159,23 +108,9 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
         basalt::core::SavedConversation image;
         size_t reused_bytes = 0;
-        if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
-        if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err,
+        if (mtp_kv != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
+        if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, mtp_kv, err,
                 std::move(reuse), &reused_bytes)) return false;
-        for (size_t k = 0; k < n_st; ++k) {   // the later stages
-            auto& st = stages[k];
-            const basalt::core::OnDevice on(st->dev);
-            if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
-                err = std::string("stage sync failed: ") + cudaGetErrorString(ce);
-                return false;
-            }
-            const basalt::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
-            basalt::core::SavedConversation part;
-            if (!basalt::core::conversation_snapshot_save(part, view_k, st->ss, g, draft_of(k), err,
-                    std::move(stage_reuse[k]), &reused_bytes))
-                return false;
-            image.stage_images.push_back(std::move(part));
-        }
         if (basalt::core::Admission why; !capture_admit(0, floor, &why)) {
             refuse_parking(why, "parking (after the capture)", live.size(), image.bytes());
             return true;
@@ -209,9 +144,8 @@ bool QfnRuntime::gpu_sync_ok() {
     return false;
 }
 
-// a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed.  `parts`: the stages'
-// states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
+// a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed
+bool QfnRuntime::checkpoint_at(int64_t L, bool defer, ConvCheckpoint::Source source) {
     ckpt_why.clear();
     ckd_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
@@ -220,30 +154,13 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
     c.source = source;
     c.ids.assign(cur.begin(), cur.begin() + L);
     c.imgs = imgs_below(req_imgs, L);
-    if (parts != nullptr) {
-        if (parts->size() != stages.size() + 1) return false;
-        c.state_a = std::move((*parts)[0].state_a);
-        c.state_b = std::move((*parts)[0].state_b);
-        c.state_c = std::move((*parts)[0].state_c);
-        c.state_d = std::move((*parts)[0].state_d);
-        c.state_e = std::move((*parts)[0].state_e);
-        for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
-    } else {
-        if (!gpu_sync_ok()) return false;
-        std::string ce;
-        if (defer && stages.empty()) {
-            if (!basalt::core::conversation_checkpoint_save_deferred(ckd, c, *rsp, g, ce)) {
-                basalt::log::error("basalt serve", "checkpoint save: %s", ce.c_str());
-                return false;
-            }
-        } else if (!checkpoint_save(c, *rsp, g)) return false;
-        for (auto& st : stages) {   // a layer split's later stages: their sessions' part
-            const basalt::core::OnDevice on(st->dev);
-            ConvCheckpoint part;
-            part.ids = c.ids;
-            if (!gpu_sync_ok() || !checkpoint_save(part, st->ss, g)) return false;
-            c.stage_parts.push_back(std::move(part));
-        }
+    if (!gpu_sync_ok()) return false;
+    std::string ce;
+    if (!defer) {
+        if (!checkpoint_save(c, *rsp, g)) return false;
+    } else if (!basalt::core::conversation_checkpoint_save_deferred(ckd, c, *rsp, g, ce)) {
+        basalt::log::error("basalt serve", "checkpoint save: %s", ce.c_str());
+        return false;
     }
     keep_check(std::move(c));
     return true;
@@ -296,7 +213,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     };
     std::string se;
     if (mtp_on && !mtp.use_main(se)) se.clear();
-    const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
+    const bool slot0_cached = !bs.empty() && bs[0].cached;
     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
     if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached);
     if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
@@ -318,8 +235,8 @@ namespace {
 // the VRAM a session's own QSA layers' K/V maps (the drafter's arena aside)
 uint64_t qsa_kv_mapped(const basalt::core::SessionState& u) {
     uint64_t b = 0;
-    for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
-        if (const basalt::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) b += a->mapped_bytes();
+    for (int64_t j = 0; u.qsa_states != nullptr && j < u.n_qsa; ++j)
+        if (const basalt::core::KvArena* a = u.qsa_states[j].kv_arena) b += a->mapped_bytes();
     return b;
 }
 }  // namespace
@@ -338,12 +255,12 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const basalt::core::Se
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        if (sl.cached && !sl.active && !sl.partial && b != park_keep && holds(*bslot_ss[0][(size_t) b], sl.idle_busy))
+        if (sl.cached && !sl.active && !sl.partial && b != park_keep && holds(*bslot_ss[(size_t) b], sl.idle_busy))
             idle.emplace_back(sl.idle_busy, b);
     }
     const bool solo = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
                                           : !solo_busy && live_ok && !live.empty();
-    if (solo && !(slot0_is_solo && (bs[0].cached || bs[0].active || park_keep == 0)) && holds(ss, solo_idle_busy))
+    if (solo && !(bs[0].cached || bs[0].active || park_keep == 0) && holds(ss, solo_idle_busy))
         idle.emplace_back(solo_idle_busy, -1);
     std::sort(idle.begin(), idle.end());
     return idle;
@@ -357,7 +274,7 @@ int64_t QfnRuntime::park_idle(const basalt::core::SessionState* s, int64_t need,
     for (const auto& idle : idle_list(s, any)) {
         if (given >= need) break;
         const int b = idle.second;
-        const basalt::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
+        const basalt::core::SessionState& u = b >= 0 ? *bslot_ss[(size_t) b] : ss;
         const uint64_t had = qsa_kv_mapped(u);
         if (!park_one(b, e)) {
             if (!e.empty()) return -1;
@@ -386,7 +303,7 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
 // holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).
 bool QfnRuntime::park_one(int b, std::string& e) {
     const auto t0 = Clock::now();
-    basalt::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
+    basalt::core::SessionState& u = b >= 0 ? *bslot_ss[(size_t) b] : ss;
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
@@ -432,8 +349,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
             basalt::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
             const basalt::core::ConversationView bare{ids, imgs, none, cvec};
-            if (!basalt::core::conversation_snapshot_save(image, bare, *cap, g,
-                    static_cast<const basalt::core::QsaState*>(nullptr), se) ||
+            if (!basalt::core::conversation_snapshot_save(image, bare, *cap, g, nullptr, se) ||
                 (mtp_kv != nullptr && !mtp.save_store(store, (int64_t) ids.size(), image.kv.emplace_back(), se))) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return false;
@@ -460,8 +376,8 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     ids.clear();
     imgs.clear();
     cks.clear();
-    for (int64_t j = 0; j < u.qsa_alloc; ++j)
-        if (basalt::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena)
+    for (int64_t j = 0; j < u.n_qsa; ++j)
+        if (basalt::core::KvArena* a = u.qsa_states[j].kv_arena)
             if (!a->unmap(kv_floor, e)) { e = "elastic KV: " + e; return false; }
     ++kv_moves;
     char where[64];
@@ -482,13 +398,12 @@ int QfnRuntime::init_conversations() {
 
     // (the checkpoints' pooled blocks were reserved, their pages written, before the RAM copy)
     if (o.prompt_cache > 0) {   // the pool every chain shares, as the start reserved it
-        size_t bytes = basalt::core::conversation_checkpoint_bytes(ss, g);
-        for (const auto& st : stages) bytes += basalt::core::conversation_checkpoint_bytes(st->ss, g);
+        const size_t bytes = basalt::core::conversation_checkpoint_bytes(ss, g);
         check_pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
                                                                    o.prompt_cache, o.batch);
         check_bytes = bytes;
     }
-    if (o.prompt_cache > 0 && !multi_gpu) {
+    if (o.prompt_cache > 0) {
         std::string ce;
         if (!ckd.reserve(basalt::core::conversation_checkpoint_bytes(ss, g), ce))
             basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", ce.c_str());
@@ -510,9 +425,8 @@ int QfnRuntime::init_conversations() {
         std::string de;
         const auto t0 = Clock::now();
         disk.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
-        if (o.prompt_cache <= 0 || !stages.empty()) {
-            basalt::log::warn("basalt serve", "conversation cache on disk off: %s",
-                              o.prompt_cache <= 0 ? "--prompt-cache 0" : "a layer split");
+        if (o.prompt_cache <= 0) {
+            basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
         } else if (!disk.open(o.conversation_cache_dir, conversation_identity(o, g),
                               (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
@@ -537,7 +451,6 @@ int QfnRuntime::init_conversations() {
     pp_reached = 0;
     pp_t0 = Clock::now();
 
-    part_next = std::vector<int64_t>(stages.size() + 1, INT64_MAX);
 
     // live progress inside a chunk: PL <estimated position> <prompt tokens> <ms> <tokens/s>, at most twice a second
     sp.on_layer = [&, last_ms = 0.0](int64_t layers_done, int64_t n_layers, int64_t T, int64_t p0) mutable {
@@ -549,13 +462,12 @@ int QfnRuntime::init_conversations() {
         basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) at, (long long) pp_total, ms,
                                ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
     };
-    // a chunk's final rows into the draft layer's K/V; batched through the prompt path when it can (one GPU: a layer
-    // split's drafter is on the last stage)
+    // a chunk's final rows into the draft layer's K/V; batched through the prompt path when it can
     auto draft_rows = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
         if (!mtp_on) return true;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-        const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+        const bool batched = sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
         return e.empty() && (batched || mtp.prefill(R_rows, nxt.data(), T, p0, e));
     };
     // the position reached: progress, and a periodic checkpoint
@@ -571,26 +483,11 @@ int QfnRuntime::init_conversations() {
         basalt::core::progress_beat();
         std::fflush(stdout);
         if (o.prompt_cache_every > 0 && done >= pp_next_check) {
-            if (done == pp_part_ckpt && !multi_gpu) {
+            if (done == pp_part_ckpt) {
                 pp_next_check = done + o.prompt_cache_every;
                 return true;
             }
-            bool saved = false;
-            if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
-                std::vector<ConvCheckpoint> parts;
-                {
-                    std::lock_guard<std::mutex> lk(part_mu);
-                    auto it = part_at.find(done);
-                    if (it != part_at.end()) parts = std::move(it->second);
-                    part_at.erase(part_at.begin(), part_at.upper_bound(done));
-                }
-                bool complete = parts.size() == stages.size() + 1;
-                for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
-                saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
-            } else {
-                saved = checkpoint_at(done);
-            }
-            if (!saved) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
+            if (!checkpoint_at(done)) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
             pp_next_check = done + o.prompt_cache_every;
         }
         return true;
@@ -600,28 +497,8 @@ int QfnRuntime::init_conversations() {
     };
     // a layer-major read: the draft layer takes each chunk's rows in the last layer's pass, the report comes at the
     // group's end (Prefill::on_chunk_rows)
-    sp.on_chunk_rows = mtp_on && !multi_gpu ? decltype(sp.on_chunk_rows)(draft_rows) : nullptr;
-    sp.on_chunk_report = mtp_on && !multi_gpu ? decltype(sp.on_chunk_report)(report) : nullptr;
-    if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
-        stages.back()->sp.on_chunk = std::move(sp.on_chunk);
-        sp.on_chunk = nullptr;
-        for (size_t i = 0; i <= stages.size(); ++i) {
-            basalt::prefill::Prefill& stage_sp = i == 0 ? sp : stages[i - 1]->sp;
-            basalt::core::SessionState& stage_ss = i == 0 ? ss : stages[i - 1]->ss;
-            stage_sp.on_stage_chunk = [&, i](int64_t done, std::string& e) -> bool {
-                if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
-                part_next[i] = done + o.prompt_cache_every;
-                ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
-                part.ids.assign(cur.begin(), cur.begin() + done);
-                if (!checkpoint_save(part, stage_ss, g)) { e = "saving a checkpoint part failed"; return false; }
-                std::lock_guard<std::mutex> lk(part_mu);
-                auto& v = part_at[done];
-                v.resize(stages.size() + 1);
-                v[i] = std::move(part);
-                return true;
-            };
-        }
-    }
+    sp.on_chunk_rows = mtp_on ? decltype(sp.on_chunk_rows)(draft_rows) : nullptr;
+    sp.on_chunk_report = mtp_on ? decltype(sp.on_chunk_report)(report) : nullptr;
     drive.d.plan = ver.plan_sink();
     drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
     return 0;

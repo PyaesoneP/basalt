@@ -4,7 +4,6 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -13,9 +12,9 @@ namespace basalt::prefill {
 using namespace detail;
 
 // A chunk below stream_all_min(): each layer's MoE half also runs the next layer's router on its FFN rows, and the
-// experts that guess gives more rows than the CPU share takes (most first; not resident, not the peer's) are
+// experts that guess gives more rows than the CPU share takes (most first; not resident) are
 // copied ahead into the ring's slots past STAGE for that layer's parity, once this layer has every input of its
-// combine (the CPU's and the peer's rows cross the same link): the link then works through this layer's end and
+// combine (the CPU's rows cross the same link): the link then works through this layer's end and
 // the next one's attention half, when it would idle.  The next layer reads the ones its routing picked in place;
 // what was copied ahead never changes what is computed or in which order.
 void Prefill::Run::Chunk::copy_ahead(int64_t L) {
@@ -34,8 +33,6 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
     for (int32_t e = 0; e < (int32_t) m.g->n_expert; ++e) {
         const int32_t c = m.guess_rows[(size_t) e];
         if (c <= basalt::kernels::cpu::MAXT || m.host_res[(size_t) L * m.g->n_expert + e] >= 0) continue;
-        if (ppc && ppc->peer && ppc->peer->has(L, e)) continue;
-        if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(L, e)) continue;
         if (!m.src->pinned(L, e)) continue;
         want.emplace_back(-c, e);
     }

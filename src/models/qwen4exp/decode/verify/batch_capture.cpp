@@ -84,35 +84,33 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
         copy_i32_from_mapped(commitb_, m_commitb_, (int64_t) slots_.size() * CB, cs_);
         copy_i32_from_mapped((int32_t*) segb_, (const int32_t*) m_segb_, (int64_t) R * 8, cs_);
         copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (kQsaSegMaxRows + 8) * 4, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         {   // every segment's GDN layers in one launch (the keep counts come from the table)
             GdnCommitSeg ga;
-            ga.rows = segb_; ga.state_off = (size_t) gdn_index * gdn_floats; ga.state_stride = gdn_floats;
-            ga.h = h_L_ + (size_t) gdn_index * MT * C; ga.qkv = qkv_L_ + (size_t) gdn_index * MT * C;
-            ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
+            ga.rows = segb_; ga.state_off = 0; ga.state_stride = gdn_floats;
+            ga.h = h_L_; ga.qkv = qkv_L_;
+            ga.gate = gate_L_; ga.beta = beta_L_;
             ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
             ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = R;
-            for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+            ga.n_layers = (int) g.n_gdn_layers();
             gdn_commit_layers_seg(ga, cs_, kCommitBlocks);
         }
         {   // every QSA layer's indexer tail restore and appends, per segment, in one launch
             QsaSegCommit qc;
             qc.segs = d_qsegs_; qc.pos = commitb_ + 2; qc.pos_stride = (int) CB; qc.epsilon = EPS; qc.n_seg = R;
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
+            for (int64_t l = 0; l < g.n_layers && ok; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const LayerView v(*wt_, l);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn || qc.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
+                const int64_t qsa_index = qc.n_layers;
                 QsaSegCommitLayer& q = qc.layer[qc.n_layers++];
                 q.slots = d_qslots_[(size_t) qsa_index];
                 q.raw = idx_raw_L_ + (size_t) (qsa_index * MT) * ID;
                 q.gamma = (const float*) wikn->data;
-                ++qsa_index;
             }
             if (ok) native_qsa_indexer_commit_seg(qc, s, rope_scaling(), cs_);
         }
-        if (ok && ss_->ple.ready() && ple_stage()) ple_hist_scatter(d_ple_slots_, hist_snap_, segb_, HS, R, cs_);
+        if (ok && ss_->ple.ready()) ple_hist_scatter(d_ple_slots_, hist_snap_, segb_, HS, R, cs_);
     } catch (const std::exception& e) {
         err = std::string("verify batch commit: ") + e.what();
         ok = false;

@@ -17,10 +17,6 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-namespace verify_detail {
-bool g_commit_async = false;   // see Verifier::set_commit_async
-}
-
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) const {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
@@ -29,7 +25,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     GdnCommitLayers ga;
-    ga.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+    ga.state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
     ga.h = h_L_ + (size_t) gdn_index * MT * C; ga.qkv = qkv_L_ + (size_t) gdn_index * MT * C;
     ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
     ga.state_stride = gdn_floats; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
@@ -38,33 +34,21 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
     return ga;
 }
 
-// the stage's GDN layers from its first (only that one when the later ones are lazy)
+// the GDN layers from the first (only that one when the later ones are lazy)
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
-    const ModelGeometry& g = *g_;
-    int64_t gdn_index = 0;
-    for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
-    basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
-    ga.n_layers = 0;
-    for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
-    if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
+    basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(0);
+    ga.n_layers = lazy_on() ? 1 : (int) g_->n_gdn_layers();
     return ga;
 }
 
-bool Verifier::finisher_on() const {
-    return g_commit_async && next_ == nullptr && lb_ == 0 && le_ >= g_->n_layers && commit_ctl_ != nullptr &&
-           fin_blocks_ > 0;
-}
+bool Verifier::finisher_on() const { return commit_ctl_ != nullptr && fin_blocks_ > 0; }
 
-bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
+bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && lz_s_ != nullptr; }
 
-// the stage's GDN layers after its first, the lazy ones
+// the GDN layers after the first, the lazy ones
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
-    const ModelGeometry& g = *g_;
-    int64_t gdn_index = 0, n = 0;
-    for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
-    for (int64_t l = lb_; l < le_; ++l) n += is_qsa_layer(g, l) ? 0 : 1;
-    basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index + 1);
-    ga.n_layers = (int) std::max<int64_t>(n - 1, 0);
+    basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(1);
+    ga.n_layers = (int) std::max<int64_t>(g_->n_gdn_layers() - 1, 0);
     return ga;
 }
 
@@ -111,27 +95,25 @@ bool Verifier::capture_commit(std::string& err) {
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cm_);
         gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT, m_pend_, cm_);
-        int64_t qsa_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
         {   // every QSA layer's indexer appends in one launch, every GDN layer's replay in another
             const GdnCommitLayers ga = commit_gdn_args();
             QsaCommitLayers qa;
             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
+            for (int64_t l = 0; l < g.n_layers && ok; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const LayerView v(*wt_, l);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn || qa.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
-                const QsaState& st = ss.qsa_states[qsa_index + qa.n_layers];
+                const QsaState& st = ss.qsa_states[qa.n_layers];
                 QsaCommitLayer& q = qa.layer[qa.n_layers++];
-                q.raw = idx_raw_L_ + (size_t) ((qsa_index + qa.n_layers - 1) * MT) * ID;
-                q.tail_snap = tail_snap_ + (size_t) (qsa_index + qa.n_layers - 1) * TS;
+                q.raw = idx_raw_L_ + (size_t) ((qa.n_layers - 1) * MT) * ID;
+                q.tail_snap = tail_snap_ + (size_t) (qa.n_layers - 1) * TS;
                 q.gamma = (const float*) wikn->data;
                 q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
                 q.max_cells = (int) st.max_cells;
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
-            if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
+            if (ok && ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
             if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
         }
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
@@ -154,8 +136,6 @@ bool Verifier::capture_commit(std::string& err) {
     return true;
 }
 
-void Verifier::set_commit_async(bool on) { g_commit_async = on; }
-
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
@@ -173,35 +153,25 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         decode_events().record(DecodeEvents::kCommitPre, cm_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
-        if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
-            const OnDevice on(gs_dev_);
-            gs_ca_.n_keep = h_commit_;
-            basalt::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks);
-        }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-        // set_commit_async: no wait here - the next window's first node waits for the epoch (the host names it in
+        // no wait here: the next window's first node waits for the epoch (the host names it in
         // h_pend_), and the drafter (its own stream) reads only this window's final rows and its own K/V.  h_commit_ is
         // next written after the next window's results are read, i.e. after this graph has run.  Everything else waits
         // on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cm_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
-        } else {
-            const cudaError_t re = cudaEventRecord(commit_done_, cm_);
-            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
-            (void) cudaStreamQuery(cm_);
-            commit_pending_ = true;
-            lz_pending_ = lazy_on();   // its later GDN layers: the next window, or apply_lazy
-        }
+        const cudaError_t re = cudaEventRecord(commit_done_, cm_);
+        if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+        (void) cudaStreamQuery(cm_);
+        commit_pending_ = true;
+        lz_pending_ = lazy_on();   // its later GDN layers: the next window, or apply_lazy
         decode_gaps().mark(4);
     }
-    if ((parts & 2) && ple_stage())   // stages that share one session must advance it once
+    if (parts & 2)
         for (int t = 0; t < n_keep; ++t) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit(n_keep, err, parts);
+    return true;
 }
 
 bool Verifier::wait_commit(std::string& err) {
@@ -212,8 +182,7 @@ bool Verifier::wait_commit(std::string& err) {
         const cudaError_t se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
-    if (gs_live_ && !gs_move(false, err)) return false;
-    return next_ == nullptr || next_->wait_commit(err);
+    return true;
 }
 
 }  // namespace basalt::core

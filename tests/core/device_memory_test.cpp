@@ -1,4 +1,4 @@
-// core::device_memory and devices_allocate: a card the runtime cannot serve is reported with the call, the error and the
+// core::device_memory: a card the runtime cannot serve is reported with the call, the error and the
 // card, and leaves no error behind. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/device.hpp"
 
@@ -30,12 +30,8 @@ int main() {
     check(why.rfind("cuda", 0) == 0 && why.find("(code ") != std::string::npos && why.find("device 99 of ") != std::string::npos,
           "the failure names the call, the error code and the card");
     why.clear();
-    check(!basalt::core::devices_allocate({99}, why) && why.find("device 99 of ") != std::string::npos, "an unserved card fails the allocation check");
     check(cudaGetLastError() == cudaSuccess, "the checks leave no sticky error");
-    check(basalt::core::devices_allocate({}, why), "no cards, nothing to fail");
-    std::string why2;
-    check(basalt::core::devices_allocate({-1}, why) == basalt::core::device_memory(-1, f, t, why2),
-          "the current card (-1) is served exactly when it answers a query");
+    check(basalt::core::device_memory(-1, f, t, why) && f <= t, "the current card (-1) answers");
     std::printf(fails == 0 ? "device_memory_test: ok\n" : "device_memory_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;
 }

@@ -1,9 +1,7 @@
 #include "common.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -50,9 +48,9 @@ std::string Verifier::profile_report() {
         out += b;
     }
     if (dg.host_on) {
-        static const char* hn[32] = {"peer/copy sync", "profile read", "host sample", "run tail", "commit", "emit",
+        static const char* hn[32] = {"copy sync", "profile read", "host sample", "run tail", "commit", "emit",
                                      "draft stage", "draft launch", "draft wait", "draft sync", "draft prof read",
-                                     "run entry", "stage+ple", "dm_sync", "peer launch", "graph launch",
+                                     "run entry", "stage+ple", "dm_sync", "", "graph launch",
                                      "adapt join", "observe", "apply_pending", "window/penalty", "adapt thread", "", "", "", "", "", "", "", "commit GPU",
                                      "commit>draft", "verify>commit", ""};
         out += " | host ms/window:";

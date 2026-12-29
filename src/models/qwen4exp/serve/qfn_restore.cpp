@@ -16,18 +16,11 @@ bool QfnRequest::slot_draft_in(int slot) {
 }
 void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(runtime_.rsp); }
 bool QfnRequest::release_room() { return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err); }
-bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
-    for (size_t i = 0; i < runtime_.stages.size(); ++i) {
-        const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-        if (!checkpoint_restore(c.stage_parts[i], runtime_.stages[i]->ss, runtime_.g)) return false;
-    }
-    return true;
-}
+bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) { return checkpoint_restore(c, *runtime_.rsp, runtime_.g); }
 
 bool QfnRequest::restore_begin() {
     if (!runtime_.drive.d.usage.empty()) runtime_.sp.route_hist_reset();   // counts this request's prompt rows for the usage seed
-    // the last request's final commit may still be running on the verifier's stream (set_commit_async):
+    // the last request's final commit may still be running on the verifier's stream:
     // everything below reads, restores or zeroes the session from other streams and the host (the end of the
     // last request waited already; this covers a request that ended on an error path)
     if (!runtime_.ver.wait_commit(runtime_.err)) {
@@ -62,21 +55,6 @@ Flow QfnRequest::slot_bind() {
 void QfnRequest::validate_incoming() {
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
-    if (incoming && incoming->stage_images.size() != runtime_.stages.size()) {
-        basalt::log::info("basalt serve", "conversation cache: discard snapshot (stage count)");
-        incoming.reset();
-    }
-    if (incoming) for (size_t i = 0; i < runtime_.stages.size(); ++i) {
-        const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-        if (!basalt::core::conversation_snapshot_validate(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
-                nullptr, runtime_.err)) {
-            basalt::log::warn("basalt serve", "conversation cache: discard invalid stage snapshot (%s)",
-                         runtime_.err.c_str());
-            incoming.reset();
-            runtime_.err.clear();
-            break;
-        }
-    }
     if (incoming && !basalt::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
             runtime_.mtp_kv, runtime_.err)) {
         basalt::log::warn("basalt serve", "conversation cache: discard invalid snapshot (%s)", runtime_.err.c_str());
@@ -93,10 +71,6 @@ Flow QfnRequest::make_room() {
     runtime_.park_keep = slot_source;   // the conversation this request continues stays where it is
     keep_routed.emplace(runtime_.kv_keep_routed);
     runtime_.kv_keep_routed = runtime_.batch_on();
-    runtime_.peer_due.clear();
-    runtime_.peer_due_off = runtime_.peer_due_lent_n = 0;
-    defer_peer.emplace(runtime_.peer_defer);
-    runtime_.peer_defer = !in_slot;
     kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
     if (!kv_ok && runtime_.kv_short) {   // the other sessions' spare cells first
         int64_t given = 0;
@@ -113,9 +87,9 @@ Flow QfnRequest::make_room() {
     // the idle slot this request continues: its conversation waits in RAM and its cells come here, so the two
     // copies never hold VRAM at once
     if (!kv_ok && runtime_.kv_short && slot_source >= 0 && !runtime_.bs[(size_t) slot_source].active &&
-        (runtime_.bslot_ss[0][(size_t) slot_source].get() != &runtime_.ss || in_slot) &&
-        runtime_.bslot_ss[0][(size_t) slot_source]->gdn_state != runtime_.rsp->gdn_state) {
-        basalt::core::SessionState& from = *runtime_.bslot_ss[0][(size_t) slot_source];
+        (runtime_.bslot_ss[(size_t) slot_source].get() != &runtime_.ss || in_slot) &&
+        runtime_.bslot_ss[(size_t) slot_source]->gdn_state != runtime_.rsp->gdn_state) {
+        basalt::core::SessionState& from = *runtime_.bslot_ss[(size_t) slot_source];
         const int64_t had = basalt::core::session_kv_cells(from);
         std::string he;
         if (runtime_.hold_slot(slot_source, slot_ck, he) && runtime_.kv_release(from, 0, he)) {
@@ -153,29 +127,12 @@ Flow QfnRequest::restore_image() {
             return Flow::error;
         }
         // a snapshot that cannot be restored is dropped and the prompt read from the start
-        bool restored = basalt::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
+        const bool restored = basalt::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
                 runtime_.g, runtime_.mtp_kv, runtime_.err) == basalt::core::ConversationRestore::restored;
         if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
-        int failed_stage = -1;
-        for (size_t i = 0; restored && i < runtime_.stages.size(); ++i) {   // the later stages' parts
-            const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-            if (basalt::core::conversation_snapshot_restore(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
-                    nullptr, runtime_.err) !=
-                basalt::core::ConversationRestore::restored) {
-                restored = false;
-                failed_stage = runtime_.stages[i]->dev;
-                break;
-            }
-            if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
-                std::printf("ERR stage sync (%s)\n", cudaGetErrorString(se));
-                return Flow::error;
-            }
-        }
         if (!restored) {
-            basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed%s "
-                         "(%s); reading the prompt from the start",
-                         failed_stage >= 0 ? (" on CUDA" + std::to_string(failed_stage)).c_str() : "",
-                         runtime_.err.c_str());
+            basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed "
+                         "(%s); reading the prompt from the start", runtime_.err.c_str());
             (void) cudaGetLastError();
             if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
                 std::printf("ERR restore sync (%s)\n", cudaGetErrorString(se));
@@ -192,31 +149,15 @@ Flow QfnRequest::restore_image() {
     return Flow::proceed;
 }
 
-void QfnRequest::adopt_checkpoints() {
-        if (runtime_.stages.empty()) {
-            runtime_.checks = std::move(incoming->checkpoints);
-        } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
-            basalt::core::ConversationCheckpointSplit cs;
-            cs.stage0 = std::move(incoming->checkpoints);
-            for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
-            if (!basalt::core::conversation_checkpoints_merge(std::move(cs), runtime_.checks)) runtime_.checks.clear();
-        }
-}
+void QfnRequest::adopt_checkpoints() { runtime_.checks = std::move(incoming->checkpoints); }
 
 void QfnRequest::retain_image() {
-        std::vector<std::vector<basalt::core::ConversationKv>> stage_kv;   // every stage's, for its next park
-        for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-        runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()), std::move(stage_kv), runtime_.rsp);
+    runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()), runtime_.rsp);
 }
 
 bool QfnRequest::session_reset() {
         basalt::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
         cudaStreamSynchronize(runtime_.main_stream);
-        for (auto& st : runtime_.stages) {
-            const basalt::core::OnDevice on(st->dev);
-            basalt::core::session_zero(st->ss, runtime_.g, nullptr, (void*) st->stream);
-            cudaStreamSynchronize(st->stream);
-        }
     return true;
 }
 
@@ -232,11 +173,6 @@ void QfnRequest::draft_begin() {
 
 void QfnRequest::prompt_parts_reset() {
     runtime_.pp_next_check = resume + runtime_.o.prompt_cache_every;
-    {
-        std::lock_guard<std::mutex> lk(runtime_.part_mu);
-        runtime_.part_at.clear();
-        std::fill(runtime_.part_next.begin(), runtime_.part_next.end(), runtime_.pp_next_check);
-    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve

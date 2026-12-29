@@ -12,7 +12,7 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split) {
+bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8) {
     using namespace basalt::kernels;
     const int n = T;
     float* xm = v_.mixed_;
@@ -30,7 +30,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                   !native_of(wout, v.name("ssm_out.weight"), err)))
         return false;
     const int64_t gi = gdn_idx[(size_t) l];
-    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+    float* state = ss.gdn_state + (size_t) gi * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     float* qkv = v_.qkv_L_ + (size_t) gi * MT * C;
     float* hb = v_.h_L_ + (size_t) gi * MT * C;
@@ -41,21 +41,6 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         if (!bf16_rows(wqkv, xm, N, qkv, C, N, C, n, cs, err)) return false;
         stamp(l, 2);
     } else {
-    if (gs_split) {   // CUDA0's key heads in place (dec_gdn_rec's head map); the peer's arrive in the combine
-        const GsLayer& GL = v_.gs_layers_[(size_t) gi];
-        const int C0 = (int) (C / HK * v_.gs_nk0_), Z0 = (int) (ZV / HK * v_.gs_nk0_);
-        kernels::dense_tc_pair(GL.tq, GL.wqkv0, v_.gs_qkv0_, C0, GL.tz, GL.wz0, v_.gs_z0_, Z0, v_.xq_, (int) N, n, cs);
-        DecRecArgs ra;
-        ra.state = state; ra.qkv = v_.gs_qkv0_; ra.conv_w = (const float*) wc->data; ra.x = xm;
-        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data; ra.ab_f16 = wa->kind == WeightKind::F16InF32;
-        ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.gs_z0_;
-        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
-        ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
-        ra.k0 = 0; ra.nk = v_.gs_nk0_; ra.qkv_out = qkv;
-        dec_gdn_rec(ra, n, cs);
-        dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
-        goto gdn_done;
-    }
     // conv, gates, recurrence, gated norm and the output's q8_1 in dec_gdn_rec's one or two launches; at
     // 2/3 the z projection runs on the side stream beside the recurrence (gdn_window.hpp)
     {

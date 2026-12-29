@@ -24,11 +24,10 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_(g); }
     model::TokenizerSpec tokenizer_spec() const override { return {}; }
     int max_slots() const override { return 1; }
-    program::GpuModes gpu_modes() const override { return {}; }
     model::TokenNames token_names() const override { return {}; }
     PreTokenizer pretokenizer() const override { return {}; }
     program::grammar::ToolForm tool_form() const override { return {}; }
-    int run(program::CommonOptions&, std::vector<program::GpuCard>&) const override { return 2; }
+    int run(program::CommonOptions&) const override { return 2; }
 
 private:
     const char* arch_;

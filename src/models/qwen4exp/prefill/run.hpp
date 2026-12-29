@@ -13,7 +13,6 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -31,7 +30,6 @@ struct Prefill::Run {
         : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
     bool execute();
     bool finish();
-    const uint8_t* remote_blob(int64_t l, int32_t e);
     int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
@@ -44,20 +42,17 @@ struct Prefill::Run {
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
     const Clock::time_point t_start = Clock::now();
-    const int64_t LB = owner.stage_lb_, LE = owner.stage_le_;
-    // the card the ring's other-card copies come from (--peer-exclusive's peer, or set_ring_remote's card)
-    const int remote_device = m.ring_peer ? m.ring_peer->device() : m.remote_dev;
+    const int64_t LB = owner.pass_lb_, LE = owner.pass_le_;
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-    // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
-    const bool rows_in_place = owner.rows_in_place_;
-    const bool first_stage = owner.hand_in_ == nullptr && !rows_in_place;
-    const bool single_chunk = first_stage || owner.lm_out_ != nullptr ? n <= m.T : owner.single_chunk_;
+    // a layer-major pass past the first layer reads the rows the pass before left in host memory
+    const bool embeds = owner.lm_in_ == nullptr;
+    const bool single_chunk = n <= m.T;
     // the first chunk may be shorter (head_chunk_); the rest are m.T long.  Every pass of a layer-major read cuts its
     // group the same way, so each layer reads the chunks the chunk-by-chunk read would.
-    const int64_t head = (first_stage || owner.lm_out_ != nullptr) && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
+    const int64_t head = n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
     const cudaStream_t cs = (cudaStream_t) m.cs;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
@@ -85,8 +80,7 @@ struct Prefill::Run::Chunk {
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd);
-    int finish();
-    const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
+    bool finish();
     void copy_ahead(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
     void wait_issued(size_t k) {
@@ -100,12 +94,10 @@ struct Prefill::Run::Chunk {
     decltype(Run::t_start)& t_start = run.t_start;
     decltype(Run::LB)& LB = run.LB;
     decltype(Run::LE)& LE = run.LE;
-    decltype(Run::remote_device)& remote_device = run.remote_device;
     decltype(Run::s)& s = run.s;
     decltype(Run::gdn_floats)& gdn_floats = run.gdn_floats;
     decltype(Run::prev)& prev = run.prev;
-    decltype(Run::rows_in_place)& rows_in_place = run.rows_in_place;
-    decltype(Run::first_stage)& first_stage = run.first_stage;
+    decltype(Run::embeds)& embeds = run.embeds;
     decltype(Run::single_chunk)& single_chunk = run.single_chunk;
     decltype(Run::head)& head = run.head;
     decltype(Run::cs)& cs = run.cs;
@@ -132,8 +124,6 @@ struct Prefill::Run::Chunk {
     // Not with a pack on the MMQ kernels, whose short chunks would change to the fused ones)
     const bool stream_all = m.ring > STAGE && m.src != nullptr &&
                             (T >= stream_all_min() || (owner.lm_out_ != nullptr && !single_chunk && !mmq_plan().any));
-    // the peer takes the rows of a routed-only chunk up to its buffers' size
-    PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;
@@ -166,7 +156,6 @@ struct Prefill::Run::Chunk {
         ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
     } issuer_join{&a_stop, &issuer};
     const bool threaded_issue = stream_all;
-    bool peer_async = false;
     const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;

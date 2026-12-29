@@ -1000,8 +1000,8 @@ int sm_count() {
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
-// The dynamic shared-memory opt-in of a launch family is applied once per device (a layer split launches these from
-// several threads, one per card). A failed opt-in is fatal: the launch would otherwise fail later as invalid.
+// The dynamic shared-memory opt-in of a launch family is applied once per device, under a lock:
+// these launch from several threads. A failed opt-in is fatal: the launch would otherwise fail later as invalid.
 static int opt_in_device(const char* who) {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1059,8 +1059,7 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
                (const uint8_t*) x, y, n_in, n_out, ncols, rs);
 }
 
-// the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
-// card takes the main card's path (the two paths round differently)
+// the one-tile path takes the shape: a tile per SM of the card (core::plan_sms); the two paths round differently
 template<int TYPE>
 bool one_ok(const void* w, int n_in, int n_out) {
     return ((uintptr_t) w & 15) == 0 && (n_in / 256) * Fmt<TYPE>::SB % 16 == 0 &&

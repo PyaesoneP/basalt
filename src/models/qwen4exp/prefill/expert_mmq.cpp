@@ -22,7 +22,7 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
         m.bounds_host.resize(n + 1 + ng * (MMQ_GROUP + 1));
         for (size_t j = 0; j < n; ++j) m.bounds_host[j] = m.off[(size_t) order[j]];
-        m.bounds_host[n] = (int32_t) rows_local;
+        m.bounds_host[n] = (int32_t) rows_gpu;
         for (size_t g = 0; g < ng; ++g)
             for (size_t i = 0; i <= MMQ_GROUP; ++i)
                 m.bounds_host[n + 1 + g * (MMQ_GROUP + 1) + i] =
@@ -42,7 +42,6 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     } else {
         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
     }
-    // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }
 
 void Prefill::Run::Chunk::Experts::Group::flush() {

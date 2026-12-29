@@ -718,7 +718,7 @@ bool Experts::open_card(uint64_t room, uint64_t elastic, std::string& err) {
     if (p.ram_budget > 0 && !list.empty()) {
         const auto r0 = std::chrono::steady_clock::now();
         std::string e;
-        if (p.src.ram().pin_cache_complement(p.cache, e, true, {}, -1, platform::ram_reserve(), p.ram_budget, &p.profile))
+        if (p.src.ram().pin_cache_complement(p.cache, e, true, -1, platform::ram_reserve(), p.ram_budget, &p.profile))
             basalt::log::info("basalt mistral5", "RAM expert tier: %.2f GiB of experts in page-locked RAM (%.1f%%), read in "
                               "%.1f s", (double) p.src.ram().resident_bytes() / 1073741824.0,
                               100.0 * (double) p.src.ram().resident_bytes() / (double) p.src.expert_bytes(),

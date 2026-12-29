@@ -57,15 +57,4 @@ bool bf16_rows(const WeightRef* w, const float* x, int64_t ldx, float* y, int64_
     return bf16_rows_raw((const uint16_t*) w->data, w16_format(*w), x, ldx, y, ldy, n_in, n_out, n, s, err);
 }
 
-// Memory bandwidth of a card from its attributes, bytes per second.
-double card_bandwidth(int dev) {
-    int khz = 0, bits = 0;
-    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dev) != cudaSuccess) {
-        cudaGetLastError();
-        return 0.0;
-    }
-    return 2.0 * khz * 1e3 * bits / 8.0;
-}
-
 }  // namespace basalt::core::verify_detail

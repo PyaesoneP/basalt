@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/host_plan.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <string>
@@ -11,59 +10,14 @@
 namespace basalt::prefill {
 using namespace detail;
 
-float* Prefill::hand_buffer(int b) const { return b == 0 || b == 1 ? impl_->hand[b] : nullptr; }
-
-int64_t Prefill::hand_rows() const { return impl_->hand[0] != nullptr && impl_->hand[1] != nullptr ? impl_->hand_rows : 0; }
-
-bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
-    Impl& m = *impl_;
-    if (m.hand[0] != nullptr && m.hand[1] != nullptr && m.hand_rows >= rows) return true;
-    for (int b = 0; b < 2; ++b) {
-        if (m.hand[b] != nullptr) cudaFreeHost(m.hand[b]);
-        m.hand[b] = nullptr;
-    }
-    m.hand_rows = 0;
-    for (int b = 0; b < 2; ++b)
-        if (core::host_alloc((void**) &m.hand[b], (size_t) rows * D * 4, cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "prefill: the layer split's hand-off buffers";
-            return false;
-        }
-    m.hand_rows = rows;
-    return true;
-}
-
-bool Prefill::drain_pipeline(std::string& err) {
-    bool ok = true;
-
-    if (next_run_.valid()) {
-        if (!next_run_.get()) {
-            err = next_err_;
-            ok = false;
-        }
-    }
-
-    if (next_ != nullptr) {
-        std::string tail_err;
-        if (!next_->drain_pipeline(tail_err)) {
-            if (ok) err = tail_err;
-            ok = false;
-        }
-    }
-
-    return ok;
-}
-
 void Prefill::set_layer_major(int64_t tokens) { g_layer_major_tokens = std::max<int64_t>(0, tokens); }
 int64_t Prefill::layer_major() { return g_layer_major_tokens; }
 
-// A layer-major read applies to a prompt of several streamed chunks read by this card alone, every layer here.
+// A layer-major read applies to a prompt of several streamed chunks.
 bool Prefill::layer_major_fits(int64_t n) const {
     const Impl& m = *impl_;
     return g_layer_major_tokens > 0 && m.g != nullptr && m.src != nullptr && n > m.T && m.T >= stream_all_min() &&
-           m.ring >= RING_MAX && stage_lb_ == 0 && stage_le_ == m.g->n_layers && next_ == nullptr &&
-           hand_in_ == nullptr && !rows_in_place_ && !keep_last_ && !m.pp && m.ring_peer == nullptr &&
-           m.remote_res == nullptr;
+           m.ring >= RING_MAX;
 }
 
 std::vector<Prefill::Group> Prefill::layer_major_groups(int64_t n, int64_t chunk, int64_t head, int64_t group) {
@@ -86,7 +40,7 @@ std::vector<Prefill::Group> Prefill::layer_major_groups(int64_t n, int64_t chunk
 }
 
 // Groups of the chunks the chunk-by-chunk read would cut (the head chunk, then chunk() each), each read layer by layer:
-// a pass is the stage [l, l + 1) over the group's chunks, its rows coming from and going to `lm_rows`.  The GDN and
+// a pass is layer l over the group's chunks, its rows coming from and going to `lm_rows`.  The GDN and
 // QSA state of a layer advances chunk after chunk as before; only the order of the layers and chunks changes.
 bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     Impl& m = *impl_;
@@ -121,27 +75,24 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         m.lm_rows_cap = want;
     }
     if (rows == nullptr) rows = m.lm_rows;
-    // the hooks a pass must not run, and the stage it borrows; put back however the read ends
+    // the hooks a pass must not run; put back, with every layer to run, however the read ends
     struct Restore {
         Prefill& p;
         decltype(Prefill::on_chunk) chunk;
         decltype(Prefill::on_layer) layer;
         decltype(Prefill::should_stop) stop;
-        int64_t head, lb, le;
-        bool single;
+        int64_t head, layers;
         ~Restore() {
             p.on_chunk = std::move(chunk);
             p.on_layer = std::move(layer);
             p.should_stop = std::move(stop);
             p.head_chunk_ = head;
-            p.stage_lb_ = lb;
-            p.stage_le_ = le;
-            p.single_chunk_ = single;
-            p.hand_in_ = nullptr;
+            p.pass_lb_ = 0;
+            p.pass_le_ = layers;
+            p.lm_in_ = nullptr;
             p.lm_out_ = nullptr;
         }
-    } restore{*this, std::move(on_chunk), std::move(on_layer), std::move(should_stop), head_chunk_, stage_lb_, stage_le_,
-              single_chunk_};
+    } restore{*this, std::move(on_chunk), std::move(on_layer), std::move(should_stop), head_chunk_, L};
     on_chunk = nullptr;
     on_layer = nullptr;
     should_stop = nullptr;
@@ -157,11 +108,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         const int32_t ple0[2] = {m.ss->ple_prev[0], m.ss->ple_prev[1]};
         for (int64_t l = 0; l < L; ++l) {
             if (restore.layer) restore.layer(l, L, b - a, pos0 + a);
-            stage_lb_ = l;
-            stage_le_ = l + 1;
-            hand_in_ = l == 0 ? nullptr : rows;
+            pass_lb_ = l;
+            pass_le_ = l + 1;
+            lm_in_ = l == 0 ? nullptr : rows;
             lm_out_ = rows;
-            single_chunk_ = b - a <= T;
             m.ss->ple_prev[0] = ple0[0];
             m.ss->ple_prev[1] = ple0[1];
             if (!run_impl(tokens + a, b - a, pos0 + a, err)) return false;
@@ -199,15 +149,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         impl_->warm.fut.wait();
     }
 
-    std::string drain_err;
-    const bool drain_ok = drain_pipeline(drain_err);
-
-    if (!body_ok) return false;
-    if (!drain_ok) {
-        err = drain_err;
-        return false;
-    }
-    return true;
+    return body_ok;
 }
 
 }  // namespace basalt::prefill

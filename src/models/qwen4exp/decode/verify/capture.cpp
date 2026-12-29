@@ -9,20 +9,18 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-// Whether the zero-doorbell graph is right for the next window: only while every expert of [lb_, le_) is in VRAM
+// Whether the zero-doorbell graph is right for the next window: only while every expert is in VRAM
 // now (the host table is the one the device copy was uploaded from).
 void Verifier::refresh_ar() {
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return;
-    const int64_t ne = g_->n_expert;
-    const int32_t* r = hits_.h_res + lb_ * ne;
-    const int64_t n = (le_ < 0 ? g_->n_layers : le_) * ne - lb_ * ne;
+    const int32_t* r = hits_.h_res;
+    const int64_t n = g_->n_layers * g_->n_expert;
     int32_t lo = 0;
     for (int64_t i = 0; i < n; ++i) lo = std::min(lo, r[i]);
     const bool off = lo < 0;
     if (off == ar_off_) return;
     ar_off_ = off;
-    basalt::log::info("basalt verify", "layers [%lld, %lld) %s", (long long) lb_,
-                 (long long) (le_ < 0 ? g_->n_layers : le_),
+    basalt::log::info("basalt verify", "layers [0, %lld) %s", (long long) g_->n_layers,
                  off ? "have experts out of VRAM: the doorbell graph runs the windows"
                      : "are 100% VRAM resident again: the zero-doorbell graph");
 }

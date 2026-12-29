@@ -38,7 +38,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         runtime_.drive.d.layers = 0;
         runtime_.drive.d.experts = 0;
         runtime_.drive.d.failed = false;
-        if (!runtime_.ver.run(T, win.data(), q, runtime_.win_pool_fn, runtime_.win_pool_user, outw.data(), e) || runtime_.drive.d.failed) {
+        if (!runtime_.ver.run(T, win.data(), q, drive_pool_multi, &runtime_.drive, outw.data(), e) || runtime_.drive.d.failed) {
             if (runtime_.drive.d.failed && runtime_.drive.d.fail) e = runtime_.drive.d.fail;
             return false;
         }

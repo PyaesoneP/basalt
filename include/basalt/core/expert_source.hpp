@@ -43,7 +43,6 @@ struct ExpertLayout;
 
 namespace basalt::core {
 
-class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
 class LoadPlan;
 
 /// The files the experts come from: the blobs, and (for the shared arena's fingerprint) the index and layout they
@@ -177,8 +176,8 @@ struct GpuPlanSink {
     /// Raises flag B: the PCIe groups of this layer are planned and the graph may stage them.
     void (*staged)(void* ctx) = nullptr;
     void* ctx = nullptr;
-    /// the window planned this layer on the device; ext_kind[i] is entry i's tier (0 CUDA0, 2 the peer, -1 the CPU).
-    /// The pool then computes only the CPU entries, publishes no plan and launches no peer.
+    /// the window planned this layer on the device; ext_kind[i] is entry i's tier (0 VRAM, 1 staged, -1 the CPU).
+    /// The pool then computes only the CPU entries, publishes no plan.
     const int32_t* ext_kind = nullptr;
     /// with ext_kind: entry i's routing weight (--route-skip-uncached reads it)
     const float* ext_w = nullptr;

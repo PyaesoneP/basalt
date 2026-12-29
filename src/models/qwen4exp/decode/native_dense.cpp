@@ -19,12 +19,6 @@
 
 namespace basalt::core {
 namespace {
-int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
-bool in_range(const std::string& name) {
-    if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
-    const int l = std::atoi(name.c_str() + 4);
-    return l >= g_layer_lb && l < g_layer_le;
-}
 bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -69,20 +63,14 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     }
 }
 
-bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool include_ple_key, int64_t layer_lo,
-                             int64_t layer_hi, uint64_t& out, std::string& err) {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
-        if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
-        const long l = std::strtol(name.c_str() + 4, nullptr, 10);
-        return l < layer_lo || l >= layer_hi;
-    };
+bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool include_ple_key, uint64_t& out,
+                             std::string& err) {
     out = 0;
     try {
         for (const auto& path : shards) {
             basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
-                if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                if (!eligible(tensor, include_ple_key)) continue;
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
@@ -97,33 +85,6 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
     }
 }
 
-bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bool include_ple_key, int64_t n_layers,
-                                      std::vector<uint64_t>& per_layer, uint64_t& shared, std::string& err) {
-    per_layer.assign((size_t) n_layers, 0);
-    shared = 0;
-    try {
-        for (const auto& path : shards) {
-            basalt::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || !basalt::kernels::native_mmvq_supported(tensor.type) ||
-                    tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
-                    tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
-                    continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
-                                                                                 (int) tensor.shape[1]);
-                const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
-                if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
-                else shared += bytes;
-            }
-        }
-        return true;
-    } catch (const std::exception& error) {
-        err = std::string("native dense: ") + error.what();
-        return false;
-    }
-}
-
-void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
 bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::string>& skip, std::string& err) {
     const std::string key = "blk.1.ple_key.weight";
     if (!skip.count(key)) return true;
@@ -145,13 +106,7 @@ constexpr uint64_t kSlabAlign = 256;   // matrices start at 256-byte offsets, as
 uint64_t NativeDense::slab_bytes(uint64_t plan_total) { return plan_total + kSlabAlign * 1024; }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi, void* slab_at, uint64_t slab_cap,
-                       LoadPlan* into) {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
-        if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
-        const long l = std::strtol(name.c_str() + 4, nullptr, 10);
-        return l < layer_lo || l >= layer_hi;
-    };
+                       bool include_ple_key, void* slab_at, uint64_t slab_cap, LoadPlan* into) {
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
@@ -159,7 +114,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<std::string> seen;
         // the bytes the uploads below will write (for the progress lines)
         uint64_t plan_total = 0;
-        if (!plan_bytes(shards, include_ple_key, layer_lo, layer_hi, plan_total, err)) return false;
+        if (!plan_bytes(shards, include_ple_key, plan_total, err)) return false;
         int load_dev = 0;
         if (cudaGetDevice(&load_dev) != cudaSuccess) load_dev = 0;
         LoadPlan own;   // every matrix's bytes, read after the checks below (or by the caller's pass)
@@ -244,8 +199,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
-                if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                if (!eligible(tensor, include_ple_key)) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }

@@ -71,24 +71,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     wt_ = &wt;
     head_ = head;
     window_R_ = window_R;
-    relay_src_ = nullptr;
-    if (window_R != nullptr) {
-        cudaPointerAttributes pa{};
-        if (cudaPointerGetAttributes(&pa, window_R) == cudaSuccess && pa.type == cudaMemoryTypeDevice &&
-            pa.device != device_) {
-            const size_t row = (size_t) (g_->hc * g_->n_embd) * sizeof(float);
-            if (own_R_ == nullptr &&
-                (cudaMalloc((void**) &own_R_, (size_t) max_t_ * row) != cudaSuccess ||
-                 cudaMalloc((void**) &relay_, (size_t) kRelayRows * row) != cudaSuccess)) {
-                err = "mtp: the row relay does not fit";
-                return false;
-            }
-            vram_ += (uint64_t) (max_t_ + kRelayRows) * row;
-            relay_src_ = window_R;
-            window_R_ = own_R_;
-        }
-        (void) cudaGetLastError();
-    }
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;

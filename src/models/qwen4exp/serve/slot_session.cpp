@@ -151,7 +151,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
         int32_t picks[MR] = {};
         for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
         if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
-        rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
+        rt.mtp.set_ple_session(rt.bslot_ss[(size_t) s.b_].get());
         s.n_dr_ = 0;
         if (ci < nfull) {
             rt.mtp.set_cum_th(s.cum_.th());

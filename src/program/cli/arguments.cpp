@@ -40,7 +40,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
         else if (a == "--max-context") { o.max_context = std::atoll(next("--max-context")); }
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
-        else if (a == "--diag-gpu-same") o.diag_gpu_same = true;
         else if (a == "--image-pad-id") { o.image_pad_id = std::atoll(next("--image-pad-id")); o.image_pad_given = true; }
         else if (a == "--greedy") o.greedy = true;
         else if (a == "--seed") {
@@ -95,10 +94,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
         }
         else if (a == "--gpu") o.gpu = next("--gpu");
-        else if (a == "--gpu-mode") o.gpu_mode = next("--gpu-mode");
-        else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--gpu-plan") o.gpu_plan = true;
-        else if (a == "--diag-gpu-cut") o.diag_gpu_cut = std::atoi(next("--diag-gpu-cut"));
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
@@ -153,7 +149,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { basalt::log::error("basalt", "--eos-ids: %s", e.c_str()); return 2; }
             o.stop_eos = true;
         }
-        else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--direct-cache-gib") {   // the application expert cache (include/basalt/core/ram_load.hpp)
             const char* raw = next("--direct-cache-gib");

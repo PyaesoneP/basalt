@@ -239,7 +239,7 @@ struct Options {
     std::vector<std::pair<std::string, std::string>> sets;
     std::vector<std::string> passthrough;
     std::string spec;                    // --spec N: the engine argument of the same name
-    std::string gpu, gpu_mode, gpu_share;   // --gpu, --gpu-mode, --gpu-share: the cards (gpu_select.hpp); one after -- wins
+    std::string gpu;                     // --gpu: the card (gpu_select.hpp); one after -- wins
     std::vector<std::string> decode;     // -t: conv, struct, prose
     std::vector<long long> depths;       // -p: prefill depths in tokens
     bool sel_decode = false, sel_prefill = false;
@@ -292,8 +292,7 @@ void usage(const std::string& engine) {
         "\n"
         "engine\n"
         "  --model FILE       a .basalt model file\n"
-        "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n"
-        "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode). Every\n"
+        "  --gpu N            the GPU, as for the server and the engine (default: GPU 0). Every\n"
         "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n"
         "                     rejects a bad one at startup); --print-command shows the command and exits\n"
         "  --engine BIN       engine binary (default: basalt beside this program, else the build's)\n"
@@ -361,8 +360,6 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--engine") o.engine = next("--engine");
         else if (a == "--spec") o.spec = next("--spec");
         else if (a == "--gpu") o.gpu = next("--gpu");
-        else if (a == "--gpu-mode") o.gpu_mode = next("--gpu-mode");
-        else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--hardware") o.hardware = true;
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
@@ -748,30 +745,18 @@ int main(int argc, char** argv) {
     if (o.model.empty()) for (const auto& a : o.passthrough) args.push_back(a);
     else merge_args(args, o.passthrough);
     const std::string model_path = o.model.empty() ? arg_value(args, "--model") : o.model;
-    // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
-    std::string gpu_value;
+    // the GPU, chosen here once as the server chooses it: the plan probes and the engine see it as GPU 0
     if (!model_path.empty()) {
         std::string gerr;
-        std::vector<basalt::program::GpuCard> used;
-        const auto given = [&](const char* flag, const std::string& own) { return has_arg(args, flag) ? arg_value(args, flag) : own; };
-        const std::string want = given("--gpu", o.gpu), mode = given("--gpu-mode", o.gpu_mode), share = given("--gpu-share", o.gpu_share);
-        if (!basalt::program::select_gpus(want, mode, share, "basalt-bench", gpu_value, used, gerr)) {
+        if (!basalt::program::select_gpu(has_arg(args, "--gpu") ? arg_value(args, "--gpu") : o.gpu, "basalt-bench", gerr)) {
             basalt::log::error("basalt-bench", "%s", gerr.c_str());
             return 2;
         }
-        set_arg(args, "--gpu", gpu_value);
-        if (!mode.empty()) set_arg(args, "--gpu-mode", mode);
-        if (!share.empty()) set_arg(args, "--gpu-share", share);
+        set_arg(args, "--gpu", "0");
     }
-    // the plan probes ask about these cards and not about GPU 0: on a box whose first visible card is not the main
-    // card's architecture - a Blackwell card with an older expert-tier peer, where enumeration may name the older
-    // one first - a probe at --gpu 0 plans an engine that could never start.
-    const std::string probe_gpu = gpu_value.empty() ? std::string("0") : gpu_value;
-    // the model, then the cards as the run has them (cards, mode, shares), then `tail`: what a plan probe passes the engine
+    // the model on that card, then `tail`: what a plan probe passes the engine
     const auto probe_args = [&](const std::string& model, const std::vector<std::string>& tail) {
-        std::vector<std::string> v = {"--model", model, "--gpu", probe_gpu};
-        for (const char* flag : {"--gpu-mode", "--gpu-share"})
-            if (has_arg(args, flag)) v.insert(v.end(), {flag, arg_value(args, flag)});
+        std::vector<std::string> v = {"--model", model, "--gpu", "0"};
         v.insert(v.end(), tail.begin(), tail.end());
         return v;
     };
@@ -877,7 +862,6 @@ int main(int argc, char** argv) {
 
     std::vector<Result> results;
     std::map<std::string, std::string> info;
-    std::string peer_line;
     std::string engine_args_text;
     std::string lossy;   // the engine's flags that change the model's output (its INFO lossy=), comma separated
     basalt::program::quality::Summary quality;
@@ -928,10 +912,6 @@ int main(int argc, char** argv) {
         if (eng.info.count("lossy")) lossy = eng.info["lossy"];
         if (si == 0) {
             info = eng.info;
-            std::ifstream lg(log_path);
-            std::string l;
-            while (std::getline(lg, l))
-                if (l.find("peer GPU") != std::string::npos && l.find("experts") != std::string::npos) peer_line = l;
         }
         const std::string eng_primary_bus = eng.info.count("gpus") ? eng.info["gpus"].substr(0, eng.info["gpus"].find(',')) : std::string();
         auto snap_primary = [&]() {
@@ -1356,7 +1336,6 @@ int main(int argc, char** argv) {
         j.begin_obj();
         for (const auto& kv : info) { j.key(kv.first); j.str(kv.second); }
         j.end_obj();
-        j.key("peer_tier"); j.str(peer_line);
         j.key("engine_args"); j.str(engine_args_text);
         j.key("lossy");   // the flags that change the model's output; empty for a run of the model as it is
         j.begin_arr();

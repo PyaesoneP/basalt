@@ -2,8 +2,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
-#include <functional>
-
 namespace basalt::models::qwen4exp::serve {
 
 // write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).  A swap
@@ -12,7 +10,6 @@ void QfnRuntime::save_profile(const char* why) {
     if (heat.empty()) return;
     std::vector<uint8_t> resident(host_res.size(), 0);
     for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-    for (const auto& p : pending) resident[(size_t) p.first] = 1;
     std::string e;
     // without the adaptive tier, the routing the RAM re-rank has counted since its last pass is not in `heat` yet
     std::vector<double> h = heat;
@@ -34,13 +31,8 @@ void QfnRuntime::save_profile(const char* why) {
 // are copied, in rounds of as many as the RAM copy has free places for.
 bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     const auto t0 = Clock::now();
-    if (drive.d.usage.empty() || !adapt_fast || host_res.empty()) {
-        e = "PROBE adapt: needs the adaptive tier on the main card (--adapt-every and --adapt-swaps above 0, "
-            "no layer split)";
-        return false;
-    }
-    if (!xpeers.empty() || (peer.valid() && peer.exclusive())) {
-        e = "PROBE adapt: not with more than one peer card or an exclusive peer tier";
+    if (drive.d.usage.empty() || host_res.empty()) {
+        e = "PROBE adapt: needs the adaptive tier (--adapt-every and --adapt-swaps above 0)";
         return false;
     }
     int every = o.adapt_every, swaps_n = o.adapt_swaps;
@@ -61,16 +53,13 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         e = "PROBE adapt: every and swaps must be at least 1, decay between 0 and 1";
         return false;
     }
-    for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) { e = "PROBE adapt: a prompt's loan is still out"; return false; }
-    // the target: (slot, residency index) per tier
-    std::vector<std::pair<int32_t, int32_t>> want_main, want_peer;
+    if (!loan.lent.empty()) { e = "PROBE adapt: a prompt's loan is still out"; return false; }
+    // the target: (slot, residency index)
+    std::vector<std::pair<int32_t, int32_t>> want;
     std::vector<int32_t> rank_new = prof_rank_start;
     if (pfile.empty()) {
         for (size_t i = 0; i < res_at_start.size(); ++i)
-            if (res_at_start[i] >= 0) want_main.emplace_back(res_at_start[i], (int32_t) i);
-        for (size_t i = 0; i < peer_at_start.size(); ++i)
-            if (peer_at_start[i] >= 0) want_peer.emplace_back(peer_at_start[i], (int32_t) i);
+            if (res_at_start[i] >= 0) want.emplace_back(res_at_start[i], (int32_t) i);
     } else {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         for (int64_t l = 1; l < g.n_layers; ++l)
@@ -82,17 +71,12 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
             e = "PROBE adapt: " + e;
             return false;
         }
-        if (peer_hot_share > 0) {
-            size_t at = 0, fill = 0;
-            (void) peer_hot_share_order(q, peer_hot_share, at, fill);
-        }
         // the start's slots in its ranking's order take the file's ranks in order
-        std::vector<int32_t> main_slots, peer_slots;
+        std::vector<int32_t> main_slots;
         for (const auto& pr : profile) {
             const size_t i = (size_t) pr.first * g.n_expert + pr.second;
             if (i >= res_at_start.size()) continue;
             if (res_at_start[i] >= 0) main_slots.push_back(res_at_start[i]);
-            else if (i < peer_at_start.size() && peer_at_start[i] >= 0) peer_slots.push_back(peer_at_start[i]);
         }
         std::vector<uint8_t> taken(res_at_start.size(), 0);
         size_t k = 0;
@@ -101,15 +85,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
             if (k >= main_slots.size()) break;
             if (i >= taken.size() || taken[i]) continue;
             taken[i] = 1;
-            want_main.emplace_back(main_slots[k++], (int32_t) i);
-        }
-        k = 0;
-        for (const auto& pr : q) {
-            const size_t i = (size_t) pr.first * g.n_expert + pr.second;
-            if (k >= peer_slots.size()) break;
-            if (i >= taken.size() || taken[i]) continue;
-            taken[i] = 1;
-            want_peer.emplace_back(peer_slots[k++], (int32_t) i);
+            want.emplace_back(main_slots[k++], (int32_t) i);
         }
         rank_new.assign(rank_new.size(), (int32_t) q.size());
         for (size_t r = 0; r < q.size(); ++r) {
@@ -118,16 +94,14 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         }
     }
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }
-    if (peer.valid()) peer.apply_pending(true);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     // the cells a longer prompt backed go back to the expert cache first: the slots it had at READY
     if (!kv_release(ss, 0, e)) { e = "PROBE adapt: " + e; return false; }
-    // the main card: an expert leaving a slot without a RAM place takes a free one first (as a round's swap)
+    // an expert leaving a slot without a RAM place takes a free one first (as a round's swap)
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const int64_t live_slots = xcache.slots();
     std::vector<int32_t> holder((size_t) live_slots, -1);   // slot -> residency index
@@ -138,37 +112,30 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     std::vector<std::pair<int32_t, int32_t>> todo, later;
     // a missing expert takes only a free slot its blob fits: with sized slots (layers of different blob sizes) a
     // smaller layer's slot would be overrun
-    const auto fits_in = [&](const basalt::core::ExpertCache& c) {
-        return [&c, &lay, n_expert = g.n_expert](size_t sl, int32_t i) {
-            const uint64_t* off = c.slot_offsets();
-            if (off == nullptr) return true;
-            const uint64_t end = sl + 1 < (size_t) c.full_slots() ? off[sl + 1] : (uint64_t) c.full_bytes();
-            return lay.blob_bytes(i / n_expert) <= end - off[sl];
-        };
+    const auto fits = [&](size_t sl, int32_t i) {
+        const uint64_t* off = xcache.slot_offsets();
+        if (off == nullptr) return true;
+        const uint64_t end = sl + 1 < (size_t) xcache.full_slots() ? off[sl + 1] : (uint64_t) xcache.full_bytes();
+        return lay.blob_bytes(i / g.n_expert) <= end - off[sl];
     };
-    const auto pair_up = [](const std::vector<std::pair<int32_t, int32_t>>& want, const std::vector<int32_t>& res,
-                            const std::vector<int32_t>& holder, std::vector<std::pair<int32_t, int32_t>>& out,
-                            const std::function<bool(size_t, int32_t)>& fits) {
-        std::vector<uint8_t> in_set(res.size(), 0);
-        for (const auto& w : want)
-            if (w.first >= 0 && w.first < (int32_t) holder.size()) in_set[(size_t) w.second] = 1;
-        std::vector<uint8_t> free_slot(holder.size(), 0);
-        for (size_t sl = 0; sl < holder.size(); ++sl) free_slot[sl] = holder[sl] < 0 || !in_set[(size_t) holder[sl]];
-        std::vector<int32_t> missing;
-        for (const auto& w : want) {
-            if (!in_set[(size_t) w.second] || res[(size_t) w.second] >= 0) continue;
-            if (free_slot[(size_t) w.first]) { out.push_back(w); free_slot[(size_t) w.first] = 0; }
-            else missing.push_back(w.second);
-        }
-        for (int32_t i : missing) {
-            size_t sl = 0;
-            while (sl < free_slot.size() && !(free_slot[sl] && fits(sl, i))) ++sl;
-            if (sl == free_slot.size()) continue;
-            out.emplace_back((int32_t) sl, i);
-            free_slot[sl] = 0;
-        }
-    };
-    pair_up(want_main, host_res, holder, todo, fits_in(xcache));
+    std::vector<uint8_t> in_set(host_res.size(), 0);
+    for (const auto& w : want)
+        if (w.first >= 0 && w.first < (int32_t) holder.size()) in_set[(size_t) w.second] = 1;
+    std::vector<uint8_t> free_slot(holder.size(), 0);
+    for (size_t sl = 0; sl < holder.size(); ++sl) free_slot[sl] = holder[sl] < 0 || !in_set[(size_t) holder[sl]];
+    std::vector<int32_t> missing;
+    for (const auto& w : want) {
+        if (!in_set[(size_t) w.second] || host_res[(size_t) w.second] >= 0) continue;
+        if (free_slot[(size_t) w.first]) { todo.push_back(w); free_slot[(size_t) w.first] = 0; }
+        else missing.push_back(w.second);
+    }
+    for (int32_t i : missing) {
+        size_t sl = 0;
+        while (sl < free_slot.size() && !(free_slot[sl] && fits(sl, i))) ++sl;
+        if (sl == free_slot.size()) continue;
+        todo.emplace_back((int32_t) sl, i);
+        free_slot[sl] = 0;
+    }
     struct Mv { int32_t slot, in, out; uint64_t off; bool xchg; };
     std::vector<Mv> mv;
     int64_t moved = 0, kept = 0;
@@ -255,20 +222,6 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     kept += (int64_t) todo.size();
     res_upload();
     relend();
-    int64_t peer_moved = 0;
-    if (peer.valid()) {
-        peer.apply_pending(true);
-        const std::vector<int32_t>& pres = peer.residency();
-        std::vector<int32_t> pholder((size_t) peer.cache().slots(), -1);
-        for (size_t i = 0; i < pres.size(); ++i)
-            if (pres[i] >= 0 && pres[i] < (int32_t) pholder.size()) pholder[(size_t) pres[i]] = (int32_t) i;
-        std::vector<std::pair<int32_t, int32_t>> pwant, pw;
-        for (const auto& sw : want_peer)
-            if (host_res[(size_t) sw.second] < 0) pwant.push_back(sw);
-            else ++kept;   // the main card holds it
-        pair_up(pwant, pres, pholder, pw, fits_in(peer.cache()));
-        if (!peer.place(pw, peer_moved, e)) { e = "PROBE adapt: " + e; return false; }
-    }
     // the adaptation and the draft policy start again, as after a load
     std::fill(drive.d.usage.begin(), drive.d.usage.end(), 0.0f);
     std::fill(heat.begin(), heat.end(), 0.0);
@@ -293,8 +246,8 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     o.adapt_decay = decay;
     o.adapt_decay_set = true;
     fast_decay = decay;
-    std::printf("PROBE end adapt every=%d swaps=%d decay=%.3f moved=%lld peer_moved=%lld kept=%lld ms=%.0f\n",
-                every, swaps_n, (double) decay, (long long) moved, (long long) peer_moved, (long long) kept,
+    std::printf("PROBE end adapt every=%d swaps=%d decay=%.3f moved=%lld kept=%lld ms=%.0f\n",
+                every, swaps_n, (double) decay, (long long) moved, (long long) kept,
                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
 }

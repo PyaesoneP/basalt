@@ -1,4 +1,4 @@
-// src/models/mistral5/model.cpp - loads a Mistral 5 pack: the dense weights to the main card, the embedding to mapped host
+// src/models/mistral5/model.cpp - loads a Mistral 5 pack: the dense weights to the card, the embedding to mapped host
 // memory, the context sized from what they leave, then the routed experts to Experts.
 #include "models/mistral5/model.hpp"
 
@@ -189,11 +189,6 @@ bool Mistral5Model::load(const program::CommonOptions& o, std::string& err, bool
     kv_ = o.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     if (o.kv_resident < 0) {
         err = "--kv-resident must be >= 0";
-        refused = true;
-        return false;
-    }
-    if (o.gpus.cards.size() > 1) {
-        err = "mistral5 runs on one card";
         refused = true;
         return false;
     }

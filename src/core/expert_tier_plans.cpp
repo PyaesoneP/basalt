@@ -15,8 +15,7 @@ namespace detail {
 
 bool make_cache_complement_plan(
     int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
-    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
+    const std::vector<std::pair<int32_t, int32_t>>& gpu_pairs,
     std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err) {
     offsets.clear();
     bytes = 0;
@@ -31,28 +30,18 @@ bool make_cache_complement_plan(
     }
     const size_t count = (size_t) n_layers * (size_t) n_expert;
     std::vector<uint8_t> omitted(count, 0);
-    auto mark_pairs = [&](const std::vector<std::pair<int32_t, int32_t>>& pairs, uint8_t bit,
-                          const char* label) -> bool {
-        for (const auto& pair : pairs) {
-            if (pair.first < 0 || pair.second < 0 || pair.first >= n_layers || pair.second >= n_expert) {
-                err = std::string("FileExpertSource: ") + label + " pair is outside the expert geometry";
-                return false;
-            }
-            const size_t index = (size_t) pair.first * (size_t) n_expert + (size_t) pair.second;
-            if ((omitted[index] & bit) != 0) {
-                err = std::string("FileExpertSource: duplicate ") + label + " pair in the cache complement plan";
-                return false;
-            }
-            if (bit == 2 && (omitted[index] & 1) != 0) {
-                err = "FileExpertSource: the primary and additional GPU expert tiers overlap";
-                return false;
-            }
-            omitted[index] |= bit;
+    for (const auto& pair : gpu_pairs) {
+        if (pair.first < 0 || pair.second < 0 || pair.first >= n_layers || pair.second >= n_expert) {
+            err = "FileExpertSource: a GPU pair is outside the expert geometry";
+            return false;
         }
-        return true;
-    };
-    if (!mark_pairs(primary_gpu_pairs, 1, "primary GPU") ||
-        !mark_pairs(additional_gpu_pairs, 2, "additional GPU")) return false;
+        uint8_t& held = omitted[(size_t) pair.first * (size_t) n_expert + (size_t) pair.second];
+        if (held != 0) {
+            err = "FileExpertSource: duplicate GPU pair in the cache complement plan";
+            return false;
+        }
+        held = 1;
+    }
     for (uint64_t blob_bytes : layer_blob_bytes) {
         if (blob_bytes == 0) {
             err = "FileExpertSource: cache complement layer has zero-sized expert blobs";

@@ -32,15 +32,11 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
 }  // namespace
 
 namespace {
-std::atomic<int> g_plan_device{-1};   // plan_sms_device
 std::atomic<int> g_plan_sms[64];      // per ordinal, 0 until read
 }  // namespace
 
-void plan_sms_device(int ordinal) { g_plan_device.store(ordinal, std::memory_order_relaxed); }
-
 int plan_sms(int ordinal) {
-    int dev = g_plan_device.load(std::memory_order_relaxed);
-    if (dev < 0) dev = ordinal;
+    int dev = ordinal;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
         dev = 0;
@@ -150,29 +146,6 @@ bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std
     }
     free_bytes = f;
     total_bytes = t;
-    return true;
-}
-
-bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
-    for (int ordinal : ordinals) {
-        uint64_t f = 0, t = 0;
-        if (!device_memory(ordinal, f, t, why)) return false;
-        int prev = 0;
-        cudaGetDevice(&prev);
-        const int d = ordinal < 0 ? prev : ordinal;
-        void* p = nullptr;
-        cudaError_t e = d == prev ? cudaSuccess : cudaSetDevice(d);
-        if (e == cudaSuccess) {
-            e = cudaMalloc(&p, 1ull << 20);
-            if (e == cudaSuccess) cudaFree(p);
-            if (d != prev) cudaSetDevice(prev);
-        }
-        if (e != cudaSuccess) {
-            why = device_fault("cudaMalloc of 1 MiB", e, d);
-            cudaGetLastError();
-            return false;
-        }
-    }
     return true;
 }
 

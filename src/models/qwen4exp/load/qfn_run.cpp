@@ -12,7 +12,7 @@
 
 namespace basalt::models::qwen4exp {
 
-int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+int run_engine(Options& o) {
     using namespace basalt::models::qwen4exp::generate;
     Context context;
     std::string& ppl_base = o.ppl_base;
@@ -71,22 +71,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
-    // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
-    // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
-    // layers, cut by the shares once the weights' sizes are known (layer_plan).
-    const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
-    // --diag-main-card-bits (the bitwise A/B against one card): a split card divides its kernels' work as the main card
-    // (CUDA0) does, so a stage on a smaller card computes its bits. Otherwise every card plans by its own SM count
-    if (split_mode && basalt::core::diagnostics().main_card_bits) basalt::core::plan_sms_device(0);
-    if (o.gpus.mode == basalt::program::GpuMode::Peer) {
-        o.peer_devices = o.gpus.peers();
-        o.peer_device = o.peer_devices.front();
-    }
-    // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
-    // only while no slot decodes
-    bool split_want = o.serve && o.peer_device >= 1;
-    basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * basalt::models::qwen4exp::active_shape().k, basalt::models::qwen4exp::active_shape().embd, basalt::models::qwen4exp::active_shape().ff));
-    basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
@@ -94,54 +78,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         basalt::log::warn("basalt serve", "conversation caching is disabled by %s",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
-    // Layer split (gpu-mode split): the later stages run layers [K_i, K_i+1) on the cards after the main one, cut by the shared
-    // driver (LayerSplit, model::SplitHooks) once the weights are sized (layer_plan), which also gives their devices.  KV
-    // streaming and images (the server's GPU encoder) run across a split, also with parking and --batch.  Across GPUs, not supported: lending cache slots to the prompt path (each stage's prompt
-    // path has its own buffers).  Parking saves every stage (SavedConversation::stage_images).
-    std::vector<int64_t> split_at;
-    std::vector<int> split_devs;
-    LayerSplit split;
-    bool split_same = false;   // both stages on one GPU, sharing everything: the hand-off's bit-exact A/B (--diag-gpu-same)
-    if (o.gpus.diag_same && !split_mode) {
-        basalt::log::error("basalt generate", "--diag-gpu-same needs gpu-mode split (and --diag-gpu-cut L, the layer the second stage starts at)");
-        return 2;
-    }
-    if (split_mode) {
-        if (!o.serve) {
-            basalt::log::error("basalt generate", "gpu-mode split runs Qwen3.8-Flash-Next with --serve");
-            return 2;
-        }
-        if (o.gpus.diag_same) {   // the split's reference: the same cut, the second stage on CUDA0 too, the second card untouched
-            if (o.gpus.diag_cut < 2) {
-                basalt::log::error("basalt generate", "--diag-gpu-same takes its cut from --diag-gpu-cut L, a layer from 2");
-                return 2;
-            }
-            if (o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0 && o.prompt_cache > 0) {
-                basalt::log::error("basalt serve", "conversation parking does not support a layer split on one GPU (--diag-gpu-same); "
-                                   "disable parking with --conversation-cache-mib 0");
-                return 2;
-            }
-            split_same = true;
-        }
-    }
-    bool multi_gpu = split_mode && !split_same;
-    // two stages with the drafter and one conversation at a time pipeline their windows: a second chain of verifiers over
-    // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
-    const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
-    constexpr int kPairMib0 = 280, kPairMibLater = 160;
-    if (pipe_want) o.vram_reserve_mib += kPairMib0;
     const bool in_place_exl3 = srcs.experts.empty() && !srcs.experts_idx.empty();
-    if (const auto code = cli::resolve_model_options(o, multi_gpu, in_place_exl3)) return *code;
+    if (const auto code = cli::resolve_model_options(o, in_place_exl3)) return *code;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
-    if (multi_gpu) {
-        if (o.expert_profile.empty()) {
-            basalt::log::error("basalt generate", "a layer split across GPUs needs a model with an expert profile");
-            return 2;
-        }
-        // A stage's prompt path borrows from that stage's own expert cache: the loan is the tail of the stage's own
-        // cache (see `PfPart` in the serve block), and outside the prompt that tail is expert cache, so a large chunk
-        // costs a stage nothing permanent.
-    }
     if (const auto code = cli::prepare_input_options(o)) return *code;
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
     basalt::core::qsa_set_kv_q4(o.kv == "q4_0" || o.kv == "nvfp4");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
@@ -165,7 +104,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     basalt::kernels::RopeScaling rope_cfg;
-    if (const auto code = cli::validate_generation_options(o, multi_gpu, vram_floor_mib())) return *code;
+    if (const auto code = cli::validate_generation_options(o, vram_floor_mib())) return *code;
 
     // Before anything else: every CPU expert kernel needs AVX2, and a CPU without it is refused by name here rather
     // than by an illegal instruction in the first expert.
@@ -263,13 +202,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (o.pcie_frac < 0.0) {
         const double base = 0.55;
-        std::string bursts;
-        const double bw = basalt::core::probe_h2d_gbps(&bursts);
+        const double bw = basalt::core::device_h2d_gbps(0);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
-                                 "(default %.2f)", bw, bursts.c_str(), o.pcie_frac, base);
+            basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device -> pcie_frac %.2f "
+                                 "(default %.2f)", bw, o.pcie_frac, base);
         } else {
             o.pcie_frac = base;
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
@@ -279,19 +217,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.o = &o;
     context.ppl_base = &ppl_base;
     context.ppl_out = &ppl_out;
-    context.chosen_cards = &chosen_cards;
     context.srcs = &srcs;
     context.model_file = &model_file;
     context.pack_files = &pack_files;
     context.expert_files = &expert_files;
-    context.split_want = &split_want;
-    context.split_at = &split_at;
-    context.split_devs = &split_devs;
-    context.split_same = &split_same;
-    context.split = &split;
-    context.multi_gpu = &multi_gpu;
-    context.pipe_want = &pipe_want;
-    context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
     context.rope_cfg = &rope_cfg;
     context.err = &err;

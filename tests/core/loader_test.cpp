@@ -406,30 +406,6 @@ void adjacent_device_allocations() {
     plan.append(other);
     check(plan.files().size() == 2 && plan.items().size() == 4 && plan.items()[2].file == 1 && plan.items()[3].file == 0,
           "an appended plan's files are taken in");
-    LoadPlan twice;   // a range a device item reads already becomes a copy of its destination; another stays a read
-    LoadItem e = a;
-    e.file = twice.file("unused");
-    e.conv = Conv::Bf16High;
-    twice.add(e);
-    LoadPlan image;
-    uint8_t img[8192];
-    LoadItem h;
-    h.file = image.file("unused");
-    h.off = e.off;
-    h.bytes = 4096;
-    h.conv = Conv::Bf16High;
-    h.host = img;
-    image.add(h);
-    h.off = 1 << 20;
-    h.host = img + 2048;
-    image.add(h);
-    const uint64_t before = twice.counted();
-    twice.append_reusing(image);
-    const auto& t = twice.items();
-    check(t.size() == 3 && t[2].from == nullptr && t[2].off == (1u << 20) && t[1].from == (const uint8_t*) e.dev &&
-              t[1].from_device == 0 && t[1].bytes == 2048 && t[1].conv == Conv::Copy && t[1].host == img,
-          "a range read for a device becomes a copy of it");
-    check(twice.counted() == before + 2048, "a copy counts nothing, a read its bytes");
     LoadPlan region;   // a device region's items to a host image of it
     uint8_t mirror[8192];
     LoadItem r = a;
@@ -685,43 +661,6 @@ void device(const TestFile& f) {
         check(ok, "device widened elements");
         cudaFree(d);
         cudaFree(w);
-    }
-    {   // a device read copied back to host memory and to a second allocation, in the same plan
-        constexpr uint64_t kLen = (9u << 20) + 5;
-        void* d = nullptr;
-        void* d2 = nullptr;
-        uint8_t* h = nullptr;
-        check(cudaMalloc(&d, kLen) == cudaSuccess && cudaMalloc(&d2, kLen) == cudaSuccess &&
-                  cudaHostAlloc((void**) &h, kLen, cudaHostAllocPortable) == cudaSuccess, "allocations");
-        LoadPlan plan;
-        LoadItem back;
-        back.from = (const uint8_t*) d;
-        back.from_device = 0;
-        back.bytes = kLen;
-        back.host = h;
-        back.count = 0;
-        plan.add(back);
-        LoadItem twin = back;
-        twin.host = nullptr;
-        twin.dev = d2;
-        twin.device = 0;
-        plan.add(twin);
-        LoadItem read;
-        read.file = plan.file(f.path);
-        read.off = 4097;
-        read.bytes = kLen;
-        read.dev = d;
-        plan.add(read);
-        Loader loader;
-        std::string err;
-        check(loader.run(plan, err), "device copies run");
-        std::vector<uint8_t> twin_back(kLen);
-        cudaMemcpy(twin_back.data(), d2, kLen, cudaMemcpyDeviceToHost);
-        check(std::memcmp(h, f.bytes.data() + 4097, kLen) == 0, "a device read copied to host memory");
-        check(std::memcmp(twin_back.data(), f.bytes.data() + 4097, kLen) == 0, "a device read copied to another allocation");
-        cudaFree(d);
-        cudaFree(d2);
-        cudaFreeHost(h);
     }
 }
 

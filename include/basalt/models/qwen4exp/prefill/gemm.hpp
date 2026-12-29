@@ -3,11 +3,9 @@
 // Every projection of a chunk of T tokens is Y[T, N] = X[T, K] . W[N, K]^T with W row-major (the GGUF / pack layout)
 // and FP32 outputs.  Weights are BF16 on the device - either already (the pack's BF16 tensors) or dequantized from
 // their native GGUF blocks into a reusable scratch (`dequant_bf16`) right before the product - and activations are
-// rounded to BF16, which is also what llama.cpp's batched CUDA path does.  Tensor-core GEMM through cuBLAS.  On the main
-// card each product runs one cublasLt algorithm chosen per weight shape (not per row count) with split-K 1, so a token's
-// bits do not depend on how many rows share its launch.  A card other than the main one (a prompt stage, a split's later
-// stage) runs the same algorithm under --diag-main-card-bits: a thin product's split of K follows the card's SMs, and
-// the stage must then read a prompt with the main card's bits.
+// rounded to BF16, which is also what llama.cpp's batched CUDA path does.  Tensor-core GEMM through cuBLAS.  Each
+// product runs one cublasLt algorithm chosen per weight shape (not per row count) with split-K 1, so a token's bits do
+// not depend on how many rows share its launch.
 #pragma once
 
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -74,14 +72,13 @@ private:
                  float beta, const char* what);
 
     void* handle_ = nullptr;
-    void* lt_ = nullptr;          ///< off the main card: the cublasLt handle the main card's algorithms run through
+    void* lt_ = nullptr;          ///< the cublasLt handle the pinned algorithms run through
     size_t ws_bytes_ = 0;
     void* stream_ = nullptr;
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
     void* workspace_ = nullptr;
     bool external_ = false;
-    int device_ = -1;
 };
 
 

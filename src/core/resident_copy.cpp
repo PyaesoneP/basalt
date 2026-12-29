@@ -3,7 +3,6 @@
 #include "basalt/core/resident_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/loader.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -106,10 +105,10 @@ void ResidentCopy::close() {
 
 bool ResidentCopy::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
     LoadPlan reads;
-    if (!plan_cache_complement(reads, cache, err, pin, additional_gpu_pairs, lend_from_slot, headroom_bytes, budget_bytes, rank))
+    if (!plan_cache_complement(reads, cache, err, pin, lend_from_slot, headroom_bytes, budget_bytes, rank))
         return false;
     Loader loader;
     if (!loader.run(reads, err)) {
@@ -121,7 +120,7 @@ bool ResidentCopy::pin_cache_complement(
 
 bool ResidentCopy::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
     bool allow_empty) {
     err.clear();
@@ -148,17 +147,17 @@ bool ResidentCopy::plan_cache_complement(
     std::transform(map_.layer_blob_bytes().begin(), map_.layer_blob_bytes().end(), layer_strides.begin(), stride);
     // The GPU cache's experts, and the bytes each slot's expert takes here (for the lend region below).
     const int64_t n_slots = cache.slots();
-    std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
+    std::vector<std::pair<int32_t, int32_t>> gpu_pairs;
     std::vector<int32_t> pair_slot;
     std::vector<uint64_t> slot_bytes((size_t) std::max<int64_t>(n_slots, 0), 0);
     std::vector<uint8_t> on_gpu((size_t) map_.n_layers() * (size_t) map_.n_expert(), 0);   // held by the cache (counted when filled)
-    primary_gpu_pairs.reserve((size_t) cache.resident());
+    gpu_pairs.reserve((size_t) cache.resident());
     pair_slot.reserve((size_t) cache.resident());
     for (int64_t layer = 0; layer < map_.n_layers(); ++layer) {
         for (int64_t expert = 0; expert < map_.n_expert(); ++expert) {
             const int32_t slot = cache.slot_of(layer, expert);
             if (slot == kNotResident) continue;
-            primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
+            gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
             on_gpu[(size_t) layer * (size_t) map_.n_expert() + (size_t) expert] = 1;
             pair_slot.push_back(slot);
             if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_strides[(size_t) layer];
@@ -166,8 +165,8 @@ bool ResidentCopy::plan_cache_complement(
     }
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
-    if (!detail::make_cache_complement_plan(map_.n_layers(), map_.n_expert(), layer_strides, primary_gpu_pairs,
-                                            additional_gpu_pairs, offsets, bytes, err)) return false;
+    if (!detail::make_cache_complement_plan(map_.n_layers(), map_.n_expert(), layer_strides, gpu_pairs,
+                                            offsets, bytes, err)) return false;
     const bool what_fits = budget_bytes == kResidentWhatFits;   // the soft mode's second try
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
     if (budget_bytes > 0) {
@@ -290,11 +289,11 @@ bool ResidentCopy::plan_cache_complement(
         if (keep_from < 0) keep_from = n_slots;
         if (keep_from < n_slots) {
             std::vector<std::pair<int32_t, int32_t>> core;
-            core.reserve(primary_gpu_pairs.size());
-            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
-                if (pair_slot[i] < keep_from) core.push_back(primary_gpu_pairs[i]);
+            core.reserve(gpu_pairs.size());
+            for (size_t i = 0; i < gpu_pairs.size(); ++i)
+                if (pair_slot[i] < keep_from) core.push_back(gpu_pairs[i]);
             if (!detail::make_cache_complement_plan(map_.n_layers(), map_.n_expert(), layer_strides, core,
-                                                    additional_gpu_pairs, offsets, bytes, err)) return false;
+                                                    offsets, bytes, err)) return false;
         }
     }
 
@@ -408,7 +407,7 @@ bool ResidentCopy::plan_cache_complement(
             load_plan.add(it);
         }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
-                                            lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
+                                            lend_from_slot, arena != nullptr && pin,
                                             register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
     complement_arena_ = arena;
@@ -531,11 +530,6 @@ bool ResidentCopy::finish_complement(bool unbuffered, std::string& err) {
                              "too%s", (long long) complement_lent_slots_, (long long) (n_slots - lend_from_slot),
                      complement_lent_slots_ < n_slots - lend_from_slot
                          ? " (the others are read from the file when lent: not enough RAM for them)" : "");
-    if (pc.additional_gpu > 0) {
-        basalt::log::info("basalt", "FileExpertSource: %zu experts held only by another GPU are not kept here (read from the "
-                             "file when needed)",
-                     pc.additional_gpu);
-    }
     return true;
 }
 

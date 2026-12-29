@@ -1,6 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_tail.cuh - the device-planned tail's own kernels for FP8 block-128 experts, and the
 // tail's launchers for those and for the EXL3 experts (one TU: dec_moe.cu). Both read the route's plan through DmTailLists
-// and write the CUDA0 tier's rows where the combine reads them.
+// and write the VRAM tier's rows where the combine reads them.
 #pragma once
 
 namespace basalt::kernels {

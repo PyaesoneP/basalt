@@ -2,7 +2,6 @@
 #include "basalt/core/file_expert_source.hpp"
 #include "basalt/core/expert_readers.hpp"
 #include "basalt/core/load_progress.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/core/pinned.hpp"

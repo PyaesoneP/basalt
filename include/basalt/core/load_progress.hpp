@@ -3,7 +3,7 @@
 //
 //   basalt load: planning                      the start is deciding where everything goes (nothing placed yet)
 //   basalt load: total <bytes>                 the bytes the whole start places, once, before any is placed
-//   basalt load: weights <done> <total>        every byte placed so far, wherever it went (a card, a second card, RAM)
+//   basalt load: weights <done> <total>        every byte placed so far, wherever it went (the card, RAM)
 //   basalt load: stages <target>...            where the pass will place, in order: each card (`cuda<N>`, the main
 //                                              card first, one card after the other), then `ram`; once, before the
 //                                              first `into`

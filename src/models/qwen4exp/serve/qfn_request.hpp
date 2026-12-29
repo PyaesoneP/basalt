@@ -24,7 +24,6 @@ public:
     int before_window(int T, int64_t pos);
     int32_t* history_stage() { return runtime_.hist_stage.data(); }
     void upload_history(int T) {
-        const basalt::core::OnDevice on_h(runtime_.hist_dev);
         cudaMemcpy(runtime_.d_hist, runtime_.hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
     }
@@ -33,7 +32,7 @@ public:
         basalt::core::decode_events().stamp(3);
     }
     void spawn_adapt(bool early);
-    void tier_before(int T, int e0, bool from_sfx);
+    void tier_before();
     void tier_after_commit();
     void tier_finish();
     /// The adaptive step of one window.
@@ -41,15 +40,14 @@ public:
     public:
         explicit TierStep(QfnRequest& request) : r_(request) {}
         ~TierStep() { r_.tier_finish(); }
-        void before_window(int T, int e0, bool from_sfx) { r_.tier_before(T, e0, from_sfx); }
+        void before_window() { r_.tier_before(); }
         void after_commit() { r_.tier_after_commit(); }
         void finish() { r_.tier_finish(); }
         bool ok() const { return r_.adapt_ok; }
     private:
         QfnRequest& r_;
     };
-    bool run_window(int T, int e0, int& TB);
-    bool take_held(int T);
+    bool run_window(int T, int e0);
     bool window_failed() const { return runtime_.drive.d.failed; }
     bool window_refused() const { return false; }
     const char* window_error() const {
@@ -58,21 +56,20 @@ public:
     void relax_note_forced(int a);
     int accept_drafts(int T);
     bool resample_row(int row, int64_t pos, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        return cv->resample_row(row, pos, bias, tok, e);
+        return runtime_.ver.resample_row(row, pos, bias, tok, e);
     }
-    bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
+    bool copy_logits(int row, float* out) { return runtime_.ver.copy_logits(row, out); }
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-        return cv->row_logprobs(row0, n, picks, top, out);
+        return runtime_.ver.row_logprobs(row0, n, picks, top, out);
     }
-    bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
+    void after_accept(int T, int a, bool from_sfx);
     void note_draft_probs(bool from_sfx);
     void stamp_before_commit() { basalt::core::decode_events().stamp(9); }
-    bool commit(int keep, std::string& e, int phase) { return cv->commit(keep, e, phase); }
+    bool commit(int keep, std::string& e, int phase) { return runtime_.ver.commit(keep, e, phase); }
     void on_token(int32_t tok) { if (runtime_.o.suffix_draft > 0) runtime_.sfx->append(tok); }
     void count_round() { ++runtime_.rounds; }
     template <class After>
-    bool draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch);
-    bool draft_fatal() const { return draft_failed; }
+    bool draft_next(int T, int a, int e0, bool from_sfx, bool will_draft, After& after_launch);
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0,
                        Clock::time_point tw1, Clock::time_point tw2);
     void mark_after_window() {
@@ -86,23 +83,18 @@ public:
     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }
     void shed_low() { runtime_.shed_if_low(); }
     void stamp_loop_end() { basalt::core::decode_events().stamp(2); }
-    void decode_end();
+    void decode_end() {}
 
 private:
     QfnRuntime& runtime_;
-    bool try_pair{};
     bool do_adapt{};
     bool adapt_ok{true};
     bool adapt_early{};
     std::atomic<int> adapt_go{0};
-    void* user_c{};
-    void* user_o{};
     FILE* draft_log{};
     FILE* tk_log{};
     float wprob[16]{};
     int wprob_n{};
-    bool draft_failed{};
-    using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};
     int64_t kv_need{};
     struct KeepRouted {   // only this admission's fits, while slots decode
@@ -110,7 +102,6 @@ private:
                 ~KeepRouted() { on = false; }
             };
     std::optional<KeepRouted> keep_routed;
-    std::optional<KeepRouted> defer_peer;
     bool kv_ok{};
     // `copied`: the copies already ran (and were waited for) on the overlapped read's thread, so only the table is left
     bool ov_copied{};
@@ -118,9 +109,6 @@ private:
     bool batch_fatal{};
     int64_t il_parts{};
     double il_ms{};
-    // ---- the prompt-time layer split: a part of the prompt longer than a chunk is read across the cards at the start's
-    // fixed cuts (split_part says when it cannot be); the chunk, its head chunk, the stage count and the cuts, or none
-    struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
     bool relax_on{};
     bool in_call{};
     int64_t relaxed_kept{};
@@ -131,22 +119,11 @@ private:
     int64_t sfx_windows{};
     int64_t sfx_drafts{};
     int64_t sfx_ok{};
-    basalt::core::Verifier* cv{};
-    basalt::core::Verifier* ov{};
-    struct HeldWindow { bool on = false; int T = 0; std::vector<int32_t> win, out; };
-    HeldWindow held{};
-    std::vector<int32_t> win_b{};
-    int n_chain{};
-    double full_ema{};
-    bool pair_hint{};
-    bool pair_req{};
-    int64_t pair_runs{};
-    int64_t pair_holds{};
     bool dec_timing{};
     struct DecSnap {
-        double wait, pool, host, plan, actq, jobs, run, peer_wait;
+        double wait, pool, host, plan, actq, jobs, run;
         double readwait, poolrun;   ///< the run section split: blob_wait stalls against the pool's execution
-        int64_t misses, entries, hits, pcie, peer;
+        int64_t misses, entries, hits, pcie;
         int64_t nwaits, nwaited;
         int64_t fills;              ///< blobs a file read had to produce, and their bytes
         int64_t skipped;            ///< entries --route-skip-uncached dropped
@@ -166,12 +143,7 @@ private:
     uint64_t file_bytes0{};
     int64_t decode_look0{};
     int64_t offload0{};
-    int adapt_age{};
-    bool applied_early{};
-    JobRunner apply_thr{};
     JobRunner adapt_thr{};
-    bool copy_live{};
-    bool copy_done{};
     struct TkStep { int n = 0; int32_t id[4] = {}; float p[4] = {}; };
     TkStep tk_prev[16]{};
     bool tk_valid{};
@@ -180,15 +152,11 @@ private:
     int64_t req_offload{};
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
-    bool refill_issue(PfPart& p, std::string& e, bool assign = true);
-    bool refill_wait(PfPart& p, std::string& e);
-    bool refill_one(PfPart& p, std::string& e);
+    bool loan_back(std::string& e);
     bool refill(std::string& e);
-    bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
+    bool lend(int64_t tokens, std::string& e);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);
     bool park_read(int64_t q, int ys, std::string& ye, int64_t chunk = 0);
-    SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
-    bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     DecSnap dec_snap();
     bool parse_begin() override;

@@ -2,7 +2,6 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -49,7 +48,6 @@ struct AheadWorker {
     std::function<bool(int64_t, int64_t, float*)> pass;
     ExpertSource* src = nullptr;
     const int32_t* host_res = nullptr;
-    PeerExperts* peer = nullptr;
     int64_t layer = 0, n_tok = 0, n_expert = 0;   // layer: the one predicted
     int k = 0;
     std::vector<float> z;
@@ -69,7 +67,6 @@ struct AheadWorker {
             pass = d.ahead_pass;
             src = d.src;
             host_res = d.host_res;
-            peer = d.peer;
             layer = l;
             n_tok = nt;
             n_expert = d.n_expert;
@@ -86,8 +83,7 @@ struct AheadWorker {
             lk.unlock();
             const int t = (int) layer, NE = (int) n_expert;
             auto skip = [&](int e) {
-                return (host_res != nullptr && host_res[(size_t) t * (size_t) NE + (size_t) e] >= 0) ||   // VRAM
-                       (peer != nullptr && peer->has(t, e));
+                return host_res != nullptr && host_res[(size_t) t * (size_t) NE + (size_t) e] >= 0;   // VRAM
             };
             int32_t pick[kReadAheadMost];
             int np = 0;
@@ -103,7 +99,7 @@ struct AheadWorker {
 
 // ================================ THE ADAPTER ================================
 
-// Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds.
+// Read-ahead for what the CPU tier may read from the file: every routed id the GPU does not hold.
 static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
     int32_t want[128];
     int64_t m = 0;
@@ -111,7 +107,6 @@ static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
         const int32_t e = ids[i];
         if (e < 0 || e >= d.n_expert) continue;
         if (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
-        if (d.peer != nullptr && d.peer->has(d.layers, e)) continue;
         bool seen = false;
         for (int64_t j = 0; j < m && !seen; ++j) seen = want[j] == e;
         if (!seen) want[m++] = e;
@@ -189,7 +184,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
     if (ext) {
         for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
-        for (int64_t i = 0; i < n; ++i) {   // the staged share's experts (kind 1: copied to CUDA0 over PCIe), once each
+        for (int64_t i = 0; i < n; ++i) {   // the staged share's experts (kind 1: copied to the GPU over PCIe), once each
             if (kind[i] != 1) continue;
             bool first = true;
             for (int64_t j = 0; first && j < i; ++j) first = !(kind[j] == 1 && ids[j] == ids[i]);
@@ -205,8 +200,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e))) ++nmiss;
+                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) ++nmiss;
             }
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers);
@@ -225,8 +219,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
-                } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
-                    kd = 2;                        // multi-GPU: the second GPU computes it
                 } else {
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
@@ -276,18 +268,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
             kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
-                       d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
-                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
-        }
-    }
-    if (d.peer != nullptr && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
-        std::string perr;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
-            basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
-            d.failed = true;
-            d.fail = "the peer GPU's experts could not be launched";
-            d.fail_layer = d.layers;
-            return;
+                       d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0 : -1;
         }
     }
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself
@@ -297,7 +278,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (kind[i] < 0) { any_cpu = true; break; }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
-        // a token whose experts all run on a GPU (CUDA0 or the peer) needs no CPU activation
+        // a token whose experts all run on the GPU needs no CPU activation
         for (int64_t t = 0; t < n_tok; ++t) {
             bool cpu = false;   // an id of -1 (dropped by the route tail skip) needs no activation
             for (int64_t j = t * k; j < (t + 1) * k; ++j) cpu |= kind[j] < 0 && ids[j] >= 0;
@@ -377,15 +358,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 return;
             }
             d.map.note((int) d.layers, (int) e);
-            if (kind[i] >= 0) {             // CUDA0, PCIe, or a peer result staged into this row below
+            if (kind[i] >= 0) {             // VRAM or PCIe
                 if (kind[i] == 0) ++d.cache_hits;
-                else ++d.offload_entries;   // PCIe or another GPU
-                if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
-                // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
+                else ++d.offload_entries;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU;
                 // ext: the GPU reads only the CPU rows
-                if (!(ext || (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
-                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                if (!ext && !gpu_zeroes_hits)
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }
@@ -453,16 +431,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.ms_poolrun += el(p0, nw());
                 at = end;
             }
-        }
-    }
-    if (d.peer != nullptr && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
-        std::string perr;
-        if (!d.peer->finish(out, perr)) {
-            basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
-            d.failed = true;
-            d.fail = "the peer GPU's experts failed";
-            d.fail_layer = d.layers;
-            return;
         }
     }
     const auto c4 = std::chrono::steady_clock::now();

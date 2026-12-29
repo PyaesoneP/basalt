@@ -66,7 +66,7 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     out[start + pair + n_rot / 2] = a * s + b * c;
 }
 }
-// one table per device (a layer split runs the rope kernels on several): set and read for the current device
+// one table per device: set and read for the current device
 namespace {
 constexpr int kMropeDevices = 64;
 std::atomic<const int32_t*> mrope_tab[kMropeDevices] = {};

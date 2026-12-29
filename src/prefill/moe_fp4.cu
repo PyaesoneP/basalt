@@ -956,7 +956,7 @@ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
     ck(cudaGetLastError(), "tails");
 }
 
-// the shared-memory opt-in is per device and per kernel (a layer split runs these on several, from different threads)
+// the shared-memory opt-in is per device and per kernel, and launches come from different threads
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void launch(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static std::atomic<bool> configured[64];
     int dev = 0;

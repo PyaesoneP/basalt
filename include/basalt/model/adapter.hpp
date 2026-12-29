@@ -8,11 +8,8 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
-#include "basalt/model/multi_gpu.hpp"
-#include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
-#include "basalt/program/gpu_select.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 
@@ -199,12 +196,12 @@ public:
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
     /// Starts and serves the model (or runs the CLI path) to the process's exit code.
-    virtual int run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const = 0;
+    virtual int run(program::CommonOptions& o) const = 0;
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
-    /// The model's name for the pack whose metadata is `gguf_kv` (--gpu-plan's "model", the GPU-mode refusals); empty for
+    /// The model's name for the pack whose metadata is `gguf_kv` (--gpu-plan's "model"); empty for
     /// a model that has none.
     virtual const char* model_name(const core::Json& gguf_kv) const {
         (void) gguf_kv;
@@ -215,8 +212,6 @@ public:
     /// The most parallel slots (--batch) the model batches: each slot's window takes at least one row of a batch window. A
     /// start asking for more is refused.
     virtual int max_slots() const = 0;
-    /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
-    virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule.
     struct PreTokenizer {

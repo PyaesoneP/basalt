@@ -28,7 +28,7 @@ bool MtpDrafter::draft_seq(int id, const float* R_rows, int T, const int32_t* to
             return false;
         }
     }
-    return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
+    return draft(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
 
 bool MtpDrafter::flush(int id, std::string& err) {

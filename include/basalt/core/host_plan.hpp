@@ -3,7 +3,7 @@
 // A model holds the RAM its later page-locked buffers take at their peak before its RAM tier or copy reads the free
 // memory, so the tier sizes beside them.  A part allocates its buffer with host_alloc where it would call
 // cudaHostAlloc: the held RAM goes back to the OS first, so the buffer replaces it and the free memory never drops
-// below what the tier left.  The buffer itself is allocated when the part makes it, so every card sees the same
+// below what the tier left.  The buffer itself is allocated when the part makes it, so the card sees the same
 // page-locked memory at each step as without the hold.
 #pragma once
 

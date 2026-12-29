@@ -8,19 +8,6 @@ using namespace mtp_detail;
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, int* n_drafts) {
-    if (relay_src_ != nullptr && T >= 1 && T <= max_t_) {
-        const OnDevice on_device(device_);
-        if (cudaMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp: relaying the window rows failed";
-            return false;
-        }
-    }
-    return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
-}
-
-bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
-                            float* probs, int* n_drafts) {
     const OnDevice on_device(device_);
     if (T < 1 || T > std::min(max_t_, basalt::kernels::kVerifyMaxT) || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
@@ -122,9 +109,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         pr[0] = pj;
         if (probs) probs[0] = pj;
         n = 1;
-        const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
-        chain_steps_ = max_steps;
-        for (int j = 1; j < max_steps && draft_keep(pr, j - 1, host_th); ++j) {
+        for (int j = 1; j < max_steps && draft_keep(pr, j - 1, cum_th); ++j) {
             if (!cond) {   // the conditional graph runs step j on the device by the same comparison
                 if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
                     cs_busy_ = true;
@@ -147,7 +132,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         }
         // the last draft is a window row only when it passed the cutoff; a row nobody needs would make the window's
         // PLE collect wait for its SSD read
-        if (draft_keep(pr, n - 1, host_th)) prefetch_ple(drafts[n - 1]);
+        if (draft_keep(pr, n - 1, cum_th)) prefetch_ple(drafts[n - 1]);
         decode_gaps().mark(8);
         // the skipped steps' nodes finish beside the next window; the profile stamps and the logits copy need the end
         const bool sync = !arrived || gstamp_ != nullptr || diag_ != nullptr;
@@ -182,42 +167,6 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     return true;
 }
 
-// The drafts the device made past the ones draft() waited for: its conditional graph runs the chain on while the host
-// does other work.  Those that have arrived are taken; the host never waits here, because a window on this card may be
-// holding its SMs until the host serves its rings, and the chain's kernels would wait behind it.
-cudaEvent_t MtpDrafter::done_event() {
-    const OnDevice on_device(device_);
-    if (ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) return nullptr;
-    cudaEventRecord(ev_done_, cs_);
-    return ev_done_;
-}
-
-int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
-    int n = have;
-    for (; n < chain_steps_ && n < kMtpChainMax; ++n) {
-        if (((volatile int32_t*) h_out_)[n] < 0) break;
-        basalt::platform::load_fence();
-        drafts[n] = ((volatile int32_t*) h_out_)[n];
-        if (probs) probs[n] = ((volatile float*) h_prob_)[n];
-    }
-    return n;
-}
-
-bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, std::string& err) {
-    *staged = R_rows;
-    if (relay_ == nullptr) return true;
-    if (n < 1 || n > kRelayRows) { err = "mtp: staging rows out of range"; return false; }
-    const OnDevice on_device(device_);
-    if (cudaMemcpyAsync(relay_, R_rows, (size_t) n * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = "mtp: staging the window rows failed";
-        return false;
-    }
-    *staged = relay_;
-    return true;
-}
-
 bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                             std::string& err, float* probs, int* n_drafts) {
     if (R_rows != window_R_) {
@@ -228,7 +177,7 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
             return false;
         }
     }
-    return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
+    return draft(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
 
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
@@ -243,7 +192,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
             return false;
         }
     std::vector<int32_t> toks((size_t) T, token);
-    return draft_rows(T, toks.data(), cell, 0, drafts, err, probs, n_drafts);
+    return draft(T, toks.data(), cell, 0, drafts, err, probs, n_drafts);
 }
 
 

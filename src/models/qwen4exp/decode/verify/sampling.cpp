@@ -4,7 +4,6 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -19,8 +18,6 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
-    if (next_ && !next_->set_logit_bias(bias, err)) return false;
-    if (next_) return true;   // an earlier stage: the head, and so the sampling, is on the last one
     const OnDevice on_device(device_);
     if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
         err = "logit_bias: the vocabulary size does not match";
@@ -53,8 +50,7 @@ int Verifier::head_keep() const {
 }
 
 void Verifier::set_head_keep(int keep) {
-    // the window records the two-stage head only where it ends the model, without the head split
-    const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_);
+    const bool on = head_keep_d_ != nullptr;   // the window records the two-stage head
     head_screened_ = on && keep > 0;
     if (!on || keep == head_keep_set_) return;
     cudaMemsetAsync(head_keep_d_, keep, 1, cs_);   // the low byte: the value is 0..64, the rest of the word is 0
@@ -77,7 +73,7 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
         err = "verify head: the exact pass failed";
         return false;
     }
-    if (head_ == nullptr || !head_->loaded() || head_->type() != 14 || vhead_scratch_ == nullptr || hs_rows_ > 0 ||
+    if (head_ == nullptr || !head_->loaded() || head_->type() != 14 || vhead_scratch_ == nullptr ||
         g_ == nullptr || !q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, T))
         return true;                         // this window's head was exact
     const OnDevice on_device(device_);
@@ -95,7 +91,6 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
 }
 
 bool Verifier::reserve_wide_sampler(std::string& err) {
-    if (next_ != nullptr) return next_->reserve_wide_sampler(err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
     if (basalt::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
     err = "the sampler has no VRAM for a list longer than 64 entries (top_k 0 or above 64): about " +
@@ -104,7 +99,6 @@ bool Verifier::reserve_wide_sampler(std::string& err) {
 }
 
 bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
-    if (next_ != nullptr) return next_->resample_row(t, pos0, bias, token, err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
     if (head_logits_ == nullptr || t < 0 || bias.size() != (size_t) n_vocab_) { err = "resample_row: no such row or a bad bias"; return false; }
     if (!head_exact_again()) { err = "resample_row: the exact head failed"; return false; }   // the mask reads every row
@@ -139,7 +133,6 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
 
 bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host) {
     using basalt::kernels::kLogprobStride;
-    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
     if (head_screened_ && !head_exact_again()) return false;
@@ -161,7 +154,6 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
-    if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
     if (head_screened_ && (!head_exact_again() || cudaStreamSynchronize(cs_) != cudaSuccess)) return false;
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),

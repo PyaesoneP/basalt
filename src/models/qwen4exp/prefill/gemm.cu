@@ -51,8 +51,7 @@ cublasHandle_t g_prepared[16] = {};
 // cublasLt. A shape whose algorithm is not valid at every probed width takes cublasGemmEx at every width instead: never
 // one width the pinned algorithm and another the heuristic. A width the probe did not cover can still reject the
 // algorithm at run time; that width alone falls back to cublasGemmEx and says so once per shape, because its bits can
-// then differ from a pinned width's. The plan is shared by every stage's Gemm, so a peer prompt stage that
-// --diag-main-card-bits asks to match the main card runs it too, at every width.
+// then differ from a pinned width's. The plan is shared by every Gemm.
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
@@ -69,16 +68,13 @@ struct Pinned {
 
 std::mutex g_pin_mu;
 std::map<std::tuple<int, int64_t, int64_t, int64_t>, Pinned> g_pinned;
-cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the heuristic runs there
+cublasLtHandle_t g_pin_lt = nullptr;   // the heuristic's handle
 
 Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
     if (p.tried) return p;
     p.tried = true;
-    int cur = 0;
-    cudaGetDevice(&cur);
-    cudaSetDevice(0);                       // the heuristic of the card that must define the bits
     if (g_pin_lt == nullptr && cublasLtCreate(&g_pin_lt) != CUBLAS_STATUS_SUCCESS) g_pin_lt = nullptr;
     const cudaDataType_t dt = (cudaDataType_t) type;
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
@@ -132,8 +128,6 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
         basalt::log::warn("basalt", "prefill gemm: no one algorithm for a %lld x %lld product at every window width: "
                                     "cublasGemmEx runs every width (a chunk's bits may depend on its width)",
                            (long long) N, (long long) K);
-    cudaSetDevice(cur);
-    (void) cudaGetLastError();
     return p;
 }
 
@@ -191,7 +185,6 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     cublasHandle_t h = nullptr;
     int dev = 0;
     cudaGetDevice(&dev);
-    device_ = dev;
     if (dev >= 0 && dev < 16 && g_prepared[dev] != nullptr) {
         h = g_prepared[dev];
         g_prepared[dev] = nullptr;
@@ -206,7 +199,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
     note(cublasSetWorkspace(h, workspace_, ws_bytes), "cublasSetWorkspace");
-    // the main card's pinned algorithm runs through this handle; a peer takes it under --diag-main-card-bits
+    // the pinned algorithm runs through this handle
     note(cublasLtCreate((cublasLtHandle_t*) &lt_), "cublasLtCreate");
     note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
     scratch_ = scratch;
@@ -224,8 +217,6 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     // every failure names the call and the real status, so "no VRAM" can be told from a broken install
-    int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) device_ = dev;
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
@@ -265,9 +256,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
     const float alpha = 1.0f;
-    if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
-        // The shape's one algorithm, whatever this launch's width. A peer stage keeps its own cuBLAS choice unless the
-        // diagnostic asks it to read with the main card's bits, as before.
+    if (lt_ != nullptr) {
+        // the shape's one algorithm, whatever this launch's width
         Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
             const auto bc = pinned_layouts(p, type, N, K, T, ldy);

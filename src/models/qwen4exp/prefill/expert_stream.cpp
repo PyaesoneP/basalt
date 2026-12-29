@@ -4,7 +4,6 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <utility>
@@ -12,23 +11,6 @@
 
 namespace basalt::prefill {
 using namespace detail;
-
-// set_ring_remote: an expert with no pinned host copy that the other card's cache holds (its blob there), or null
-const uint8_t* Prefill::Run::remote_blob(int64_t l, int32_t e) {
-    if (m.remote_res == nullptr || m.src == nullptr || m.src->pinned(l, e)) return nullptr;
-    const int32_t s = m.remote_res[(size_t) l * m.g->n_expert + e];
-    return s >= 0 ? m.remote_cache->device_slot(s) : nullptr;
-}
-
-const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e) {
-    // --peer-exclusive: an expert only the peer holds has no host copy.  It is copied from the peer's
-    // memory into a staging slot; so is one set_ring_remote's card holds without a pinned host copy.
-    // The blob on the other card, or null.
-    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) return nullptr;
-    if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e))
-        return m.ring_peer->slot_ptr(l, e);
-    return remote_blob(l, e);
-}
 
 // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
 bool Prefill::Run::Chunk::Experts::Group::start_staging() {
@@ -40,7 +22,6 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
         for (size_t j = 0; j < order.size(); ++j) {
             const int32_t e = order[j];
             if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-            if (other_card(e) != nullptr) continue;
             if (m.src->pinned(l, e)) continue;
             job_of[j] = (int) js.size();
             Stager::Job pj;
@@ -69,17 +50,10 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const int sl = stage_next;
     stage_next = (stage_next + 1) % STAGE;
     const auto th = Clock::now();
-    const uint8_t* via = other_card(e);
-    const bool pinned = via == nullptr && m.src->pinned(l, e);
+    const bool pinned = m.src->pinned(l, e);
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
-    if (via != nullptr) {
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
-        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device,
-                                 (size_t) lay.blob_bytes(l), m.copy);
-        ++owner.stats_.experts_dma;
-    } else if (pinned) {
+    if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
         cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
@@ -114,9 +88,8 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             const int32_t e = order[j];
             if (stage_of[j] < 0) {
                 ++owner.stats_.experts_resident;
-                const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
-                const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : m.ring_peer->slot_ptr(l, e);
-                if (!compute(j, bd, -1)) return false;
+                const int32_t rs = m.host_res[(size_t) l * m.g->n_expert + e];   // resident: stage_one left it alone
+                if (!compute(j, m.cache->device_slot(rs), -1)) return false;
             } else {
                 cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
@@ -153,7 +126,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                 const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
                                        : nullptr;
-                if (bp == nullptr) { err = "prefill: an expert is neither resident, streamed nor on the peer"; return false; }
+                if (bp == nullptr) { err = "prefill: an expert is neither resident nor streamed"; return false; }
                 ++owner.stats_.experts_resident;
                 if (!compute(j, bp, -1)) return false;
                 if (group_gather && gg_nslots == 0) give_back(consumed);

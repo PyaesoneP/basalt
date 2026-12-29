@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
-#include "basalt/core/peer_experts.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -15,11 +14,6 @@ bool Prefill::Run::Chunk::Experts::execute() {
         Group group(*this);
         if (!group.execute()) {
             if (cpu_fut.valid()) (void) cpu_fut.get();
-            if (peer_now) {
-                std::string jerr;
-                (void) ppc->share->join(m.cs, jerr);
-                peer_now = false;
-            }
             return false;
         }
     }
@@ -30,7 +24,6 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
     if (!group()) return false;
     if (!cpu_start()) return false;
     prepare_products();
-    if (!peer_experts()) return false;
     if (!start_staging()) return false;
     return walk();
 }

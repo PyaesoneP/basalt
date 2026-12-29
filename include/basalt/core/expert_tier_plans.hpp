@@ -22,12 +22,11 @@ inline uint64_t cache_complement_stride(uint64_t bytes, uint64_t alignment) {
 /// Sentinel used by the pure complement planner for a blob that remains in the mmap fallback.
 inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 
-/// Build compact offsets for experts absent from both the primary GPU cache and an optional second GPU tier.
+/// Build compact offsets for the experts the GPU cache does not hold.
 /// Kept CPU-only so selection and byte accounting can be tested without initializing a GPU.
 bool make_cache_complement_plan(
     int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
-    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
+    const std::vector<std::pair<int32_t, int32_t>>& gpu_pairs,
     std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err);
 
 /// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.

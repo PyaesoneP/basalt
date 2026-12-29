@@ -174,7 +174,7 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
     // the pack agree, which no per-tensor shape check can see.
     if (n_qsa != g.n_qsa_layers() || n_gdn != g.n_gdn_layers()) {
         char buf[256];
-        std::snprintf(buf, sizeof buf, "layer split is %lld QSA / %lld GDN, the geometry says %lld / %lld",
+        std::snprintf(buf, sizeof buf, "layers are %lld QSA / %lld GDN, the geometry says %lld / %lld",
                       (long long) n_qsa, (long long) n_gdn, (long long) g.n_qsa_layers(),
                       (long long) g.n_gdn_layers());
         err = buf;

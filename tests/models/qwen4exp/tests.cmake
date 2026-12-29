@@ -77,12 +77,6 @@ basalt_test(conversation_snapshot_test gpu
             LIBS model_qwen4exp_engine
             SKIP77
             TIMEOUT 120)
-# the prompt-time layer split's state moves (a layer range into a prompt session, back, into a checkpoint)
-basalt_test(prompt_split_state_test gpu
-            SOURCES tests/core/prompt_split_state_test.cpp
-            LIBS model_qwen4exp_engine
-            SKIP77
-            TIMEOUT 300)
 # the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, the hc8 table
 basalt_test(model_file_test cpu SOURCES tests/core/model_file_test.cpp LIBS model_qwen4exp_engine TIMEOUT 60)
 # the elastic-KV regrow publishes only refills whose copies landed (host only)
@@ -133,20 +127,6 @@ set_tests_properties(generate_prompt_test PROPERTIES TIMEOUT 900 SKIP_RETURN_COD
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 basalt_test(dec_gdn_parity gpu
             SOURCES tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
-            LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
-            INCLUDES ${_gpu_include_directories}
-            SKIP77)
-# a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
-# no model; --bench)
-basalt_test(gdn_head_split_parity gpu
-            SOURCES tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp
-            LIBS model_qwen4exp_kernels artifact ${_gpu_runtime_target}
-            INCLUDES ${_gpu_include_directories}
-            SKIP77)
-# the peer table update by kernel and the counter zeroing against the span copy and memset they replace, bitwise
-# (GPU, synthetic, no model; --bench times each behind a burst of expert copies on another stream)
-basalt_test(dm_table_put_parity gpu
-            SOURCES tests/models/qwen4exp/kernels/dm_table_put_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories}
             SKIP77)
@@ -526,10 +506,6 @@ basalt_test(prefill_fp4_test gpu
             SKIP77
             TIMEOUT 300)
 
-basalt_test(ds41_peer_parity gpu
-            SOURCES tests/kernels/ds41_peer_parity.cpp
-            LIBS model_qwen4exp_engine kernels kernels_cpu core ${_gpu_runtime_target}
-            INCLUDES ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
 add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
 target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})

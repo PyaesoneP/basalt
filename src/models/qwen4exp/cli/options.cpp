@@ -29,11 +29,11 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
     return {key + ".prof"};
 }
 
-std::optional<int> resolve_model_options(Options& o, bool multi_gpu, bool in_place_experts) {
+std::optional<int> resolve_model_options(Options& o, bool in_place_experts) {
     // Built-in defaults for what is given nowhere: the fastest settings that need no knowledge of the machine.
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
-    // of a server on one card runs a round every window.  An explicit flag always wins.
+    // of a server runs a round every window.  An explicit flag always wins.
     // An EXL3 pack runs its experts in verify windows only.  Its drafter's head is rebuilt from the EXL3 output head's
     // rows at bind (MtpDrafter::bind_requant); wider windows change an EXL3 pack's rounding, so without --spec it decodes
     // in one-row windows, its plain decode, and drafts only when asked.
@@ -49,7 +49,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu, bool in_pla
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }
-    if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
+    if (!o.adapt_every_given && o.serve) o.adapt_every = 1;
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         basalt::log::error("basalt generate", "--shared-expert-arena backs the resident arena and cannot be used with --mmap-experts");
         return 2;
@@ -94,7 +94,7 @@ std::optional<int> prepare_input_options(Options& o) {
     return std::nullopt;
 }
 
-std::optional<int> validate_generation_options(const Options& o, bool multi_gpu, int min_vram_reserve_mib) {
+std::optional<int> validate_generation_options(const Options& o, int min_vram_reserve_mib) {
     // positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
         basalt::log::error("basalt generate", "--max-context must be below 2^31");
@@ -125,24 +125,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
                              "everything is loaded; the smallest safe value is %d", o.vram_reserve_mib, min_vram_reserve_mib);
         return 2;
     }
-    if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
-        basalt::log::error("basalt generate", "--peer-exclusive needs a second GPU (--gpu 0,1 --gpu-mode peer), --resident-experts and --serve");
-        return 2;
-    }
-    if (o.peer_exclusive && o.peer_devices.size() > 1) {
-        basalt::log::error("basalt generate", "--peer-exclusive runs with one peer card (--gpu 0,1 --gpu-mode peer)");
-        return 2;
-    }
-
-    // The whole-model graph measurements replay every layer through CUDA0's session, which a layer split carves to
-    // CUDA0's own range - the answer would read another stage's state.  Refused here rather than at the call, so
-    // the reason is visible before the model is loaded.
-    if (multi_gpu && (o.gpu_only_full || o.gpu_stages)) {
-        basalt::log::error("basalt generate", "--gpu-only-full and --gpu-stages replay the whole model through one "
-                             "session, which a layer split does not have; run them on one GPU (--gpu 0)");
-        return 2;
-    }
-
     return std::nullopt;
 }
 

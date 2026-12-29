@@ -46,15 +46,7 @@ int model(Context& context) {
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
     basalt::core::Loader loader;
-    {   // its copy streams on the cards whose weights are read before their caches are sized (the main card, a layer
-        // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
-        std::vector<int> devices;
-        if (*context.multi_gpu) devices = o.gpus.peers();   // (the cut comes later; every card runs a stage)
-        devices.push_back(0);
-        std::sort(devices.begin(), devices.end());
-        devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
-        if (!loader.prepare(devices, err)) return fatal_start_error(err);
-    }
+    if (!loader.prepare({0}, err)) return fatal_start_error(err);   // its copy streams, before anything is sized
     context.reads = &reads;
     context.after = &after;
     context.loader = &loader;
@@ -95,7 +87,6 @@ int model(Context& context) {
         skip.insert("token_embd.weight");
     }
     std::vector<std::pair<int32_t, int32_t>> profile;
-    double peer_hot_share = 0;   // the peer's share of the hot pairs the profile was reordered for (0: none)
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         // --expert-profile-save's file from an earlier run of this model: the start places what that run's adaptive
@@ -123,22 +114,10 @@ int model(Context& context) {
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the file).
         // `--expert-cache 0` means auto: the profile ranks every pair.
         if (o.expert_cache == 0) o.expert_cache = -1;
-        // Multi-GPU: the main card keeps the hottest pairs and one peer takes the pairs after its own.  With gpu-share given
-        // on two cards the hottest are interleaved main/peer by the peer's share (peer_hot_share_order), so both cards
-        // compute routed experts every layer.
-        if (o.peer_device >= 1 && o.peer_devices.size() == 1 && o.gpus.given.size() == 2) {
-            size_t at = 0, fill = 0;
-            peer_hot_share = o.gpus.given[1];
-            const size_t n_moved = peer_hot_share_order(profile, peer_hot_share, at, fill);
-            if (at > 0)
-                basalt::log::info("basalt generate", "peer hot share %.2f (gpu-share): %zu of the first %zu ranked pairs moved "
-                                     "behind rank %zu (the peer's)", peer_hot_share, n_moved, at, fill);
-        }
         basalt::log::info("basalt generate", "profile %s: %zu ranked pairs, built for %lld slots",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
     }
-    // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs
-    // in `profile` below).  Empty without --expert-profile-save.
+    // the whole ranking as loaded, the prior of --expert-profile-save's order.  Empty without --expert-profile-save.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
 
@@ -146,7 +125,6 @@ int model(Context& context) {
     context.K = &K;
     context.skip = &skip;
     context.profile = &profile;
-    context.peer_hot_share = &peer_hot_share;
     context.profile_loaded = &profile_loaded;
     return layer_plan(context);
 }
