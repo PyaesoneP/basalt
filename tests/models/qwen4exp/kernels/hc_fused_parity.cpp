@@ -324,6 +324,9 @@ int main(int argc, char** argv) {
                 }
                 // repeated launches (the counters must come back to zero) give the same bits
                 reset(1);
+                // without the residual update, shorter windows first: the counters are reused across widths
+                if (!apply && T > 1)
+                    for (int rep = 0; rep < 16; ++rep) run(1, 1 + rep % (T - 1), false, inject, router);
                 for (int i = 0; i < 3; ++i) {
                     cudaMemcpyAsync(o[1].R, R.data(), (size_t) T * D * 4, cudaMemcpyHostToDevice, s);
                     run(1, T, apply, inject, router);
