@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 // the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
@@ -129,20 +131,27 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
-    if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
+    if (!xcache.segmented()) return true;
+    // A full-size cache may still owe slots their experts: a refill whose copies failed left its entries listed.
+    const bool owed = std::any_of(vram_evicted.begin(), vram_evicted.end(),
+                                  [&](const auto& p) { return p.second < xcache.slots(); });
+    if (xcache.mapped_bytes() >= xcache.full_bytes() && !owed) return true;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
-    if (room <= 0) return true;
+    if (room <= 0 && !owed) return true;
     std::string gerr;
-    (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
+    if (room > 0) (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
     const int64_t live = xcache.slots();
+    std::vector<char> queued(host_res.size(), 0);   // a pass takes each expert once, though host_res is not written yet
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.ram().complement_ready() || src.ram().has_resident(l, ex)) &&
-               !(peer.valid() && peer.has(l, ex));
+        return !queued[(size_t) j] && host_res[(size_t) j] < 0 &&
+               (!src.ram().complement_ready() || src.ram().has_resident(l, ex)) && !(peer.valid() && peer.has(l, ex));
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
+    std::vector<basalt::core::ExpertCache::QueuedFill> fills;
+    std::vector<std::pair<int64_t, int32_t>> refilled;   // (expert, slot): published only after the copies land
     std::string ferr;
     for (const auto& [i, slot] : vram_evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -159,17 +168,14 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         }
         if (pick < 0) continue;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-        if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
-            std::string drain_err;
-            xcache.sync_queued(drain_err, /*drain_on_failure=*/true);   // earlier copies finish before slots are reused
-            e = "elastic KV: refilling the cache failed: " + ferr;
-            return false;
-        }
-        host_res[(size_t) pick] = slot;
+        if (b == nullptr) { e = "elastic KV: refilling the cache failed: an expert has no host copy"; return false; }
+        fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
+        queued[(size_t) pick] = 1;
+        refilled.emplace_back(pick, slot);
     }
+    if (!xcache.fill_slots_queued(fills, ferr)) { e = "elastic KV: refilling the cache failed: " + ferr; return false; }
+    for (const auto& [pick, slot] : refilled) host_res[(size_t) pick] = slot;
     vram_evicted.swap(keep_out);
-    if (!xcache.sync_queued(ferr, /*drain_on_failure=*/true)) { e = "elastic KV: " + ferr; return false; }
     res_upload();
     relend();
     return true;

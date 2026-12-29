@@ -178,6 +178,12 @@ public:
     /// With `drain_on_failure`, a failed stream wait also waits on the device, so no queued copy is still
     /// writing when the caller reuses the slots. A failed stream wait still returns false.
     bool sync_queued(std::string& err, bool drain_on_failure = false);
+    /// One fill for `fill_slots_queued`: a slot, its host blob and the blob's own size.
+    struct QueuedFill { int32_t slot; const uint8_t* host; int64_t bytes; };
+    /// Queue every fill, then wait. A failed issue drains the copies already queued, and a failed wait drains
+    /// on the device, so no copy is still writing when the caller reuses the slots. The caller publishes its
+    /// own tables only on success; a failure leaves them as they were.
+    bool fill_slots_queued(const std::vector<QueuedFill>& fills, std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
