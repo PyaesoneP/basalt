@@ -1,6 +1,6 @@
 """OpenAI, Anthropic and Responses endpoints over engines that map token ids to tokens, one model loaded at a time.
 
-    basalt serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0,1] [--api-key KEY] ...
+    basalt serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0] [--api-key KEY] ...
     python -m serve.server --model FILE.basalt --engine-bin bin/basalt ...
     python -m serve.server --config config.json          (each entry of its "models" is one model)
     python -m serve.server --mock-engine --port 8080
@@ -35,7 +35,7 @@ from serve.engine.flags import flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
-                                 gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+                                 gpu_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -142,7 +142,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     cfg = {}                                            # what the model file implies
     lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
     try:
-        check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
+        check_gpu(a.gpu)
     except ValueError as e:
         fail(str(e))
     if not a.mock_engine and not (a.model and a.engine_bin):
@@ -160,7 +160,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         except ValueError as e:
             fail(str(e))
         mode = a.vision
-        spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
+        spec = modelfile.ModelSpec(a.model, alias=a.alias,
                                    vision=False if a.mock_engine or mode == "off" else mode,
                                    engine_words=tuple(file_engine + cli_engine))
         try:
@@ -168,27 +168,21 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         except (OSError, ValueError, KeyError) as e:
             fail(f"{a.model}: {e}")
         if not a.mock_engine:
-            # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
-            # main first
+            # the engine's own choice and its own flag rules, printed once here; the engine then sees only this card
             try:
-                plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words), a.gpu_mode, a.gpu_share)
+                plan = model_plan(a.engine_bin, a.model, a.gpu, list(spec.engine_words))
             except ValueError as e:
                 fail(f"{a.model}: {e}")
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
                     fail(f"vision: GPU {card} is not found by nvidia-smi")   # the sidecar checks the card itself
-            for note in plan.get("notes") or []:
-                lines.append(f"[server] {note}")
             if plan.get("warning"):
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
-            cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
-            cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
-            for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
-                if value:                                  # the engine checks them again on the cards it was given
-                    cfg["args"] += [flag, value]
+            cfg["gpu_smi"] = plan["cards"][0]["smi"]
+            cfg["args"] += ["--gpu", "0"]              # the engine's own number for it
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
@@ -330,8 +324,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
-    svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
-    svc.gpu_index = svc.gpu_indices[0]
+    svc.gpu_index = gpu_in_play(cfg)   # the card /metrics reads
     if multi:
         svc.start_tries = SWAP_START_TRIES
     return svc

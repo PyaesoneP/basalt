@@ -22,7 +22,7 @@ from serve.engine.process import ProcessEngine
 from serve.handler import serve
 from serve.service import RATE_SAMPLES, REQUESTS_SHOWN, Service
 from serve.util.text import ByteTokenizer
-from serve.engine.vision import gpus_in_play
+from serve.engine.vision import gpu_in_play
 from serve.util.telemetry import GPU_KEYS, Telemetry
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
@@ -605,21 +605,10 @@ class EngineStderr(unittest.TestCase):
                 engine.close()
 
 
-class GpusInPlay(unittest.TestCase):
-    def test_every_chosen_card_is_read(self):
-        self.assertEqual(gpus_in_play({"gpu": "0,1"}), [0, 1])
-        self.assertEqual(gpus_in_play({"gpu": "1,3"}), [1, 3])
-        self.assertEqual(gpus_in_play({"gpu": "1,0"}), [1, 0])
-
-    def test_the_plan_numbers_win(self):
-        # a card the environment named by UUID: the engine's plan carries its nvidia-smi number
-        self.assertEqual(gpus_in_play({"gpu": "GPU-ab,1", "gpu_smi": [2, 1]}), [2, 1])
-
-    def test_defaults(self):
-        self.assertEqual(gpus_in_play({}), [0])
-        self.assertEqual(gpus_in_play({"gpu": 2}), [2])
-        self.assertEqual(gpus_in_play({"gpu": "all"}), [0])
-
+class GpuInPlay(unittest.TestCase):
+    def test_the_plan_names_the_card(self):
+        self.assertEqual(gpu_in_play({"gpu": "GPU-ab", "gpu_smi": 2}), 2)
+        self.assertEqual(gpu_in_play({}), 0)
 
 
 class LiveRate(unittest.TestCase):

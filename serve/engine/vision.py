@@ -45,14 +45,11 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
-def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
-    """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
-    cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
-    lines to print once. The engine parses the flags by the model's own rules first and loads nothing. ValueError with the
-    engine's reason."""
-    text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
-    cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
-        (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
+def model_plan(engine_bin: str, path: str, gpu: str | None, words: list[str]) -> dict:
+    """The engine's choice for the gpu setting (`basalt --gpu-plan`) for a model with its flags: the card as "devices" (its
+    CUDA_VISIBLE_DEVICES spelling) and "cards", and a "warning" to print once. The engine parses the flags by the model's own
+    rules first and loads nothing. ValueError with the engine's reason."""
+    cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", gpu] if gpu else [])
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
@@ -559,66 +556,15 @@ class EngineVision(Vision):
             return [self.cache[k] for k in keys]
 
 
-def gpu_text(value) -> str:
-    """A gpu setting as the engine reads it: "" (unset) or the text; a config may give a number or a list of them."""
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        return ",".join(str(x).strip() for x in value)
-    return str(value).strip()
+def check_gpu(gpu: str | None) -> None:
+    """ValueError with the engine's text unless the gpu setting is unset or a card's number."""
+    if gpu and not (gpu.isascii() and gpu.isdigit()):
+        raise ValueError(f'gpu "{gpu}": expected one card\'s number, like 0; see docs/configuration/gpus.md')
 
 
-GPU_MODES = ("peer", "split", "tensor")
-
-
-def check_gpu(value, mode=None, share=None) -> None:
-    """ValueError with the engine's text unless gpu, gpu-mode and gpu-share read as settings. What needs the cards (`all`)
-    or the model is left to the engine's --gpu-plan."""
-    text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
-    cards = None                                    # how many cards gpu names; None: not known without the engine
-    if text == "":
-        cards = 1
-    elif text != "all":
-        items = [x.strip() for x in text.split(",")]
-        if not all(x.isdigit() for x in items) or len(set(int(x) for x in items)) != len(items):
-            raise ValueError(f'gpu "{text}": expected a card number like 0, a list like 0,1 (the first is the main card), '
-                             "or all; see docs/configuration/gpus.md")
-        cards = len(items)
-    if mode_text and mode_text not in GPU_MODES:
-        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split or tensor; see docs/configuration/gpus.md')
-    shown = text or "0"
-    if cards is not None and cards > 1 and not mode_text:
-        raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")
-    if cards == 1 and mode_text:
-        raise ValueError(f'gpu-mode {mode_text}: gpu names one card (gpu "{shown}"); a mode needs two or more')
-    if cards == 1 and share_text:
-        raise ValueError(f'gpu-share: gpu names one card (gpu "{shown}"); shares need two or more')
-    if share_text:
-        items = [x.strip() for x in share_text.split(",")]
-        try:
-            numbers = [float(x) for x in items]
-        except ValueError:
-            numbers = []
-        if not numbers or not all(n > 0 and n != float("inf") for n in numbers) or (cards is not None and len(numbers) != cards):
-            n = f" ({cards} cards)" if cards is not None else ""
-            raise ValueError(f'gpu-share "{share_text}": expected one positive number per card of gpu{n}, like 3,1')
-
-
-def gpu_list(cfg: dict) -> list:
-    """The cards the engine runs on, main first, as CUDA_VISIBLE_DEVICES names them (nvidia-smi numbers, or a UUID
-    where the environment gave one); [] when none was chosen (the mock engine)."""
-    g = gpu_text(cfg.get("gpu"))
-    if g in ("", "all"):
-        return []
-    return [int(x) if x.isdigit() else x for x in (w.strip() for w in g.split(",")) if x]
-
-
-def gpus_in_play(cfg: dict, args: list[str] | None = None) -> list[int]:
-    """The nvidia-smi numbers of the GPUs the engine uses, its main card first; [0] if none."""
-    smi = [i for i in cfg.get("gpu_smi") or [] if isinstance(i, int) and i >= 0]
-    if smi:
-        return smi
-    return [i for i in gpu_list(cfg) if isinstance(i, int)] or [0]
+def gpu_in_play(cfg: dict) -> int:
+    """The nvidia-smi number of the engine's GPU; 0 when none was chosen (the mock engine)."""
+    return max(0, cfg.get("gpu_smi", 0))            # -1: the engine could not tell
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -627,11 +573,11 @@ def engine_args(cfg: dict) -> list[str]:
 
 
 def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
+    """The engine environment: only its own GPU is visible."""
     env = dict(os.environ)
-    if gpu_list(cfg):                              # number cards as nvidia-smi does
+    if cfg.get("gpu"):                             # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = cfg["gpu"]
     return env
 
 
@@ -689,6 +635,5 @@ def vision_item(vision: dict | None, cfg: dict) -> str | None:
     if gpu is not None:
         return f"vision=gpu{gpu}"
     if vision.get("mode") == "dynamic":
-        listed = gpu_list(cfg)
-        return f"vision=gpu{listed[0] if listed else 0}"
+        return f"vision=gpu{gpu_in_play(cfg)}"
     return "vision=cpu"

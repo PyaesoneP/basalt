@@ -192,7 +192,7 @@ while True:
         lp_top[None] = lp
         if bslot is not None:
             lp_top[bslot] = lp
-        if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as a layer-split engine
+        if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as an overlapping engine
             print("ERR sampling logprobs: pipelined batch groups are not supported", flush=True)
             continue
         if bslot is not None and bwait > 0 and active:   # no KV room beside the running slots: nothing ran

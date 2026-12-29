@@ -121,7 +121,7 @@ class IdleSleep(unittest.TestCase):
 
     def test_the_wake_check_is_per_card(self):
         self.svc.WAKE_VRAM_WAIT_S = 0.0
-        free = {0: 1000, 1: 60000}                                       # a idle second card must not hide a full main one
+        free = {0: 1000, 1: 60000}                                       # an idle card must not hide a full one
         with mock.patch("serve.service.vram.free_mib", side_effect=lambda g: free[g]), \
                 mock.patch("serve.service.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
             why = self.svc._wake_vram_check({0: 30000, 1: 5000})

@@ -241,7 +241,7 @@ class Router:
         current = getattr(self.front, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
-            cards = list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
+            cards = list(dict.fromkeys(getattr(svc, "gpu_index", None) or 0 for svc in self.services))
             sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
             for svc in self.services:
                 svc.telemetry = sampler

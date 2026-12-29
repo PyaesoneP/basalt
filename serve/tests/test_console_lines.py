@@ -41,7 +41,7 @@ class Lines(unittest.TestCase):
         c.feed("XSLOT 0 20 60 120 180 20 0 16/20,8/16")
         v = c.slot(0)
         self.assertEqual(v["accept_pos"], [0.8, 0.5])
-        self.assertEqual(v["hit"], {"vram": 0.6, "peer": 0.1, "cpu": 0.3, "lookups_s": 100, "peer_s": 10, "ram_s": 30})
+        self.assertEqual(v["hit"], {"vram": 0.6, "pcie": 0.1, "cpu": 0.3, "lookups_s": 100, "pcie_s": 10, "ram_s": 30})
         self.assertEqual(v["accept_hist"][-1], 3.0)                           # 30 tokens over 10 windows this second
         self.assertEqual(len(v["accept_hist"]), 60)
         clk.t += 5.0                                                          # its windows stopped: no rate

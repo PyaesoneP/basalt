@@ -736,19 +736,14 @@ class Service:
         return None
 
     def used_vram_mib(self) -> int | None:
-        """VRAM in use on the engine's GPUs from NVML (every process on them); None when unreadable."""
+        """VRAM in use on the engine's GPU from NVML (every process on it); None when unreadable."""
         try:
             from serve.util.telemetry import _Nvml
-            total = 0
-            for i in getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)]:
-                nv = _Nvml(int(i))
-                if not nv.ok():
-                    return None
-                m = nv.Mem()
-                if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
-                    return None
-                total += int(m.used >> 20)
-            return total
+            nv = _Nvml(int(getattr(self, "gpu_index", 0) or 0))
+            m = nv.Mem()
+            if not nv.ok() or nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
+                return None
+            return int(m.used >> 20)
         except Exception:
             return None
 
