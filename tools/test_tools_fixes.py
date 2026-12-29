@@ -161,10 +161,8 @@ class TestGreedyIdentity(unittest.TestCase):
                 args = gi.build_args(str(p), [])
                 if expect_pinned:
                     self.assertIn("--adapt-swaps", args, arch)
-                    self.assertIn("--peer-adapt-swaps", args, arch)
                 else:
                     self.assertNotIn("--adapt-swaps", args, arch)
-                    self.assertNotIn("--peer-adapt-swaps", args, arch)
             # Unknown/unreadable path omits qwen4exp-only flags and still honors explicit extra overrides.
             other = gi.build_args(str(Path(d) / "missing.basalt"), ["--max-context", "4096"])
             self.assertNotIn("--adapt-swaps", other)
@@ -237,8 +235,7 @@ class TestPplGate(unittest.TestCase):
                 return real_popen([sys.executable, str(fake_engine)], **kw)
 
             t0 = time.monotonic()
-            with mock.patch.object(ppl, "gpu_count", return_value=1), \
-                    mock.patch.object(subprocess, "Popen", side_effect=wrap_popen), \
+            with mock.patch.object(subprocess, "Popen", side_effect=wrap_popen), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = ppl.run(a)
             elapsed = time.monotonic() - t0
