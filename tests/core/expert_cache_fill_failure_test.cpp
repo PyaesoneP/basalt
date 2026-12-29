@@ -14,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(BASALT_TEST_FILL_FAILURE)
 namespace {
 struct FillFault {
     bool fail_wait;
@@ -65,7 +64,6 @@ extern "C" cudaError_t __wrap_cudaDeviceSynchronize() {
     }
     return __real_cudaDeviceSynchronize();
 }
-#endif
 
 namespace {
 int fail(const std::string& what) {
@@ -80,10 +78,6 @@ int main() {
         std::puts("no CUDA device: skipped");
         return 77;
     }
-#if !defined(BASALT_TEST_FILL_FAILURE)
-    std::puts("expert_cache_fill_failure_test: built without fault injection: skipped");
-    return 77;
-#else
     constexpr int64_t bytes = 4096;
     std::string err;
     basalt::core::ExpertCache cache;
@@ -129,5 +123,4 @@ int main() {
     cudaFreeHost(source);
     if (rc == 0) std::puts("expert cache fill failure: accepted copies drain before reuse");
     return rc;
-#endif
 }

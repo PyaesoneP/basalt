@@ -107,14 +107,12 @@ basalt_test(expert_cache_segmented_test gpu
             LIBS model_qwen4exp_engine
             SKIP77
             TIMEOUT 60)
-# a failed batch fill drains the accepted copies before a slot is reused (fault injection, Linux only)
+# a failed batch fill drains the accepted copies before a slot is reused (fault injection)
 add_executable(expert_cache_fill_failure_test tests/core/expert_cache_fill_failure_test.cpp)
 target_link_libraries(expert_cache_fill_failure_test PRIVATE model_qwen4exp_engine)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_compile_definitions(expert_cache_fill_failure_test PRIVATE BASALT_TEST_FILL_FAILURE=1)
-  target_link_options(expert_cache_fill_failure_test PRIVATE
-    -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize)
-endif()
+target_compile_definitions(expert_cache_fill_failure_test PRIVATE BASALT_TEST_FILL_FAILURE=1)
+target_link_options(expert_cache_fill_failure_test PRIVATE
+  -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize)
 _basalt_labelled_test(gpu NAME expert_cache_fill_failure_test COMMAND expert_cache_fill_failure_test)
 set_tests_properties(expert_cache_fill_failure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 basalt_test(file_expert_homes_test gpu
