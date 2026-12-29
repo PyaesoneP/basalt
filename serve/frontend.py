@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import uuid
 from collections import OrderedDict
@@ -610,14 +611,25 @@ def _text_kinds(schema) -> tuple[bool, bool]:
     return text, null
 
 
+def _finite(number: str) -> float:
+    value = float(number)
+    if not math.isfinite(value):
+        raise ValueError(f"{number} is no JSON number")
+    return value
+
+
+# JSON as RFC 8259 has it: NaN, Infinity and a number past a double's range are errors
+_STRICT_JSON = json.JSONDecoder(parse_float=_finite, parse_constant=_finite)
+
+
 def _decode_param(value: str, schema) -> object:
     """A parameter's raw text as its declared value: kept as text when the schema allows a string (`null` is None only
-    where null is a type), else JSON-decoded when it parses (text when it does not)."""
+    where null is a type), else JSON-decoded when it parses (text when it does not, or holds a number JSON cannot)."""
     text, null = _text_kinds(schema)
     if text:
         return None if null and value.strip() == "null" else value
     try:
-        return json.loads(value)
+        return _STRICT_JSON.decode(value)
     except ValueError:
         return value
 

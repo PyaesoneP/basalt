@@ -52,6 +52,13 @@ class ParseToolCall(unittest.TestCase):
         self.assertEqual(self.arg("n", "5"), 5)
         self.assertEqual(self.arg("free", "[1, 2]"), [1, 2])
 
+    def test_a_number_json_cannot_hold_stays_text(self):
+        for value in ("NaN", "Infinity", "-Infinity", "1e999", '{"x": NaN}', "[1, -1e999]"):
+            for name in ("n", "count", "free"):
+                self.assertEqual(self.arg(name, value), value, name)
+        self.assertEqual(self.arg("free", "[1.5, -2e3]"), [1.5, -2000.0])
+        self.assertEqual(self.arg("free", "1234567890123456789"), 1234567890123456789)
+
     def test_two_parameters(self):
         body = ("<function=write_note>\n<parameter=path>\nnotes/x.txt\n</parameter>\n"
                 "<parameter=one>\n42\n</parameter>\n</function>")
@@ -87,6 +94,8 @@ class StreamedCall(unittest.TestCase):
         self.check("plain", "123", "123")
         self.check("n", "5", 5)
         self.check("count", "null", None)
+        self.check("n", "NaN", "NaN")
+        self.check("free", "1e999", "1e999")
 
 
 UNION = {"name": "automation", "parameters": {"type": "object", "properties": {},
