@@ -51,6 +51,13 @@ class RawApi(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8")
 
+    def raw_bytes(self, path, body):
+        """The response body as bytes: the wire form, before any decoding."""
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.read()
+
     def completion(self, **body):
         status, text = self.post("/v1/completions", {"prompt": "Tell me a story.", "max_tokens": 256, **body})
         return status, json.loads(text)
@@ -165,6 +172,19 @@ class Completions(RawApi):
         self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), SCRIPT[:3])
 
 
+    def test_the_stream_stays_ascii_escaped(self):
+        # No charset on the event stream: a client that falls back to Latin-1 must still read the text.
+        self.engine.reply = MockEngine(self.tok, "café 🚀", max_context=4096)
+        body = self.raw_bytes("/v1/completions",
+                              {"prompt": "Tell me a story.", "max_tokens": 256, "stream": True})
+        self.assertTrue(all(b < 128 for b in body), body)
+        self.assertIn(br"\u00e9", body)
+        text = "".join(json.loads(line[6:])["choices"][0]["text"]
+                       for line in body.decode("latin-1").splitlines()
+                       if line.startswith("data: ") and line[6:].strip() != "[DONE]")
+        self.assertEqual(text, "café 🚀")
+
+
 class KoboldGenerate(RawApi):
     def test_the_text_and_what_the_engine_was_asked(self):
         status, body = self.kobold(max_length=8, temperature=0.7, rep_pen=1.1, rep_pen_range=512, sampler_seed=7)
@@ -255,6 +275,18 @@ class KoboldStream(RawApi):
     def test_trim_stop_false_keeps_the_stop_string_in_the_final_text(self):
         events = self.stream(stop_sequence=[STOP], trim_stop=False)
         self.assertEqual(events[-1]["text"], BEFORE + STOP)
+
+    def test_the_stream_stays_ascii_escaped(self):
+        # No charset on the event stream: a client that falls back to Latin-1 must still read the text.
+        self.engine.reply = MockEngine(self.tok, "café 🚀", max_context=4096)
+        body = self.raw_bytes("/api/extra/generate/stream", {"prompt": "Tell me a story.", "max_length": 256})
+        self.assertTrue(all(b < 128 for b in body), body)
+        self.assertIn(br"\u00e9", body)
+        text = "".join(json.loads(line[6:])["token"]
+                       for line in body.decode("latin-1").splitlines()
+                       if line.startswith("data: ") and line[6:].strip() != "[DONE]"
+                       and "token" in json.loads(line[6:]))
+        self.assertEqual(text, "café 🚀")
 
 
 class KoboldExtras(RawApi):

@@ -113,10 +113,10 @@ class ChatRoutes:
             chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -445,12 +445,12 @@ class ChatRoutes:
         try:
             for piece, done in pieces():
                 if piece:
-                    self.wfile.write(b"data: " + json_bytes(chunk(piece)) + b"\n\n")
+                    self.wfile.write(b"data: " + json.dumps(chunk(piece)).encode() + b"\n\n")
                 elif done is not None:
                     d, full = done
                     last = chunk("", finish=d["finish"])
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
-                    self.wfile.write(b"data: " + json_bytes(last) + b"\n\n")
+                    self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
                     self.wfile.write(b": keep-alive\n\n")
@@ -519,13 +519,13 @@ class ChatRoutes:
                                             session=self._session_id(req), live=self.live):
                 if kind == "piece":
                     pieces.append(x)
-                    self.wfile.write(b"data: " + json_bytes({"token": x}) + b"\n\n")
+                    self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
                 elif kind == "ping":
                     self.wfile.write(b": keep-alive\n\n")
                 elif kind == "done":
                     text = "".join(pieces) + kept_stop(x)
-                    self.wfile.write(b"data: " + json_bytes({"text": text, "events": None,
-                                                             "finish_reason": x["finish"]}) + b"\n\n")
+                    self.wfile.write(b"data: " + json.dumps({"text": text, "events": None,
+                                                             "finish_reason": x["finish"]}).encode() + b"\n\n")
                 self.wfile.flush()
         except ClientGone:
             pass
@@ -609,7 +609,7 @@ class ChatRoutes:
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
         except ValueError as e:                          # engine ERR after the stream started
             err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-            self.wfile.write(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
