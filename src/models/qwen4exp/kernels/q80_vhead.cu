@@ -417,7 +417,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        last = atomicAdd(&vs->done, 1u) == gridDim.x - 1;
+        last = atomicInc(&vs->done, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -452,7 +452,6 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
             vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
     }
-    if (tid == 0) vs->done = 0u;
     if (pub != nullptr) {   // CUDA0: the thresholds, then the window they belong to
         __syncthreads();
         if (tid == 0) {
@@ -563,7 +562,7 @@ __global__ void __launch_bounds__(256) q80p_list_kernel(const float* __restrict_
     }
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(&vs->ldone, 1u) == gridDim.x - 1;
+    if (threadIdx.x == 0) last = atomicInc(&vs->ldone, gridDim.x - 1) == gridDim.x - 1;
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -576,7 +575,6 @@ __global__ void __launch_bounds__(256) q80p_list_kernel(const float* __restrict_
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {   // the list is complete: the window it belongs to
-        vs->ldone = 0u;
         volatile unsigned* l = link;
         l[kLinkDone] = l[kLinkSeq] | (vs->fail != 0u ? kLinkFail : 0u);
         vs->fail = 0u;

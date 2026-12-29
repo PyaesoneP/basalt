@@ -247,6 +247,9 @@ int main(int argc, char** argv) {
         }
         for (int nc = 1; nc <= MT; ++nc) {
             k::q6k_head_mmvq(w, xq, y0, kNin, rows, nc, s);
+            // Another column count finishes on this scratch immediately before the checked launch.
+            k::q6k_vhead(proxy, w, xq, y1, kNin, rows, nc == 1 ? MT : 1, scratch, s);
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) nc * rows * sizeof(float), s), "poison scores");
             k::q6k_vhead(proxy, w, xq, y1, kNin, rows, nc, scratch, s);
             ck(cudaStreamSynchronize(s), "sync");
             std::vector<float> a((size_t) nc * rows), b((size_t) nc * rows);

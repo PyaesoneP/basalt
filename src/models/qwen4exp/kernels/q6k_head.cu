@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
         part[3 * blockIdx.x + 1] = __int_as_float(b.idx);
         part[3 * blockIdx.x + 2] = b.s;
         __threadfence();
-        last = atomicAdd(count, 1u) == gridDim.x - 1;
+        last = atomicInc(count, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -257,7 +257,6 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
         const int id = b.idx < n_out ? b.idx : 0;
         *out_id = map != nullptr ? map[id] : id;
         *out_prob = 1.0f / b.s;
-        *count = 0u;
     }
 }
 
@@ -538,7 +537,7 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        last = atomicAdd(&vs->done_score, 1u) == gridDim.x - 1;
+        last = atomicInc(&vs->done_score, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -572,7 +571,6 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
     }
-    if (tid == 0) vs->done_score = 0u;
 }
 
 // The rows at or above their column's threshold, rescored exactly (q6k_rows' bits).  Each block scans its slots of 4
