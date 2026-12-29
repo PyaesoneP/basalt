@@ -106,14 +106,15 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
-            const int sl = m.page_table[b];
+            // Different queries can visit the same page. Claim misses and observe hits in one atomic operation.
+            const int sl = atomicCAS(&m.page_table[b], -1, -2);
             if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                atomicExch(&m.slot_stamp[sl], epoch);
+                atomicExch(&m.slot_ref[sl], 1);
+            } else if (sl == -1) {
                 const int idx = atomicAdd(&s_nmiss, 1);
                 if (idx < (int) m.n_slots) m.miss_block[idx] = b;
-                else m.page_table[b] = -1;
+                else atomicExch(&m.page_table[b], -1);
             }
         }
     }

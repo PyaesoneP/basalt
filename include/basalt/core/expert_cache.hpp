@@ -175,7 +175,25 @@ public:
     /// `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled with one
     /// `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    bool sync_queued(std::string& err);
+    /// With `drain_on_failure`, a failed stream wait also waits on the device, so no queued copy is still
+    /// writing when the caller reuses the slots. A failed stream wait still returns false.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
+    /// Queue one copy per (pick, slot), fetching each host blob with `fetch` right before its copy (a blob
+    /// pointer is only guaranteed until the next blob() call), then wait. A failed fetch or issue drains the
+    /// copies already queued, and a failed wait drains on the device, so no copy is still writing when the
+    /// caller reuses the slots. The caller publishes its own tables only on success; a failure leaves them
+    /// as they were.
+    template <typename Fetch>
+    bool fill_slots_queued(const std::vector<std::pair<int32_t, int32_t>>& fills, Fetch&& fetch, std::string& err) {
+        for (const auto& [pick, slot] : fills) {
+            if (!fetch(pick, slot, err)) {
+                std::string drain_err;
+                sync_queued(drain_err, /*drain_on_failure=*/true);   // earlier copies finish before slots are reused
+                return false;
+            }
+        }
+        return sync_queued(err, /*drain_on_failure=*/true);
+    }
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about

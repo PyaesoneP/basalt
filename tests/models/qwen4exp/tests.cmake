@@ -85,6 +85,11 @@ basalt_test(prompt_split_state_test gpu
             TIMEOUT 300)
 # the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, the hc8 table
 basalt_test(model_file_test cpu SOURCES tests/core/model_file_test.cpp LIBS model_qwen4exp_engine TIMEOUT 60)
+# the elastic-KV regrow publishes only refills whose copies landed (host only)
+add_executable(qwen4exp_regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
+target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_regrow_refill_test PRIVATE warnings)
+basalt_cpu_test(NAME qwen4exp_regrow_refill_test COMMAND qwen4exp_regrow_refill_test)
 # a PLE key held unquantized in the dense index stays in the arena; a quantized key row loads as before
 basalt_test(native_dense_ple_key_test gpu
             SOURCES tests/core/native_dense_ple_key_test.cpp
@@ -102,6 +107,13 @@ basalt_test(expert_cache_segmented_test gpu
             LIBS model_qwen4exp_engine
             SKIP77
             TIMEOUT 60)
+# a failed batch fill drains the accepted copies before a slot is reused (fault injection)
+add_executable(expert_cache_fill_failure_test tests/core/expert_cache_fill_failure_test.cpp)
+target_link_libraries(expert_cache_fill_failure_test PRIVATE model_qwen4exp_engine)
+target_link_options(expert_cache_fill_failure_test PRIVATE
+  -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize)
+_basalt_labelled_test(gpu NAME expert_cache_fill_failure_test COMMAND expert_cache_fill_failure_test)
+set_tests_properties(expert_cache_fill_failure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 basalt_test(file_expert_homes_test gpu
             SOURCES tests/core/file_expert_homes_test.cpp
             LIBS model_qwen4exp_engine

@@ -504,10 +504,16 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
-bool ExpertCache::sync_queued(std::string& err) {
+bool ExpertCache::sync_queued(std::string& err, bool drain_on_failure) {
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
+        // The stream wait failed: the queued copies may still be running. With drain_on_failure, wait on the
+        // device too, so a caller that gives up does not hand the slots back while a copy writes into them.
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
+        if (drain_on_failure) {
+            if (const cudaError_t device_error = cudaDeviceSynchronize(); device_error != cudaSuccess)
+                err += "; device: " + std::string(cudaGetErrorString(device_error));
+        }
         return false;
     }
     return true;

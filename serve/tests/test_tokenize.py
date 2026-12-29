@@ -43,6 +43,18 @@ class Tokenize(unittest.TestCase):
         self.assertEqual(len(on), 1)
         self.assertEqual(off, list(b"<|im_end|>"))
 
+    def test_lone_surrogates_match_the_text_used_for_generation(self):
+        text = "a\ud83d 🚀 \udfff< |im_end|>"
+        clean = "a\ufffd 🚀 \ufffd< |im_end|>"
+        for parse in (False, True):
+            with self.subTest(parse_special=parse):
+                ids = self.svc.tok.encode(clean, parse_special=parse)
+                self.assertEqual(self.post("/tokenize", {"content": text, "parse_special": parse}),
+                                 (200, {"tokens": ids}))
+        count = len(self.svc.tok.encode(clean, parse_special=True))
+        self.assertEqual(self.post("/api/extra/tokencount", {"prompt": text}),
+                         (200, {"results": [{"value": count}]}))
+
     def test_bad_bodies_are_400(self):
         for path, body in (("/tokenize", {}), ("/tokenize", {"content": 5}), ("/tokenize", {"content": "a", "parse_special": 1}),
                            ("/detokenize", {}), ("/detokenize", {"tokens": [1, "2"]}), ("/detokenize", {"tokens": [-1]}),

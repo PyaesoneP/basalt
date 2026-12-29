@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cfloat>
 #include <cmath>
@@ -1035,7 +1036,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
-            if (tid == 0) qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
+            if (tid == 0) qpeek = __nv_atomic_load_n(&sy->q.v, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
             if (tid == 0) {
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 stamp<DBG>(dbg, b, 11, 0);
@@ -1137,9 +1138,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
-        if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
-            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0; sy->exit.v = 0;
+        // Wrap the exit count atomically. Acquire all claims and stage updates
+        // before advancing the tag or recycling this slot's other counters.
+        if (atomicInc(&sy->exit.v, (unsigned) nb - 1) == (unsigned) nb - 1) {
             __threadfence();
+            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0;
         }
     }
 }
@@ -1459,15 +1462,22 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
 struct CnMaps {
     CUtensorMap tm[6];
     bool ok;
+    std::array<const void*, 5> other_addresses;
 };
-// The tensor maps of a read's 8-bit matrices; false when one failed.
+// The tensor maps of a read's 8-bit matrices; false when one failed. Keyed by q_down, but a hit also needs every
+// other mapped operand to match: the same q_down address with different companions would serve stale maps.
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     static std::mutex mu;
-    static std::unordered_map<const void*, CnMaps> cache;
+    static std::unordered_multimap<const void*, CnMaps> cache;
     std::lock_guard<std::mutex> lk(mu);
-    auto it = cache.find(h.q_down);
-    if (it == cache.end()) {
+    const std::array<const void*, 5> other_addresses = {h.s_down, h.q_inject, h.q_inject ? h.s_inject : nullptr,
+                                                        h.q_up, h.s_up};
+    const auto [first, last] = cache.equal_range(h.q_down);
+    auto it = std::find_if(first, last,
+                           [&](const auto& entry) { return entry.second.other_addresses == other_addresses; });
+    if (it == last) {
         CnMaps c{};
+        c.other_addresses = other_addresses;
         constexpr auto U64 = CU_TENSOR_MAP_DATA_TYPE_UINT64, U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16;
         c.ok = tmap_2d(&c.tm[0], h.q_down, U64, D / 8, LR, D, CN_W / 8, 4) &&
                tmap_2d(&c.tm[1], h.s_down, U16, D / G8, LR, D / G8 * 2, CN_W / G8, 4) &&
@@ -1479,7 +1489,7 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
         const cuuint64_t sd[3] = {SU8, N, HC}, ss[2] = {SU8 * 2, (cuuint64_t) N * SU8 * 2};
         const cuuint32_t sb[3] = {SU8, UPCM_SL, HC};
         c.ok = c.ok && tmap(&c.tm[4], h.q_up, U64, 4, qd, qs, qb) && tmap(&c.tm[5], h.s_up, U16, 3, sd, ss, sb);
-        it = cache.emplace(h.q_down, c).first;
+        it = cache.emplace(h.q_down, c);
     }
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;

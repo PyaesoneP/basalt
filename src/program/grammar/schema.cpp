@@ -398,7 +398,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 const JsonValue* ty = ps && ps->is(Type::Object) ? ps->get("type") : nullptr;
                 const JsonValue* en = ps && ps->is(Type::Object) ? ps->get("enum") : nullptr;
-                bool raw = false;
+                bool raw = false, enum_allows_empty = false;
                 std::string value;
                 bool typed = ps && ps->is(Type::Object) &&
                              (ps->get("anyOf") || ps->get("oneOf") || ps->get("allOf") || ps->get("const") ||
@@ -408,7 +408,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                                [](const JsonValue& v) { return v.is(Type::String); });
                     if (all_str) {
                         std::vector<std::string> vals;
-                        for (const JsonValue& v : en->items) vals.push_back(literal(v.s));
+                        for (const JsonValue& v : en->items) {
+                            if (v.s.empty()) enum_allows_empty = true;
+                            vals.push_back(literal(v.s));
+                        }
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
@@ -436,8 +439,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     err = "tools: " + nm->s + "." + m.first + ": no rule";
                     return "";
                 }
-                (required.count(m.first) ? req_items : opt_items)
-                    .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
+                std::string item = literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) +
+                                   " " + value + " " + literal(form.param_close);
+                // A model writes an empty text value with one newline as often as with two: without this branch
+                // its close is read as the value, and the next parameter's tag is masked into that text. For an
+                // all-string enum the free-text shortcut misses it, so the declared choices decide.
+                const std::string empty_item =
+                    raw && (value == text_rule || enum_allows_empty) && !form.text_end.empty() &&
+                            form.param_close == "\n" + form.text_end + "\n"
+                        ? literal(form.param_open + m.first + form.param_mid_text + form.text_end + "\n") : std::string();
+                if (!empty_item.empty()) item = "(" + empty_item + " | " + item + ")";
+                (required.count(m.first) ? req_items : opt_items).push_back(item);
             }
         }
         if (addl && addl->is(Type::Bool)) {

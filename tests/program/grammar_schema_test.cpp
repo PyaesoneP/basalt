@@ -185,6 +185,39 @@ static void test_tools() {
     CHECK(tool_call_gbnf("[{\"parameters\":{}}]", ToolGrammarOptions{}, err).empty());
 }
 
+static void test_tools_empty_text() {
+    std::string err;
+    // Qwen's empty text value: closed after one newline or two, and the next parameter's tag may follow either
+    auto g = Grammar::parse(tool_call_gbnf(
+        R"([{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}}])",
+        ToolGrammarOptions{}, err), err);
+    CHECK(g);
+    if (g) {
+        for (const char* a_value : {"", "\n", "x\n"})
+            for (const char* b_value : {"", "\n", "x\n"})
+                CHECK(ok(g, std::string("<tool_call>\n<function=f>\n<parameter=a>\n") + a_value +
+                               "</parameter>\n<parameter=b>\n" + b_value +
+                               "</parameter>\n</function>\n</tool_call>"));
+        CHECK(!pre(g, "<tool_call>\n<function=f>\n<parameter=a>\n</parameter>\n</function>\n</tool_call>"));
+    }
+    // A short empty string is legal for a finite text choice only when the enum lists it
+    for (bool allow_empty : {false, true}) {
+        const std::string choices = allow_empty ? R"JSON(["","auto"])JSON" : R"JSON(["auto","manual"])JSON";
+        const std::string tools_e =
+            R"JSON([{"name":"f","parameters":{"type":"object","properties":{"mode":{"type":"string","enum":)JSON" +
+            choices + R"JSON(}},"required":["mode"]}}])JSON";
+        std::string gbnf_e = tool_call_gbnf(tools_e, ToolGrammarOptions{}, err);
+        auto ge = Grammar::parse(gbnf_e, err);
+        CHECK(ge);
+        if (!ge) continue;
+        for (const char* body : {"", "\n", "auto\n", "bogus\n"}) {
+            const bool good = ok(ge, std::string("<tool_call>\n<function=f>\n<parameter=mode>\n") + body +
+                                    "</parameter>\n</function>\n</tool_call>");
+            CHECK(good == (std::string(body) == "auto\n" || (allow_empty && (body[0] == '\0' || std::string(body) == "\n"))));
+        }
+    }
+}
+
 static void test_text_unions() {
     std::string err;
     auto tool = [&](const std::string& param) {
@@ -908,6 +941,7 @@ int main() {
     test_array_nested();
     test_ref();
     test_tools();
+    test_tools_empty_text();
     test_text_unions();
     test_union_parameters();
     test_open_parameters();
