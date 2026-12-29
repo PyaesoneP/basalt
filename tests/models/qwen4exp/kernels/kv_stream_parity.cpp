@@ -8,7 +8,8 @@
 //   2. the residency map is consistent after every call (slot_block and page_table invert each other);
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
-//   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes.
+//   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes;
+//   6. a page that every query selects, each through another warp, is claimed once and then hit.
 // INT8, FP16 and Q4_0 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
 //
 //     build/kv_stream_parity [--bench]
@@ -227,6 +228,42 @@ bool run(int fmt) {
                 name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
+
+    // 6. query t selects 32 t leading pages and then one page common to all, so warp t looks that page up: the warps
+    // race for it while it is cold, then hit it on every replay
+    {
+        constexpr int repeats = 16;
+        const int64_t shared = n_blocks / 2;
+        uint64_t lookups = 0;
+        std::vector<int32_t> hids((size_t) NQ * cap, 0), hst((size_t) NQ * k::kStepCount, 0);
+        for (int64_t t = 0; t < NQ; ++t) {
+            for (int64_t i = 0; i < 32 * t; ++i) hids[(size_t) (t * cap + i)] = (int32_t) (i * s.page_size);
+            hids[(size_t) (t * cap + 32 * t)] = (int32_t) (shared * s.page_size);
+            hst[(size_t) (t * k::kStepCount + k::kStepWidth)] = (int32_t) (32 * t + 1);
+            lookups += (uint64_t) (32 * t + 1);
+        }
+        const uint64_t pages = (uint64_t) (32 * (NQ - 1) + 1);
+        ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "shared ids");
+        ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "shared steps");
+        int claim_bad = 0;
+        for (int cold = 0; cold < 50; ++cold) {
+            k::kv_stream_reset(m, nullptr);
+            for (int i = 0; i < repeats; ++i)
+                k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, NQ, cap, s, nullptr);
+            ck(cudaDeviceSynchronize(), "shared resolve");
+            const k::KvStreamCounters sc = k::kv_stream_counters(m);
+            int32_t slot = -1, stamp = 0, ref_bit = 0;
+            ck(cudaMemcpy(&slot, m.page_table + shared, 4, cudaMemcpyDeviceToHost), "shared slot");
+            if (slot >= 0 && slot < n_slots) {
+                ck(cudaMemcpy(&stamp, m.slot_stamp + slot, 4, cudaMemcpyDeviceToHost), "shared stamp");
+                ck(cudaMemcpy(&ref_bit, m.slot_ref + slot, 4, cudaMemcpyDeviceToHost), "shared ref");
+            }
+            claim_bad += sc.misses != pages || sc.lookups != repeats * lookups || sc.calls != repeats || sc.overflow ||
+                         stamp != repeats || ref_bit != 1;
+        }
+        std::printf("  %s shared page: %d of 50 cold starts with a wrong claim or hit state\n", name, claim_bad);
+        bad += claim_bad;
+    }
 
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
