@@ -8,7 +8,7 @@ and starts the next, or [parks](#parking-models-in-ram) it.
   "version": 2,
   "engine": { "conversation-cache-disk-mib": 32768, "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
-    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "parallel": 4,
+    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "0", "kv": "int8", "max-context": 262144, "parallel": 4,
       "vision": "dynamic" },
     { "alias": "A3B", "model": "Qwen4-35B-A3B-FP8.basalt", "gpu": "0", "max-context": 262144 }
   ],

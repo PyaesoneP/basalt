@@ -17,8 +17,6 @@ share the engine code, chat format and flags, at two widths. Mistral 5 Nano runs
 | Images | `--vision dynamic`, a GPU number or `cpu` | the pack's vision tower, as Flash-Next | `--vision dynamic` only |
 | Video | with images, and FFmpeg on the machine ([video](../running.md#video)) | as Flash-Next, not measured | no |
 | `--kv` | fp16 (default), int8, q4_0, k8v4 | as Flash-Next | fp8 (default), int8 |
-| `gpu-mode peer` | up to 4 cards: experts and prompt layers | as Flash-Next | no |
-| `gpu-mode split` | up to 8 cards | as Flash-Next | no |
 | Parallel slots | yes; each slot drafts | yes | no |
 | SSD experts | the application cache (`--direct-cache-gib`), the RAM copy's re-rank, layer-major prompt reads | as Flash-Next | the page cache, layer-major prompt reads (on by default); the application cache and the RAM copy run, slower ([measured](mistral5.md#experts)) |
 | Read-ahead (`--read-ahead gpu`) | yes, with the application cache | no: the approximate pass needs Flash-Next's widths (off, with a warning) | no |

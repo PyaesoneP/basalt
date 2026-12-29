@@ -105,4 +105,4 @@ head's rows instead: at load the engine decodes those rows in blocks of 4,096 an
 The experts run in verify windows, and a wider window rounds them differently from the plain decode: an 8-row window differed
 from it in tests, so `--spec 1` (one row per step) is the plain decode.
 The expert placement (the RAM copy's size and the adaptive tier) also changes the rounding, so
-pin it for repeatable output: `--resident-budget-gib N --adapt-swaps 0 --peer-adapt-swaps 0`.
+pin it for repeatable output: `--resident-budget-gib N --adapt-swaps 0`.

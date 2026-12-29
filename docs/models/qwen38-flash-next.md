@@ -21,24 +21,14 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 - **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
   and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
-- **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
+- **Experts:** the card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
   restores at link speed and a save runs beside the first decode window) and the RAM of the page-locked prompt buffers
-  is held: the PLE rows at the largest chunk, a split's hand-offs, and the peer's prompt layers' weights, hand-offs and staging.
-  Each buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
+  is held: the PLE rows at the largest chunk. The buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
   `--ram-reserve-mib` free beside the driver's page tracking (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
-  The start's pass fills the main card first; the copy takes its RAM as the pass reads into it and is page-locked once read.
-- **Cards:** `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); one card is the default, and the
-  start warns when `gpu` is unset and more are visible.
-  - `peer` (up to four cards): the main card runs every layer; each peer holds experts the main card does not, computes their rows
-    in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. A peer faster
-    than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
-    0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
-  - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
-    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
-  - `tensor` is refused.
-- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or `gpu-mode split`), each session
+  The start's pass fills the card first; the copy takes its RAM as the pass reads into it and is page-locked once read.
+- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident` or `--vram-elastic`), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
   not. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
@@ -65,7 +55,6 @@ The components behind them: [expert tiers](../architecture/expert-tiers.md).
 - `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
   (`--prefill-cpu-share`).
 - A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
-- With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
 - Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).
 
 ## Drafting
@@ -92,8 +81,3 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 Off by default. `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` and `--route-skip-uncached` each change output, and each is named in one start
 warning. What they do and what they cost: [precision](../precision/qwen38-flash-next.md#relaxed-drafting); the two routing flags
 work the same on every MoE model ([quality](../precision/quality.md#lossy-routing-flags)).
-
-## Limits
-
-- **Two-card idle sleep** can drop the second card's experts until restart (seen at context 8,192 without elastic KV, not at 64K or
-  262,144).

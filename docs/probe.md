@@ -11,8 +11,7 @@ basalt-probe --model PACK.basalt -- ENGINE FLAGS...
 |---|---|
 | `--model FILE` | the model file |
 | `--engine BIN`, `--fixtures DIR`, `--logs DIR` | as for `basalt-bench` |
-| `--gpu A,B` or `all` | the cards, as for the server; default GPU 0 |
-| `--gpu-mode MODE`, `--gpu-share A,B` | what two or more cards do together (`peer`, `split`) and their shares, as for the server ([GPUs](configuration/gpus.md)) |
+| `--gpu N` | the card, as for the server; default GPU 0 |
 | `-- ARGS` | engine flags, as for `basalt-bench`; the report prints the flags it used. `--expert-profile-save FILE` is compared, never written |
 
 ## What it does
@@ -36,6 +35,6 @@ Printed only when a value beats the built-in default by more than the measured n
 ## Engine command: `PROBE rates`
 
 With `--serve`, `PROBE rates` on stdin between requests answers in about half a second with `PROBE begin rates v1`, lines
-`PROBE <section> key=value` (sections `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `peer`, `copy`) and
+`PROBE <section> key=value` (sections `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `copy`) and
 `PROBE end ms=`. It changes no engine state. `PROBE set workers=K share=F` sets the pool's worker count and the prompt CPU share;
 `PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` resets the tiers and sets the adaptive settings for the next request.

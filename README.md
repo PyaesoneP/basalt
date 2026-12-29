@@ -6,8 +6,8 @@
 
 Basalt is a local inference engine for three mixture-of-experts models: **Qwen3.8-Flash-Next**, **Qwen4-35B-A3B** and
 **Mistral 5 Nano** ([models](docs/models/index.md)). One engine runs all three on an NVIDIA Blackwell GPU (sm_120) on
-Linux x86-64, with the experts that do not fit in VRAM in system RAM and on the SSD. The two Qwen4 models can use more
-GPUs. The server speaks the OpenAI and Anthropic APIs.
+Linux x86-64, with the experts that do not fit in VRAM in system RAM and on the SSD. The
+server speaks the OpenAI and Anthropic APIs.
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
 
@@ -54,7 +54,7 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 | Context | up to 262,144, further with YaRN | as Flash-Next | up to 1,048,576 |
 | Drafting | MTP, on by default | MTP, when the pack carries a drafter | MTP, with `--spec` |
 | Images, video | both | both | images |
-| GPUs, parallel requests | several, up to 8 | as Flash-Next | one, one |
+| Parallel requests | up to 8 | as Flash-Next | one |
 | Guide | [guide](docs/models/qwen38-flash-next.md) | [models](docs/models/index.md) | [guide](docs/models/mistral5.md) |
 
 All settings compared: [models](docs/models/index.md).
@@ -87,7 +87,7 @@ All settings compared: [models](docs/models/index.md).
 
 Tuned for one machine: an RTX 5070 Ti Laptop (12 GB), a Core Ultra 9 275HX, 30 GB of RAM and an NVMe SSD without DRAM.
 Decode there waits on the SSD, so the work is about reading fewer bytes and reading them earlier. The code of the
-other models the original project runs is gone, and everything is on `main`.
+other models the original project runs, of several GPUs and of AVX-512 is gone, and everything is on `main`.
 
 Two requests of a replayed agent conversation, on that machine:
 

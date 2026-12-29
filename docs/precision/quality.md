@@ -30,20 +30,20 @@ the start's one lossy warning, `--serve` reports it (`INFO lossy=`), and `basalt
   35-40K-token agent conversation, SSD reads per token 144 MB exact, 145 / 121 / 66 MB, and 8.5-9.5 tok/s exact against
   8.2 / 9.7 / 13.8.
 
-"Held" means a main-card slot or a second card's. The flags are off for prompts and for the drafters' own routing, and off when
-every expert is held by a GPU (nothing to skip). Routing then follows placement, and placement follows history, so the same
+"Held" means a VRAM slot. The flags are off for prompts and for the drafters' own routing, and off when
+every expert is held by the GPU (nothing to skip). Routing then follows placement, and placement follows history, so the same
 prompt can give different text on different runs. The measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags).
 
 ## Greedy identity
 
-Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,
-a fixed `--expert-cache N`, and a fixed peer tier.
+Pin the placement first, or experts moving between the CPU pool and the GPU will round differently: `--adapt-swaps 0`
+and a fixed `--expert-cache N`.
 
 Forced-window identity (the same window width must give the same rows):
 
 ```sh
 python3 tools/ppl_gate.py --model PACK.basalt --architecture qwen4exp --engine-bin bin/basalt --base flashnext-bf16-base.kld \
-    --chunks 20 --t {1|3|7} --out DIR --expert-cache N --kv int8 --resident-experts --peer-exclusive --prefill auto
+    --chunks 20 --t {1|3|7} --out DIR --expert-cache N --kv int8 --resident-experts --prefill auto
 python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
 ```
 
@@ -51,8 +51,8 @@ MTP on and off, token by token: one engine session per configuration over `--ser
 
 ```sh
 bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
-    --vram-reserve-mib 700 --resident-experts --peer-exclusive --gpu 0,1 --gpu-mode peer --max-context 8192 \
-    --adapt-swaps 0 --peer-adapt-swaps 0 --diag-logit-hash
+    --vram-reserve-mib 700 --resident-experts --max-context 8192 \
+    --adapt-swaps 0 --diag-logit-hash
 ```
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.
@@ -76,7 +76,7 @@ for quick checks and reproducing those numbers.
 - **Reported:** PPL, mean KLD (the tables also give median and p99) and top-1 agreement.
 - **Length:** 20 chunks for a quick check. A change to numerics needs 100.
 - **Coverage:** the 256-token prefill halves run each model's prompt path for that length: MMQ for Flash-Next, whose FP4 prompt path
-  (used from 1,024-token chunks) and split prompt across cards the gate does not reach; those are measured separately
+  (used from 1,024-token chunks) the gate does not reach; it is measured separately
   ([Flash-Next prefill](qwen38-flash-next.md#prefill)).
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
 

@@ -130,8 +130,8 @@ whose pool already grows with its conversation and lends the rest of the card to
 
 Every model batches through the shared driver and the shared rounds: no separate batching path.
 
-- **Qwen3.8-Flash-Next and Qwen4-35B-A3B** (`src/models/qwen4exp`) keep their own serving runtime (prompt split, elastic KV arena, peer
-  expert tier, conversation cache); its slots batch through the shared rounds and driver (see Retrofits).
+- **Qwen3.8-Flash-Next and Qwen4-35B-A3B** (`src/models/qwen4exp`) keep their own serving runtime (elastic KV arena, conversation
+  cache); its slots batch through the shared rounds and driver (see Retrofits).
 
 ## Retrofits
 
@@ -152,7 +152,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   windows take max-min fair shares); when the window holds as many rows as slots, the slots likeliest to use drafts make
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
-  serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.
+  serving (conversation cache, the solo loop) stays its own.
 - **Cap:** 8 rows, the verifier's window (`kVerifyMaxT`). `--batch 1` with `--kv int8` is one slot (the batch identity
   tool's reference).
 - **Checks:** `--diag-batch-check` runs in the serving engine, where the slots exist; a slot reads the check's prompt
@@ -205,6 +205,6 @@ rows.
   at 2, 4 and 8 slots; `--prompt-tokens N` cuts the prompts short, so they take the windowed read.
 - **Throughput:** the same tool's aggregate tokens per second (every slot's tokens over the wall time from the first slot's
   start to the last one's end) at 1, 2, 4 and 8 slots, drafting on and with `--spec 1`, main against the branch, the bench
-  fixtures (conv, struct, prose). Label every result with its cards and power limits. Main's numbers are the in-turn
+  fixtures (conv, struct, prose). Label every result with its card and power limit. Main's numbers are the in-turn
   windows. Results live on the benchmark pages, not here.
 - **CTest:** `model_layering` and the CPU tests without a GPU.

@@ -3,10 +3,6 @@
 Linux x86-64 with AVX2 and an NVIDIA Blackwell card (sm_120); GCC 13+, CMake 3.24+, CUDA 13 and
 Python 3.10+. CI builds it and runs the CPU tests; the GPU tests and the quality suite need a card.
 
-The main card is always sm_120, with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, a second card of sm_89
-(Ada) can be a peer that holds and computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card));
-every other path is Blackwell-only.
-
 An NVIDIA driver of the R580 branch or newer is needed (CUDA 13.0's Linux minimum is 580.95.05). Driver 615 builds before
 615.71.09 make every reply loop endlessly: if output loops or looks garbled, update the driver before anything else.
 
@@ -25,7 +21,7 @@ folder per model under `~/.cache/basalt`, where `HOME` points: its engine log an
 tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
 (`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
 `basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
-The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
+The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the card, as the container numbers them.
 
 Benchmark and quality numbers describe native runs, not the container.
 

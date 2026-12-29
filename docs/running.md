@@ -5,7 +5,7 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 ## Start-up
 
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
-show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (the card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests: `--parallel N`
 
@@ -84,9 +84,9 @@ header. The top of the page always shows:
   new tokens (a cached follow-up has no meaningful read rate). The decode number's tooltip has the best decode and the conversation
   cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed when the
   server has none yet).
-- Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend, and a map
+- Experts: where the last request's expert lookups were served (VRAM, the GPU reading RAM over PCIe, CPU and RAM, the SSD), as a legend, and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
-  decode looked it up lately, an ember edge a lookup off the GPUs in the last second.
+  decode looked it up lately, an ember edge a lookup off the GPU in the last second.
   Experts on the SSD turn the heading amber.
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
@@ -104,13 +104,13 @@ Under it, four tabs (keys `1` to `4`, `L` for the logs, or `#tab=req|slots|hw|lo
 
 The engine's own figures, which the server asks for with `STATS` once the engine is ready:
 
-- `/metrics` `experts_map`: `total` experts, and for each sampled one `tier` (0 VRAM, 1 peer card, 2 RAM, 3 file),
+- `/metrics` `experts_map`: `total` experts, and for each sampled one `tier` (0 VRAM, 2 RAM, 3 file),
   `routed` (decode lookups a second, 0 once nothing runs) and `recent` (its lookups, fading by 0.85 a second).
 - `/slots` per slot: `started` (epoch seconds), `path` (the endpoint) and `prompt_ms` (the read time) of the running request;
   for its current or last request `accept_pos` (drafts accepted over offered by draft position) and `accept_hist` (tokens per
-  decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
-  (a bus copy or another card) and `cpu`, with `lookups_s`, `peer_s` and `ram_s` a second. A batch window several slots share
-  counts its lookups for each of them; a model whose slots run through the stages of `gpu-mode split` counts none per slot.
+  decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `pcie`
+  (read by the GPU from RAM) and `cpu`, with `lookups_s`, `pcie_s` and `ram_s` a second. A batch window several slots share
+  counts its lookups for each of them.
 - `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in

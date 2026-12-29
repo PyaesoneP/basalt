@@ -3,8 +3,8 @@
 Where Flash-Next rounds and what each rounding costs. Guide: [Flash-Next](../models/qwen38-flash-next.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
-Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as the peer expert tier, 128 GB of system RAM. Each number names its
-build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10.
+Test setup: RTX 5090 at 400 W, 128 GB of system RAM. Numbers marked `400 W + 180 W` had an RTX 5060 Ti holding experts
+beside it, which Basalt no longer supports. Each number names its build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10.
 
 ## Summary
 
@@ -50,9 +50,9 @@ Decode activations are int8 (q8_1) into every quantized matmul. The hc read stay
 
 ### Expert tiers
 
-GPU experts run the same kernels on every tier, so an expert gives the same bits on either card. CPU experts quantize activations with
+GPU experts run the same kernels wherever their bytes come from. CPU experts quantize activations with
 ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
-which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks.
+which experts sit where changes the last bits. Pin `--adapt-swaps 0` for identity checks.
 
 ### Prefill
 
@@ -70,7 +70,6 @@ scores the decode path.
 
 Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens per chunk (32,768 for NVFP4), and the K/V rounding follows
 the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. The CPU computes a fixed 0.6 of streamed prompt experts.
-Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.
 
 Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
 
@@ -219,20 +218,6 @@ The verify window reads all 248,320 rows of the head for every column. Two stage
 Costs: the Q6_K head adds KLD 0.0022 [0.0018, 0.0025] (1.5%) and PPL 0.25% (IQ3_S, 100 chunks, 400 W + 180 W), with no argmax change on
 25,500 rows. The Q8_0 two-stage head is 350 us per window against 439 us for the Q8_0 head (NVFP4, cold prose, 400 W + 180 W).
 Greedy output with the tiers pinned matches the exact head token for token.
-
-## Several cards
-
-`gpu-mode peer` on two cards against one card (BF16 KLD through the decode path, 100 chunks, `--kv int8`, window 3): 0.06174 against
-0.06221 (paired difference -0.0005 [-0.0013, +0.0004]), top-1 91.84% against 91.80%. A peer's prompt stages run each card's own
-cuBLAS algorithms; `--diag-main-card-bits` gives them the main card's and the stages are then bitwise
-([diagnostics](../configuration/diagnostics.md)). `gpu-mode split` against `--diag-gpu-same` is bitwise under the same flag, tokens and logits.
-
-## GDN split across two cards
-
-With a peer card faster than the main card, each GDN mixer may be split by key head. The split changes reduction order, so output
-changes in the last bits. Quality against the BF16 reference, swapped card order (peer at 400 W), NVFP4, 20 chunks, whole mixer against
-split: PPL 2.3129 / 2.2999, KLD 0.07294 / 0.07262, top-1 92.94% / 92.96%. The paired KLD difference is -0.00032 ± 0.0014. With a
-slower peer the split is not taken and output is bitwise the same as without it.
 
 ## Video input
 

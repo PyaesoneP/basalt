@@ -40,10 +40,6 @@ All three models on a laptop card, where most experts stay on the drive. One is 
 }
 ```
 
-## A GPU and a smaller second card (peer expert tier)
-
-Like the first, with `"gpu": "0,1"`, `"gpu-mode": "peer"` and `"vision": 1`, which runs the image encoder on the second card too.
-
 ## A low-VRAM card
 
 Like the first, with `"max-context": 65536`, `"kv": "q4_0"` and `"vram-reserve-mib": 1024`.

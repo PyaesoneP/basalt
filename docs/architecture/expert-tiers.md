@@ -5,8 +5,7 @@ Where a routed expert's bytes are when a layer needs them, for engine contributo
 | Tier | Holds | Code |
 | --- | --- | --- |
 | VRAM | the expert cache: the most routed experts, moved by the adaptive tier or kept as placed | `core/expert_cache.hpp` |
-| Peer card | experts the main card does not hold (`gpu-mode peer`) | `core/peer_experts.hpp` |
-| RAM copy | the experts no GPU holds, hottest first, within `--resident-budget-gib` | `core/resident_copy.hpp` |
+| RAM copy | the experts the GPU does not hold, hottest first, within `--resident-budget-gib` | `core/resident_copy.hpp` |
 | Application cache | experts read from the SSD (`--direct-cache-gib`), least recently used out | `core/expert_slots.hpp` |
 | File | the pack's experts section, or an EXL3 checkpoint's shards | `core/expert_file_map.hpp` |
 
@@ -74,7 +73,7 @@ It uses the same `ExpertCache` and `FileExpertSource`, under its own rules (`src
 - **Size:** the slots follow the conversation's length, as the caches that grow with it are backed in steps of 65,536
   positions.
 
-There is no peer tier, re-rank or read-ahead.
+There is no re-rank or read-ahead.
 
 ## Tests
 
