@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cfloat>
 #include <cmath>
@@ -1459,15 +1460,22 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
 struct CnMaps {
     CUtensorMap tm[6];
     bool ok;
+    std::array<const void*, 5> other_addresses;
 };
-// The tensor maps of a read's 8-bit matrices; false when one failed.
+// The tensor maps of a read's 8-bit matrices; false when one failed. Keyed by q_down, but a hit also needs every
+// other mapped operand to match: the same q_down address with different companions would serve stale maps.
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     static std::mutex mu;
-    static std::unordered_map<const void*, CnMaps> cache;
+    static std::unordered_multimap<const void*, CnMaps> cache;
     std::lock_guard<std::mutex> lk(mu);
-    auto it = cache.find(h.q_down);
-    if (it == cache.end()) {
+    const std::array<const void*, 5> other_addresses = {h.s_down, h.q_inject, h.q_inject ? h.s_inject : nullptr,
+                                                        h.q_up, h.s_up};
+    const auto [first, last] = cache.equal_range(h.q_down);
+    auto it = std::find_if(first, last,
+                           [&](const auto& entry) { return entry.second.other_addresses == other_addresses; });
+    if (it == last) {
         CnMaps c{};
+        c.other_addresses = other_addresses;
         constexpr auto U64 = CU_TENSOR_MAP_DATA_TYPE_UINT64, U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16;
         c.ok = tmap_2d(&c.tm[0], h.q_down, U64, D / 8, LR, D, CN_W / 8, 4) &&
                tmap_2d(&c.tm[1], h.s_down, U16, D / G8, LR, D / G8 * 2, CN_W / G8, 4) &&
@@ -1479,7 +1487,7 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
         const cuuint64_t sd[3] = {SU8, N, HC}, ss[2] = {SU8 * 2, (cuuint64_t) N * SU8 * 2};
         const cuuint32_t sb[3] = {SU8, UPCM_SL, HC};
         c.ok = c.ok && tmap(&c.tm[4], h.q_up, U64, 4, qd, qs, qb) && tmap(&c.tm[5], h.s_up, U16, 3, sd, ss, sb);
-        it = cache.emplace(h.q_down, c).first;
+        it = cache.emplace(h.q_down, c);
     }
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;
