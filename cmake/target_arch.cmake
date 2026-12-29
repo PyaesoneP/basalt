@@ -1,7 +1,7 @@
 # cmake/target_arch.cmake - the two things a build is for: x86-64 and compute capability 12.0 (discrete Blackwell).
 # Included right after project() by the root project and by the standalone tools/vision configuration.
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  message(FATAL_ERROR "basalt builds for x86-64 (the CPU kernels are AVX2 / AVX-512); this is ${CMAKE_SYSTEM_PROCESSOR}")
+  message(FATAL_ERROR "basalt builds for x86-64 (the CPU kernels are AVX2); this is ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
 # _basalt_cuda_arch_default is set before project() when the caller named no architecture; compiler detection then
@@ -18,4 +18,4 @@ foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
 endforeach()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
 set(BASALT_CUDA_ARCH_A "120a-real")
-message(STATUS "basalt: x86-64, AVX2 / AVX-512 CPU kernels; CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+message(STATUS "basalt: x86-64, AVX2 CPU kernels; CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")

@@ -1,7 +1,7 @@
 // include/basalt/platform/compiler.hpp - the compiler- and CPU-specific spellings the host code needs, behind
 // one name each, so no source file asks which compiler it is built with.
 //
-// x86-64 only (the CPU kernels are AVX2 / AVX-512). Every function is inline and maps to the one instruction or
+// x86-64 only (the CPU kernels are AVX2). Every function is inline and maps to the one instruction or
 // builtin the compiler gives for it.
 #pragma once
 
@@ -63,9 +63,5 @@ inline float f16_round(float x) {
     return (float) (_Float16) x;
 }
 
-/// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512_BF16 with AVX512BW.
-inline bool cpu_has_avx512_bf16() {
-    return __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512bw");
-}
 
 }  // namespace basalt::platform

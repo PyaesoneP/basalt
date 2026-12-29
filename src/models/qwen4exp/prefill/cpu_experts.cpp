@@ -128,7 +128,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
             for (int64_t t = 0; t < T; ++t) {
                 if (!m.cpu_need[(size_t) t]) continue;
-                if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
+                if (q2) kc::act_quant_q8_1(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
                 else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * kc::kNativeActBytes);
             }
             owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());

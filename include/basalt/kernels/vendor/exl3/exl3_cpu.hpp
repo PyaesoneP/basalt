@@ -5,9 +5,8 @@
 // The mul1 codebook is affine in the byte sum of state * 0x83DCD12D: w = fp16(1024 + s) * k_inv + k_bias (one FP16
 // FMA on the device).  The CPU keeps the affine form without the FP16 rounding, so a 128-output band is
 //   y' = k_inv * sum_k xh_k s_kc + (1024 k_inv + k_bias) * sum_k xh_k,   xh = H(x * suh)
-// and y = H(y') * svh.  The byte sums come from AVX-512 (permutes and funnel shifts pull 16 columns' states at once,
-// vpmaddubsw / vpmaddwd add the bytes up, an F32 FMA takes the activation), or from AVX2 + FMA the same way 8 columns
-// at a time - the same FMAs in the same order, so the two give the same bits; a CPU with neither runs a scalar loop.
+// and y = H(y') * svh.  The byte sums come from AVX2 (permutes and funnel shifts pull 8 columns' states at once,
+// vpmaddubsw / vpmaddwd add the bytes up, an F32 FMA takes the activation); a CPU without it runs a scalar loop.
 // The format: include/basalt/kernels/vendor/exl3/exl3.hpp.
 #pragma once
 
@@ -24,9 +23,7 @@ struct Exl3Part {
     const uint16_t* svh = nullptr;   // FP16 bits [n]
     int k = 0, n = 0, K = 0;
 };
-/// Whether a vector kernel runs here (AVX-512F/BW or AVX2 + FMA); the scalar one otherwise.
-bool exl3_cpu_vector();
-/// The kernel the functions below run here: 2 AVX-512 (F, BW), 1 AVX2 + FMA (+ F16C), 0 scalar.
+/// The kernel the functions below run here: 1 AVX2 + FMA (+ F16C), 0 scalar.
 int exl3_cpu_tier();
 /// xh = H(x * suh) (k values, k % 128 == 0); returns the sum of xh.
 float exl3_cpu_prepare(const Exl3Part& m, const float* x, float* xh);
@@ -59,7 +56,7 @@ void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, 
 size_t exl3_cpu_gemm_scratch();
 void exl3_cpu_band_gemm(const Exl3Part& m, const float* const* xh, int n, int c0, int nb, float* const* acc,
                         float* wc);
-/// exl3_cpu_band_acc_n on a given tier (0, 1, 2 as exl3_cpu_tier) - tests and benchmarks; false (nothing computed)
+/// exl3_cpu_band_acc_n on a given tier (0 or 1, as exl3_cpu_tier) - tests and benchmarks; false (nothing computed)
 /// where this CPU cannot run it.
 bool exl3_cpu_band_acc_on(int tier, const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                           float* const* acc);

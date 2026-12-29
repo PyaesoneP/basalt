@@ -570,9 +570,9 @@ endforeach()
 basalt_gpu_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
 # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
 basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
-# the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
+# the Q8_K activation quantizer bit for bit against ggml's reference
 basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
-# MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
+# MXFP4 down experts at the deepseek41 geometry: dequantizer, the CPU dot and one native expert
 basalt_cpu_test(NAME native_expert_parity_mxfp4 COMMAND native_expert_parity --mxfp4)
 # the BF16 token embedding gathered and dequantized bit for bit
 basalt_gpu_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
@@ -580,7 +580,7 @@ basalt_gpu_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity
 basalt_gpu_test(NAME native_expert_parity_q6k_embd COMMAND native_expert_parity --q6k-embd)
 # the Q8_0 token embedding with its hot rows in VRAM, bit for bit against the mapped-only gather and ggml's reference
 basalt_gpu_test(NAME native_expert_parity_q8_embd_hot COMMAND native_expert_parity --q8-embd-hot)
-# NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
+# NVFP4 on the CPU tier: the dot vs plain C, the expert with its tail scales vs a double reference
 basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
 set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
 
@@ -601,16 +601,15 @@ basalt_test(pool_affinity_test cpu
 add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
 target_link_libraries(dequant_bf16_test PRIVATE kernels artifact ${_gpu_runtime_target})
 
-# the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
+# the CPU expert kernels on each AVX2-family build side by side (timing; the parity checks are native_expert_parity)
 add_executable(avx_bench tests/kernels/cpu/avx_bench.cpp)
 target_link_libraries(avx_bench PRIVATE kernels_cpu)
 
-# needs the AVX-512 VNNI and VBMI instruction sets, which not every host has
-
+# the NVFP4 CPU rows of every build against the ggml dot, bit for bit
 basalt_test(nvfp4_cpu_rows_test cpu SOURCES tests/kernels/cpu/nvfp4_cpu_rows_test.cpp LIBS kernels_cpu)
 set_tests_properties(nvfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
-# the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
+# the MXFP8 CPU dot, bit for bit against the scalar row
 basalt_test(mxfp8_cpu_rows_test cpu SOURCES tests/kernels/cpu/mxfp8_cpu_rows_test.cpp LIBS kernels_cpu)
 set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 basalt_test(native_mx4a8_test cpu SOURCES tests/kernels/cpu/native_mx4a8_test.cpp LIBS kernels_cpu)
@@ -624,9 +623,6 @@ basalt_test(pool_stress cpu SOURCES tests/kernels/cpu/pool_stress.cpp LIBS kerne
 basalt_test(pool_native_test cpu SOURCES tests/kernels/cpu/pool_native_test.cpp LIBS kernels_cpu platform)
 # the AVX2 i-quant rows: the madd build against the AVX-VNNI build (bitwise) and a double reference
 basalt_test(iq_avx2_test cpu SOURCES tests/kernels/cpu/iq_avx2_test.cpp LIBS kernels_cpu platform)
-# the AVX-512 i-quant rows: frozen output hashes, token-count independence and a double reference
-basalt_test(iq_avx512_test cpu SOURCES tests/kernels/cpu/iq_avx512_test.cpp LIBS kernels_cpu platform)
-set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
 
 # DirectFile's io_uring backend
 add_executable(direct_file_async_test tests/platform/direct_file_async.cpp)

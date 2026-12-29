@@ -167,11 +167,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::kernels::RopeScaling rope_cfg;
     if (const auto code = cli::validate_generation_options(o, multi_gpu, vram_floor_mib())) return *code;
 
-    // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI), so on a CPU without those features it
-    // does not fail - it executes an illegal instruction at some unpredictable token.  Refusing at second zero is the
-    // whole point of this check.
-    // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
-    // chosen above it), and so is ggml-cpu, which the native pack's layout load initializes next.  Refused here, by name, rather than an illegal instruction in the first expert.
+    // Before anything else: every CPU expert kernel needs AVX2, and a CPU without it is refused by name here rather
+    // than by an illegal instruction in the first expert.
     if (!basalt::kernels::cpu::cpu_kernels_ok()) {
         basalt::log::error("basalt generate", "this CPU (%s) does not support %s, which this engine's "
                              "CPU expert kernels need",
@@ -278,10 +275,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
-    if (!basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
 
     context.o = &o;
     context.ppl_base = &ppl_base;

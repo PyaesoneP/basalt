@@ -1,6 +1,6 @@
 # Platforms
 
-Linux x86-64 with AVX2 (AVX-512 used when present) and an NVIDIA Blackwell card (sm_120); GCC 13+, CMake 3.24+, CUDA 13 and
+Linux x86-64 with AVX2 and an NVIDIA Blackwell card (sm_120); GCC 13+, CMake 3.24+, CUDA 13 and
 Python 3.10+. CI builds it and runs the CPU tests; the GPU tests and the quality suite need a card.
 
 The main card is always sm_120, with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, a second card of sm_89

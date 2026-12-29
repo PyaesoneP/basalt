@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < f.ncol; ++c) xs[c] = exl3_cpu_prepare(m, &f.x[(size_t) c * f.k], &xh[(size_t) c * f.k]);
         double worst = 0;
         // one activation at a time, every tier this CPU runs
-        for (int tier = 0; tier <= 2; ++tier) {
+        for (int tier = 0; tier <= 1; ++tier) {
             bool ran = true;
             for (int c = 0; c < f.ncol && ran; ++c) {
                 for (int c0 = 0; c0 < f.n; c0 += 128) {

@@ -13,7 +13,7 @@ GPUs. The server speaks the OpenAI and Anthropic APIs.
 
 ## Requirements
 
-- Linux x86-64 with AVX2 (AVX-512 used when present) and an NVIDIA Blackwell GPU, compute capability 12.0 ([platforms](docs/platforms.md)).
+- Linux x86-64 with AVX2 and an NVIDIA Blackwell GPU, compute capability 12.0 ([platforms](docs/platforms.md)).
 - CUDA 13.
 - CMake 3.24+, GCC 13+, Python 3.10+, and enough system RAM for the experts that do not fit in VRAM.
 

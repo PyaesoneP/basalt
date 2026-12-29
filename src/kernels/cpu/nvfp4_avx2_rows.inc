@@ -123,8 +123,8 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
                 const __m256i pb = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b[k].wb, yb);
 #elif BASALT_NVFP4_VNNI
                 // one `vpdpbusd` for the products and the four-wise sums: bitwise `vpmaddubsw` + `vpmaddwd` with ones,
-                // whose int16 pair sums cannot saturate for these operands (|w| <= 12, |y| <= 127) - as in the
-                // AVX-512 kernel's `_mm512_dpbusd_epi32` and iq_avx2_rows.inc's iq_dot4.
+                // whose int16 pair sums cannot saturate for these operands (|w| <= 12, |y| <= 127), as in
+                // iq_avx2_rows.inc's iq_dot4.
                 const __m256i pa = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), b[k].aa, _mm256_sign_epi8(ya, b[k].wa));
                 const __m256i pb = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), b[k].ab, _mm256_sign_epi8(yb, b[k].wb));
 #else

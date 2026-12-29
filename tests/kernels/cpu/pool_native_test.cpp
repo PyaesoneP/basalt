@@ -95,8 +95,8 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
         const cpu::ActQ* ap[MAXT];
         for (int t = 0; t < nt; ++t) { gp[t] = gate[t]; upp[t] = up[t]; ap[t] = &fm.actq[(size_t) t]; }
         const int nbk = (int) (f.n_embd / 64);
-        cpu::q2_rows_any(blob, f.gu_row, nbk, ap, nt, gp, 0, FF);
-        cpu::q2_rows_any(blob + f.up_off, f.gu_row, nbk, ap, nt, upp, 0, FF);
+        cpu::q2_0_gguf_rows_multi(blob, f.gu_row, nbk, ap, nt, gp, 0, FF);
+        cpu::q2_0_gguf_rows_multi(blob + f.up_off, f.gu_row, nbk, ap, nt, upp, 0, FF);
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < FF; ++r) ff[t][r] = (gate[t][r] / (1.f + std::exp(-gate[t][r]))) * up[t][r];
     } else {
@@ -105,8 +105,8 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
     if (cpu::q2_native_kernels(f.d_type)) {
         cpu::ActQ a2[MAXT];
         const cpu::ActQ* ap[MAXT];
-        for (int t = 0; t < nt; ++t) { cpu::act_quant_any(ff[t], FF, a2[t]); ap[t] = &a2[t]; }
-        cpu::q2_rows_any(blob + f.down_off, f.d_row, (int) (f.n_ff / 64), ap, nt, out, 0, H);
+        for (int t = 0; t < nt; ++t) { cpu::act_quant_q8_1(ff[t], FF, a2[t]); ap[t] = &a2[t]; }
+        cpu::q2_0_gguf_rows_multi(blob + f.down_off, f.d_row, (int) (f.n_ff / 64), ap, nt, out, 0, H);
     } else {
         alignas(64) uint8_t hq[MAXT][cpu::kNativeHBytes];
         const void* hp[MAXT];
@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
         for (int t = 0; t < MAXT; ++t) {
             for (auto& v : x) v = nd(rng);
             cpu::native_quant_act(fm.f, x.data(), fm.nact[(size_t) t].data());
-            cpu::act_quant_any(x.data(), H, fm.actq[(size_t) t]);
+            cpu::act_quant_q8_1(x.data(), H, fm.actq[(size_t) t]);
         }
         formats.push_back(std::move(fm));
     }

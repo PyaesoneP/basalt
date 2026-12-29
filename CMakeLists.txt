@@ -55,11 +55,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 
 # The vector-extension flags per file. The run-time probe decides which of these objects runs.
-set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
 set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
 set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
-# -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
-# only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
+# -mno-avx512f: under a global -march=native vpdpbssd could land on ymm16+, which only its AVX10.2 form encodes.
 set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
 
 # The libraries and programs, one file per area. They are include()d rather than add_subdirectory()'d: per-file compile

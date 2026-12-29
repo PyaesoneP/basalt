@@ -11,13 +11,12 @@
 //   width      a token's rows the same alone in its group as among the window's
 //   reference  the rows against a double-precision reference (ggml's dequantized weights and the q8_1 activations
 //              as the kernels see them), next to the same error of the all-IQ2_S and all-IQ2_XXS experts
-// CPU: native_gu_rows on a mixed layer (the AVX-512 or AVX2 row kernels, as the CPU has them) BITWISE the uniform
+// CPU: native_gu_rows on a mixed layer (the AVX2 row kernels) BITWISE the uniform
 // row kernels of each half with native_gu_rows' SwiGLU, 1 to 8 tokens, every token as alone; and against the double
 // reference.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
-#include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
@@ -276,8 +275,7 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
 
 // ------------------------------------------------------------------------------------------------ CPU
 void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
-    const bool avx512 = cpu::cpu_avx512_ok(), avx2 = cpu::cpu_avx2_ok();
-    if (!avx2) {
+    if (!cpu::cpu_avx2_ok()) {
         std::printf("  CPU: no AVX2 - skipped\n");
         return;
     }
@@ -289,8 +287,7 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
     }
     // the uniform row kernels of each half, as native_gu_rows picks them
     auto rows = [&](int t, const uint8_t* w, size_t rb, const void* const* a, int nt, float* const* o) {
-        if (avx512) cpu::iq512_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
-        else cpu::iq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+        cpu::iq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
     };
     constexpr int MAXT = 8;
     const Expert& e = ex[0];
@@ -356,7 +353,7 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
             }
         }
     }
-    std::printf("  CPU (%s): SwiGLU rows vs the double reference, worst row's max rel %.3e\n", avx512 ? "AVX-512" : "AVX2", max_rel);
+    std::printf("  CPU: SwiGLU rows vs the double reference, worst row's max rel %.3e\n", max_rel);
     check(diff == 0, "CPU native_gu_rows = the uniform row kernels of each half (" + std::to_string(diff) + " differ)");
     check(tok_diff == 0, "CPU: a token's rows the same alone as among 1..8 (" + std::to_string(tok_diff) + " differ)");
     check(max_rel < 1e-4, "CPU: within float rounding of the reference");

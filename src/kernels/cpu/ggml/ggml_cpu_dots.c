@@ -4,8 +4,7 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp), with the other instruction
 // sets stripped.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 //
-// Built twice, with AVX2 and with AVX-512 flags, each with its own name for ggml_get_type_traits_cpu; the
-// dispatcher in ggml_cpu_dispatch.cpp picks one at run time.
+// Built with AVX2 flags, the floor of every CPU expert kernel.
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
 #include "basalt/ggml/ggml_common.h"
@@ -93,11 +92,7 @@ static inline __m256 sum_i16_pairs_float(const __m256i x) {
 }
 
 static inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i summed_pairs = _mm256_dpbusd_epi32(zero, ax, sy);
-    return _mm256_cvtepi32_ps(summed_pairs);
-#elif defined(__AVXVNNI__)
+#if defined(__AVXVNNI__)
     const __m256i zero = _mm256_setzero_si256();
     const __m256i summed_pairs = _mm256_dpbusd_avx_epi32(zero, ax, sy);
     return _mm256_cvtepi32_ps(summed_pairs);
@@ -1540,7 +1535,7 @@ static void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, 
 #define GGML_CPU_E8M0_TO_FP32_HALF(x) GGML_E8M0_TO_FP32_HALF(x)
 
 // MXFP4 x Q8_0: a 32-value block with one E8M0 scale meets one Q8_0 block (QK_MXFP4 == QK8_0).  Ported from
-// ggml_vec_dot_mxfp4_q8_0 of ggml/src/ggml-cpu/arch/x86/quants.c (the AVX-512 build runs the same AVX2 code there)
+// ggml_vec_dot_mxfp4_q8_0 of ggml/src/ggml-cpu/arch/x86/quants.c
 // with the scalar tail of the last block; ggml's scalar fallback (ggml_vec_dot_mxfp4_q8_0_generic, ggml-cpu/
 // quants.c) is extracted as ggml_vec_dot_mxfp4_q8_0_ref in ggml_quants.c.
 static void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -1628,34 +1623,6 @@ static void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
     const block_nvfp4 * GGML_RESTRICT x = vx;
     const block_q8_0  * GGML_RESTRICT y = vy;
     const int nb = n / QK_NVFP4;
-#if defined(__AVX512BW__) && defined(__AVX512F__)
-    // one block per step: lanes are the four sub-blocks in order
-    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_fp4));
-    const __m512i m4b = _mm512_set1_epi8(0x0f);
-    const __m512i ones = _mm512_set1_epi16(1);
-    const __m512i lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
-    __m512 acc = _mm512_setzero_ps();
-    for (int ib = 0; ib < nb; ++ib) {
-        const __m256i q = _mm256_loadu_si256((const __m256i *) x[ib].qs);
-        const __m256i lo = _mm256_and_si256(q, _mm512_castsi512_si256(m4b));
-        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), _mm512_castsi512_si256(m4b));
-        // per 128-bit lane: [lo 8 | hi 8] of one sub-block; unpack gives sub-blocks (0, 2) and (1, 3)
-        const __m512i c02_13 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_unpacklo_epi64(lo, hi)),
-                                                  _mm256_unpackhi_epi64(lo, hi), 1);
-        const __m512i codes = _mm512_shuffle_i64x2(c02_13, c02_13, _MM_SHUFFLE(3, 1, 2, 0));
-        const __m512i w = _mm512_shuffle_epi8(values, codes);
-        const __m512i a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) y[2*ib].qs)),
-                                             _mm256_loadu_si256((const __m256i *) y[2*ib + 1].qs), 1);
-        const __m512i aw = _mm512_abs_epi8(w);
-        const __m512i sa = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(w), _mm512_setzero_si512(), a);
-        const __m512i p = _mm512_madd_epi16(_mm512_maddubs_epi16(aw, sa), ones);
-        const float d0 = GGML_CPU_FP16_TO_FP32(y[2*ib].d), d1 = GGML_CPU_FP16_TO_FP32(y[2*ib + 1].d);
-        const __m128 sc = _mm_setr_ps(d0 * nvfp4_scale(x[ib].d[0]), d0 * nvfp4_scale(x[ib].d[1]),
-                                      d1 * nvfp4_scale(x[ib].d[2]), d1 * nvfp4_scale(x[ib].d[3]));
-        acc = _mm512_fmadd_ps(_mm512_permutexvar_ps(lane, _mm512_castps128_ps512(sc)), _mm512_cvtepi32_ps(p), acc);
-    }
-    *s = _mm512_reduce_add_ps(acc);
-#else
     // one block per step: ymm a = sub-blocks (0, 2), ymm b = (1, 3), one per 128-bit lane
     const __m256i values = MM256_SET_M128I(_mm_loadu_si128((const __m128i *) kvalues_fp4),
                                            _mm_loadu_si128((const __m128i *) kvalues_fp4));
@@ -1682,7 +1649,6 @@ static void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
         acc2 = _mm256_fmadd_ps(sb, _mm256_cvtepi32_ps(pb), acc2);
     }
     *s = hsum_float_8(_mm256_add_ps(acc1, acc2));
-#endif
 }
 
 static void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -1962,93 +1928,6 @@ void ggml_vec_dot_mxfp8_q8_0_scalar(int n, float * GGML_RESTRICT s, const void *
 #define MXFP8_MAX_TOK 8
 #define MXFP8_MAX_ROWS 4
 
-#if defined(__AVX512BW__) && defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512VBMI__)
-
-static inline __m512i mxfp8_fp16_bits(__m512i w) {
-    return _mm512_or_si512(_mm512_and_si512(_mm512_slli_epi16(w, 8), _mm512_set1_epi16((short) 0x8000)),
-                           _mm512_and_si512(_mm512_slli_epi16(w, 7), _mm512_set1_epi16(0x3F80)));
-}
-
-// two steps of 16 weights each (a step is 16 bytes = 4 sub-blocks x 4 elements) from a block's 128 codes: one byte
-// permute puts step 2s and 2s + 1 in 32 words (the code in the low byte), the shifts make them fp16 bits
-static inline void mxfp8_decode2(__m512i c0, __m512i c1, const uint8_t * idx, __m512 * w) {
-    const __m512i k = _mm512_maskz_permutex2var_epi8((__mmask64) 0x5555555555555555ull, c0, _mm512_loadu_si512((const void *) idx), c1);
-    const __m512i h = mxfp8_fp16_bits(k);
-    w[0] = _mm512_cvtph_ps(_mm512_castsi512_si256(h));
-    w[1] = _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 1));
-}
-
-// byte (sub-block sb, step t, element i) is at sb * 32 + 4 * t + i of a block's codes; the word w of the permute for
-// steps 2s and 2s + 1 holds step 2s + w / 16, sub-block (w % 16) / 4, element w % 4 (the odd bytes are zeroed)
-#define MXFP8_E(s, u, sb, i) (sb) * 32 + 4 * (2 * (s) + (u)) + (i), 0
-#define MXFP8_SB(s, u, sb) MXFP8_E(s, u, sb, 0), MXFP8_E(s, u, sb, 1), MXFP8_E(s, u, sb, 2), MXFP8_E(s, u, sb, 3)
-#define MXFP8_HALF(s, u) MXFP8_SB(s, u, 0), MXFP8_SB(s, u, 1), MXFP8_SB(s, u, 2), MXFP8_SB(s, u, 3)
-#define MXFP8_ROW(s) { MXFP8_HALF(s, 0), MXFP8_HALF(s, 1) }
-static _Alignas(64) const uint8_t k_mxfp8_steps[4][64] = {MXFP8_ROW(0), MXFP8_ROW(1), MXFP8_ROW(2), MXFP8_ROW(3)};
-
-// dword (sub-block sb, step t) is at sb * 8 + t of the 32 dwords of a block's four sub-blocks; a vector takes four steps
-static inline __m512i mxfp8_steps_a(void) { return _mm512_setr_epi32(0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27); }
-static inline __m512i mxfp8_steps_b(void) { return _mm512_setr_epi32(4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30, 7, 15, 23, 31); }
-
-static inline void mxfp8_prep_block(const block_q8_0 * yb, float * o) {
-    const __m512i q0 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) yb[0].qs)),
-                                          _mm256_loadu_si256((const __m256i *) yb[1].qs), 1);
-    const __m512i q1 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) yb[2].qs)),
-                                          _mm256_loadu_si256((const __m256i *) yb[3].qs), 1);
-    const __m512i qa = _mm512_permutex2var_epi32(q0, mxfp8_steps_a(), q1);
-    const __m512i qb = _mm512_permutex2var_epi32(q0, mxfp8_steps_b(), q1);
-    _mm512_storeu_ps(o + 0,  _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(qa))));
-    _mm512_storeu_ps(o + 16, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qa, 1))));
-    _mm512_storeu_ps(o + 32, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qa, 2))));
-    _mm512_storeu_ps(o + 48, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qa, 3))));
-    _mm512_storeu_ps(o + 64, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(qb))));
-    _mm512_storeu_ps(o + 80, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qb, 1))));
-    _mm512_storeu_ps(o + 96, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qb, 2))));
-    _mm512_storeu_ps(o + 112, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qb, 3))));
-    for (int i = 0; i < 4; ++i) o[128 + i] = GGML_CPU_FP16_TO_FP32(yb[i].d);
-}
-
-// `nt` tokens' sums over `nb` blocks of `nr` weight rows (at most MXFP8_MAX_ROWS), added to sumf[r][t].  The rows go
-// through a block together: a token's sum is one chain of adds, four dependent ones a block, so the rows'
-// independent chains fill each other's latency.
-static inline void mxfp8_blocks(const block_mxfp8 * const * xr, int nr, int nb, const float * const * p, int nt, float (*sumf)[MXFP8_MAX_TOK]) {
-    const __m512i k80 = _mm512_set1_epi8((char) 0x80);
-    for (int ib = 0; ib < nb; ++ib) {
-        for (int r = 0; r < nr; ++r) {
-            const block_mxfp8 * x = xr[r] + ib;
-            __m512i c0 = _mm512_loadu_si512((const void *) x->qs);
-            __m512i c1 = _mm512_loadu_si512((const void *) (x->qs + 64));
-            const __mmask64 nan0 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(c0, k80), _mm512_set1_epi8((char) 0xFF));
-            const __mmask64 nan1 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(c1, k80), _mm512_set1_epi8((char) 0xFF));
-            if ((nan0 | nan1) != 0) {   // E4M3's NaN code: the table's 0, sign kept
-                c0 = _mm512_mask_mov_epi8(c0, nan0, _mm512_and_si512(c0, k80));
-                c1 = _mm512_mask_mov_epi8(c1, nan1, _mm512_and_si512(c1, k80));
-            }
-            __m512 w[8];
-            for (int s = 0; s < 4; ++s) mxfp8_decode2(c0, c1, k_mxfp8_steps[s], w + 2 * s);
-            const __m128 ue = _mm_setr_ps(mxfp8_ue8m0_to_fp32(x->d[0]), mxfp8_ue8m0_to_fp32(x->d[1]),
-                                          mxfp8_ue8m0_to_fp32(x->d[2]), mxfp8_ue8m0_to_fp32(x->d[3]));
-            for (int t = 0; t < nt; ++t) {
-                const float * q = p[t] + (size_t) ib * MXFP8_PREP_BLOCK;
-                __m512 acc = _mm512_fmadd_ps(w[0], _mm512_loadu_ps(q), _mm512_setzero_ps());
-                for (int k = 1; k < 8; ++k) acc = _mm512_fmadd_ps(w[k], _mm512_loadu_ps(q + 16 * k), acc);
-                // (l0 + l1) + (l2 + l3) in each group of four lanes, then the 2^8
-                acc = _mm512_add_ps(acc, _mm512_shuffle_ps(acc, acc, 0xB1));
-                acc = _mm512_mul_ps(_mm512_add_ps(acc, _mm512_shuffle_ps(acc, acc, 0x4E)), _mm512_set1_ps(256.0f));
-                // (fp16 scale * UE8M0 scale) * sum of the four sub-blocks as one vector product, then added to the row sum in order
-                const __m128 dv = _mm512_castps512_ps128(_mm512_permutexvar_ps(_mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), acc));
-                float term[4];
-                _mm_storeu_ps(term, _mm_mul_ps(_mm_mul_ps(_mm_loadu_ps(q + 128), ue), dv));
-                float s = sumf[r][t];
-                for (int sb = 0; sb < 4; ++sb) s += term[sb];
-                sumf[r][t] = s;
-            }
-        }
-    }
-}
-
-#else
-
 // 16 codes -> their fp16 bits: the sign-extended code shifted left by 7 has the sign in bit 15, a copy of it in bit 14
 // and the seven low bits in bits 7 to 13; clearing bit 14 leaves the pattern above
 static inline __m256i mxfp8_fp16_bits(__m128i wc) {
@@ -2168,7 +2047,6 @@ static inline void mxfp8_blocks_one(const block_mxfp8 * const * xr, int nr, int 
     }
 }
 
-#endif
 
 // The prepped activation of one Q8_0 row (n a multiple of 128): n / 128 * MXFP8_PREP_BLOCK floats.
 void ggml_mxfp8_q8_0_prep(int n, const void * GGML_RESTRICT vy, float * GGML_RESTRICT out);
