@@ -254,5 +254,17 @@ class UIStateWorkerResilience(unittest.TestCase):
         self.assertIs(state.worker, live)
 
 
+class JsonBytesSurrogates(unittest.TestCase):
+    def test_lone_surrogates_escape_and_valid_text_stays_utf8(self):
+        from serve.routes.chat import json_bytes
+
+        body = json_bytes({"text": "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"})
+        self.assertIn(b"high \\ud83d,", body)
+        self.assertIn(b"low \\udfff,", body)
+        self.assertIn("café 🚀".encode("utf-8"), body)
+        self.assertEqual(json.loads(body.decode("utf-8"))["text"],
+                         "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d")
+
+
 if __name__ == "__main__":
     unittest.main()

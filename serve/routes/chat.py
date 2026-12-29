@@ -18,10 +18,15 @@ from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_return_progress, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
+
+
+def json_bytes(obj) -> bytes:
+    # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
@@ -100,7 +105,7 @@ class ChatRoutes:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
                 else:
-                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json_bytes(c) + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
         except OSError:
@@ -108,10 +113,10 @@ class ChatRoutes:
             chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json_bytes(err) + b"\n\ndata: [DONE]\n\n")
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -177,8 +182,7 @@ class ChatRoutes:
         last = time.monotonic()
 
         def send(e):
-            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
 
         try:
             self._sse()
@@ -441,12 +445,12 @@ class ChatRoutes:
         try:
             for piece, done in pieces():
                 if piece:
-                    self.wfile.write(b"data: " + json.dumps(chunk(piece)).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json_bytes(chunk(piece)) + b"\n\n")
                 elif done is not None:
                     d, full = done
                     last = chunk("", finish=d["finish"])
                     last["choices"][0]["stop_reason"] = d.get("stop_sequence")
-                    self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json_bytes(last) + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
                     self.wfile.write(b": keep-alive\n\n")
@@ -515,13 +519,13 @@ class ChatRoutes:
                                             session=self._session_id(req), live=self.live):
                 if kind == "piece":
                     pieces.append(x)
-                    self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json_bytes({"token": x}) + b"\n\n")
                 elif kind == "ping":
                     self.wfile.write(b": keep-alive\n\n")
                 elif kind == "done":
                     text = "".join(pieces) + kept_stop(x)
-                    self.wfile.write(b"data: " + json.dumps({"text": text, "events": None,
-                                                             "finish_reason": x["finish"]}).encode() + b"\n\n")
+                    self.wfile.write(b"data: " + json_bytes({"text": text, "events": None,
+                                                             "finish_reason": x["finish"]}) + b"\n\n")
                 self.wfile.flush()
         except ClientGone:
             pass
@@ -530,7 +534,8 @@ class ChatRoutes:
         text = req.get("prompt")
         if not isinstance(text, str):
             raise ValueError("prompt: a string")
-        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
+        ids = self.svc.tok.encode(replace_surrogates(text), parse_special=True)
+        self._json(200, {"results": [{"value": len(ids)}]})
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
@@ -540,7 +545,7 @@ class ChatRoutes:
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+        self._json(200, {"tokens": self.svc.tok.encode(replace_surrogates(content), parse_special=parse)})
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""
@@ -597,15 +602,14 @@ class ChatRoutes:
                     self.wfile.write(b": keep-alive\n\n")
                 else:
                     name, e = item
-                    self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.write(f"event: {name}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
                 self.wfile.flush()
         except OSError:
             cancel.set()
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json_bytes(err) + b"\n\n")
         except ValueError as e:                          # engine ERR after the stream started
             err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json_bytes(err) + b"\n\n")

@@ -113,6 +113,15 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual(prompt + [1], prompt.ids() + [1])
         self.assertEqual(len(prompt), len(prompt.ids()))
 
+    def test_lone_surrogates_are_replaced_one_for_one_before_the_engine(self):
+        tok = ByteTokenizer()
+        body, tail = "é\ud800< |im_end|>", "\udfff!"
+        prompt = PromptText(tok, body + tail, [], tail)
+        self.assertEqual((prompt.body, prompt.tail), ("é\ufffd< |im_end|>", "\ufffd!"))
+        self.assertEqual(prompt.text, prompt.body + prompt.tail)
+        self.assertEqual(prompt.ids(), tok.encode(prompt.body, parse_special=True)
+                         + tok.encode(prompt.tail, parse_special=True))
+
     def test_primed_waits_for_the_count_and_replays_what_it_read(self):
         prompt = PromptText(ByteTokenizer(), "hi")
 

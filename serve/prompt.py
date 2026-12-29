@@ -6,7 +6,17 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+import re
+
 from serve.engine.errors import split_err
+
+
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def replace_surrogates(text: str) -> str:
+    # One replacement per surrogate keeps character spans and cuts aligned.
+    return text if text.isascii() else _SURROGATES.sub("\ufffd", text)
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
@@ -32,9 +42,9 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
 class PromptText:
     def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False):
         self.tok = tokenizer
-        self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
-        self.body = text[:len(text) - len(tail)] if tail else text
-        self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
+        self.text = replace_surrogates(text)    # what the engine tokenizes: the rendered prompt, then `tail`
+        self.tail = replace_surrogates(tail)    # the forced opening of a call, encoded on its own like the engine does
+        self.body = self.text[:len(self.text) - len(self.tail)] if self.tail else self.text
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
