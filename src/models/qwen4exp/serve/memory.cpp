@@ -160,14 +160,16 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         };
         // After a SLEEP the RAM copy is registered again in address order (WAKE), so the copies follow that
         // order; the re-registration wait sits inside the copy loop, beside the copies already queued. The
-        // RAM addresses are stable, so ordering by them here and fetching again at copy time agree.
+        // sort orders by resident_blob only: a pure lookup that never reads from disk (blob() can stage an
+        // expert into a reused slot, so its answer can change between comparisons), with experts not in RAM
+        // first.
         const bool repinning = src.ram().complement_unpinned();
         auto queue = [&](const RegrowFills& picks_in, std::string& ferr) {
             RegrowFills picks = picks_in;
             if (repinning) {
                 std::sort(picks.begin(), picks.end(), [&](const auto& x, const auto& y) {
-                    return std::less<const uint8_t*>()(srcp->blob(x.first / g.n_expert, x.first % g.n_expert),
-                                                        srcp->blob(y.first / g.n_expert, y.first % g.n_expert));
+                    return std::less<const uint8_t*>()(src.ram().resident_blob(x.first / g.n_expert, x.first % g.n_expert),
+                                                        src.ram().resident_blob(y.first / g.n_expert, y.first % g.n_expert));
                 });
             }
             return xcache.fill_slots_queued(picks, [&](int32_t pick, int32_t slot, std::string& ferr) {
