@@ -319,8 +319,14 @@ bool PromptPath::layer_begin(int l, int next, std::string& err) {
             const auto t0 = std::chrono::steady_clock::now();
             const uint8_t* hb = stager_->wait(a + i);
             wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (cudaMemcpyAsync((void*) slots_[(size_t) (a + i)], hb, bb, cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
-                err = "an expert's copy into the card failed";
+            if (const cudaError_t e = cudaMemcpyAsync((void*) slots_[(size_t) (a + i)], hb, bb, cudaMemcpyHostToDevice, copy_);
+                e != cudaSuccess) {
+                (void) cudaGetLastError();
+                // Earlier groups' copies are still queued on copy_: drain them before the caller gives up on the
+                // layer, so a slot is never reused while a copy writes into it. The device wait covers a stream
+                // wait that itself failed. (Upstream retires the engine here; the fork reports the error.)
+                if (cudaStreamSynchronize(copy_) != cudaSuccess) (void) cudaDeviceSynchronize();
+                err = std::string("an expert's copy into the card failed: ") + cudaGetErrorString(e);
                 return false;
             }
             stager_->issued_one(a + i, copy_);
