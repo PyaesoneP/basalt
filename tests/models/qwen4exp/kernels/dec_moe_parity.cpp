@@ -560,9 +560,28 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < a.size(); ++i) nd4 += std::memcmp(&a[i], &c4[i], 4) != 0;
                 unsigned seen = 0;
                 ck(cudaMemcpy(&seen, d_seen, 4, cudaMemcpyDeviceToHost), "seen");
-                if (nc > 0) nd4 += seen != 6u;
+                nd4 += seen != 6u;
                 std::snprintf(what, sizeof what, "combine, own wait%s T=%d", late ? " (landing late)" : "", T);
                 report(what, l, nd4, a.size());
+                if (bench && !late) {   // the pool's rows and word landed, one launch at a time
+                    cudaEvent_t b0, b1;
+                    cudaEventCreate(&b0);
+                    cudaEventCreate(&b1);
+                    float best = 1e30f;
+                    for (int rep = 0; rep < 25; ++rep) {
+                        ck(cudaMemcpy(d_seen, &prev, 4, cudaMemcpyHostToDevice), "seen");
+                        cudaEventRecord(b0, s0);
+                        K::dec_moe_combine(d_parts, h_cpu, d_plan, d_w, d_sh, d_bo4, H, KK, T, 6, s0, h_words + 48, d_seen);
+                        cudaEventRecord(b1, s0);
+                        cudaEventSynchronize(b1);
+                        float ms = 0.f;
+                        cudaEventElapsedTime(&ms, b0, b1);
+                        if (rep > 4) best = std::min(best, ms);
+                    }
+                    std::printf("  bench: combine, own wait T=%d (%d cpu rows of %d): %.2f us per launch\n", T, nc, n, 1e3 * best);
+                    cudaEventDestroy(b0);
+                    cudaEventDestroy(b1);
+                }
                 cudaFree(d_bo4);
                 cudaFree(d_seen);
             }
