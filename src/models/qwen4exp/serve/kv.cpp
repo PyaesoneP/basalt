@@ -161,13 +161,15 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                 (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+            std::string drain_err;
+            xcache.sync_queued(drain_err, /*drain_on_failure=*/true);   // earlier copies finish before slots are reused
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }
         host_res[(size_t) pick] = slot;
     }
     vram_evicted.swap(keep_out);
-    if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
+    if (!xcache.sync_queued(ferr, /*drain_on_failure=*/true)) { e = "elastic KV: " + ferr; return false; }
     res_upload();
     relend();
     return true;

@@ -175,7 +175,9 @@ public:
     /// `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled with one
     /// `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    bool sync_queued(std::string& err);
+    /// With `drain_on_failure`, a failed stream wait also waits on the device, so no queued copy is still
+    /// writing when the caller reuses the slots. A failed stream wait still returns false.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about

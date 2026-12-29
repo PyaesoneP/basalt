@@ -174,16 +174,20 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                       [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
         for (const Fill& f : fills) {
             if (repinning && !src.ram().repin_wait(f.b, (uint64_t) f.bytes)) {
+                std::string drain_err;
+                xcache.sync_queued(drain_err, /*drain_on_failure=*/true);   // earlier copies finish before slots are reused
                 e = "VRAM: the RAM copy could not be registered again";
                 return false;
             }
             if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
+                std::string drain_err;
+                xcache.sync_queued(drain_err, /*drain_on_failure=*/true);   // earlier copies finish before slots are reused
                 e = "VRAM: refilling the cache failed: " + ferr;
                 return false;
             }
         }
         vram_evicted.swap(keep_out);
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        if (!xcache.sync_queued(ferr, /*drain_on_failure=*/true)) { e = "VRAM: " + ferr; return false; }
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
