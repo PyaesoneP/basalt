@@ -81,8 +81,8 @@ power limit 130 W), against the same engine with both reserved for the whole con
 
 - **VRAM:** what the card has left after the dense weights, the KV cache and the prompt path holds experts, filled from routing as
   the conversation goes, or from a profile.
-- **RAM:** the operating system's page cache over the pack. On a 30 GB machine it beat the pinned RAM copy
-  (`--resident-budget-gib`) and the application cache (`--direct-cache-gib`); both are measured below.
+- **RAM:** the operating system's page cache over the pack. On a 30 GB machine neither the pinned RAM
+  copy (`--resident-budget-gib`) nor the application cache (`--direct-cache-gib`) beat it; both are measured below.
 - **SSD:** the rest, read per decode window.
 
 Measured on an RTX 5070 Ti Laptop (12 GB), 30 GB of RAM and an NVMe SSD, with a 4,770-token code prompt and a learned profile:
@@ -94,6 +94,17 @@ Measured on an RTX 5070 Ti Laptop (12 GB), 30 GB of RAM and an NVMe SSD, with a 
 | `--direct-cache-gib 8 --resident-budget-gib 8` | 19.6 tok/s | 28.9 s |
 
 The replies were byte-identical across the three arms.
+
+The pinned copy alone, on twelve Hermes requests of 34K to 60K tokens with `--kv-resident 1 --spec 4` (GPU power limit
+115 W, six sessions of four requests each, every request in two sessions, the order balanced):
+
+| RAM tier | Decode | Major faults a token | Same reply in both sessions |
+| --- | --- | --- | --- |
+| page cache (default) | 14.4–22.1 tok/s | 69–121 | 12 of 12 |
+| `--resident-budget-gib 6` | 14.7–22.4 tok/s | 63–84 | 1 of 12 |
+
+At equal reply lengths the pinned copy took 1.01 ± 0.06 times the page cache's time a token, and the engine started 4 to
+40 s later. The copy also turns on the staged PCIe share.
 
 On the page cache, decode time goes to page faults, not to the CPU's arithmetic. The per-request log splits the pool's
 layer visits by whether a page of the pack had to come from the SSD during them. On a 44,679-token Hermes context with
