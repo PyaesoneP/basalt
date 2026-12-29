@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "regrow_refill.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
@@ -136,55 +137,48 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
             }
         res_upload();
         if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+    } else if (mapped < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots())) {
         std::string gerr;
-        if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
+        if (mapped < xcache.full_bytes() && !xcache.grow(mapped + ((int64_t) free_b - want_free), gerr))
+            note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
-        std::string ferr;
-        std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int64_t pick; };
-        std::vector<Fill> fills;
-        std::vector<char> queued(host_res.size(), 0);   // a pass takes each expert once, though host_res is not written yet
-        // after a SLEEP the RAM copy is registered again in address order (WAKE): register every page before any copy
-        const bool repinning = src.ram().complement_unpinned();
-        for (const auto& [i, slot] : vram_evicted) {
-            if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
+        auto choose = [&](int32_t i, int32_t, const std::vector<char>& queued) -> int64_t {
             const int64_t layer = i / g.n_expert;
-            int64_t pick = queued[(size_t) i] ? -1 : i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                pick = -1;
-                float best = -1.0f;
-                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                    const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (queued[j] || host_res[j] >= 0 ||
-                        (src.ram().complement_ready() && !src.ram().has_resident(layer, ex))) continue;
-                    const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                    if (u > best) { best = u; pick = (int64_t) j; }
+            if (host_res[(size_t) i] < 0 && !queued[(size_t) i]) return i;
+            // The slot's own expert is back already (the adaptive tier) or took another slot: the layer's
+            // most-routed free expert takes this one instead.
+            int64_t pick = kRefillDrop;
+            float best = -1.0f;
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const size_t j = (size_t) (layer * g.n_expert + ex);
+                if (queued[j] || host_res[j] >= 0 ||
+                    (src.ram().complement_ready() && !src.ram().has_resident(layer, ex))) continue;
+                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
+                if (u > best) { best = u; pick = (int64_t) j; }
+            }
+            return pick;
+        };
+        // after a SLEEP the RAM copy is registered again in address order (WAKE): the wait sits inside the copy
+        // loop, beside the copies already queued, as before
+        const bool repinning = src.ram().complement_unpinned();
+        auto queue = [&](const RegrowFills& picks, std::string& ferr) {
+            return xcache.fill_slots_queued(picks, [&](int32_t pick, int32_t slot, std::string& ferr) {
+                const int64_t layer = pick / g.n_expert;
+                const uint8_t* b = srcp->blob(layer, pick % g.n_expert);   // fetched right before its copy
+                if (b == nullptr) { ferr = "an expert has no RAM copy"; return false; }
+                if (repinning && !src.ram().repin_wait(b, (uint64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                    ferr = "the RAM copy could not be registered again";
+                    return false;
                 }
-            }
-            if (pick < 0) continue;
-            const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-            if (b == nullptr) {
-                e = "VRAM: refilling the cache failed: an expert has no RAM copy";
-                return false;   // nothing issued yet: host_res and vram_evicted stay as they were
-            }
-            if (repinning && !src.ram().repin_wait(b, (uint64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                e = "VRAM: the RAM copy could not be registered again";
-                return false;   // nothing issued yet: host_res and vram_evicted stay as they were
-            }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer), pick});
-            queued[(size_t) pick] = 1;
-        }
-        if (repinning)
-            std::sort(fills.begin(), fills.end(),
-                      [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
-        std::vector<basalt::core::ExpertCache::QueuedFill> queued_fills;
-        for (const Fill& f : fills) queued_fills.push_back({f.slot, f.b, f.bytes});
-        if (!xcache.fill_slots_queued(queued_fills, ferr)) { e = "VRAM: refilling the cache failed: " + ferr; return false; }
-        // The copies have landed: only now does the table name these slots, and the eviction list cuts them.
-        // A failure above leaves both as they were, so the next regrow refills the same slots.
-        for (const Fill& f : fills) host_res[(size_t) f.pick] = f.slot;
-        vram_evicted.swap(keep_out);
+                return xcache.fill_slot_queued(slot, b, ferr,
+                                               (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer));
+            }, ferr);
+        };
+        auto sync = [&](std::string& ferr) { return xcache.sync_queued(ferr, /*drain_on_failure=*/true); };
+        RegrowFills refilled;
+        // A failure publishes nothing: host_res and vram_evicted stay as they were, and the next regrow refills
+        // the same slots.
+        if (!regrow_refill(vram_evicted, host_res, live, choose, queue, sync, refilled, e, "VRAM")) return false;
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the

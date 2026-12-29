@@ -519,17 +519,6 @@ bool ExpertCache::sync_queued(std::string& err, bool drain_on_failure) {
     return true;
 }
 
-bool ExpertCache::fill_slots_queued(const std::vector<QueuedFill>& fills, std::string& err) {
-    for (const QueuedFill& f : fills) {
-        if (!fill_slot_queued(f.slot, f.host, err, f.bytes)) {
-            std::string drain_err;
-            sync_queued(drain_err, /*drain_on_failure=*/true);   // earlier copies finish before slots are reused
-            return false;
-        }
-    }
-    return sync_queued(err, /*drain_on_failure=*/true);
-}
-
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);

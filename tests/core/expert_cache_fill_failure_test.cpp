@@ -94,8 +94,7 @@ int main() {
         cudaStreamCreateWithFlags(&reuse, cudaStreamNonBlocking) != cudaSuccess)
         return fail("could not allocate the fixture");
     std::memset(source, 0x52, 2 * (size_t) bytes);
-    const std::vector<basalt::core::ExpertCache::QueuedFill> fills{
-        {0, source, bytes}, {1, source + bytes, bytes}};
+    const std::vector<std::pair<int32_t, int32_t>> fills{{0, 0}, {1, 1}};   // (pick, slot)
     const std::vector<uint8_t> reused((size_t) bytes, 0xa6);
     const std::string expected_error =
         std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(cudaErrorMemoryAllocation);
@@ -105,7 +104,9 @@ int main() {
         FillFault fault{fail_wait};
         release_copy.store(false);
         active_fault = &fault;
-        const bool ok = cache.fill_slots_queued(fills, ferr);
+        const bool ok = cache.fill_slots_queued(fills, [&](int32_t pick, int32_t slot, std::string& err) {
+            return cache.fill_slot_queued(slot, source + (size_t) pick * (size_t) bytes, err, bytes);
+        }, ferr);
         active_fault = nullptr;
         const auto pending = cudaStreamQuery(nullptr);
         const auto write = cudaMemsetAsync(cache.device_slot(0), 0xa6, (size_t) bytes, reuse);

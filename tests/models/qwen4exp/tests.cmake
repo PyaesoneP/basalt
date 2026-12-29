@@ -85,6 +85,11 @@ basalt_test(prompt_split_state_test gpu
             TIMEOUT 300)
 # the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, the hc8 table
 basalt_test(model_file_test cpu SOURCES tests/core/model_file_test.cpp LIBS model_qwen4exp_engine TIMEOUT 60)
+# the elastic-KV regrow publishes only refills whose copies landed (host only)
+add_executable(qwen4exp_regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
+target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_regrow_refill_test PRIVATE warnings)
+basalt_cpu_test(NAME qwen4exp_regrow_refill_test COMMAND qwen4exp_regrow_refill_test)
 # a PLE key held unquantized in the dense index stays in the arena; a quantized key row loads as before
 basalt_test(native_dense_ple_key_test gpu
             SOURCES tests/core/native_dense_ple_key_test.cpp
