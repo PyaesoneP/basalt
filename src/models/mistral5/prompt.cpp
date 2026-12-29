@@ -324,7 +324,7 @@ bool PromptPath::layer_begin(int l, int next, std::string& err) {
                 (void) cudaGetLastError();
                 // Earlier groups' copies are still queued on copy_: drain them before the caller gives up on the
                 // layer, so a slot is never reused while a copy writes into it. The device wait covers a stream
-                // wait that itself failed. (Upstream retires the engine here; the fork reports the error.)
+                // wait that itself failed.
                 if (cudaStreamSynchronize(copy_) != cudaSuccess) (void) cudaDeviceSynchronize();
                 err = std::string("an expert's copy into the card failed: ") + cudaGetErrorString(e);
                 return false;
