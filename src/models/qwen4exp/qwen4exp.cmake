@@ -178,7 +178,10 @@ target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
-add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu src/models/qwen4exp/prefill/kernels.cu
+add_library(model_qwen4exp_prompt_kernels STATIC src/models/qwen4exp/prefill/kernels.cu)
+target_include_directories(model_qwen4exp_prompt_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_qwen4exp_prompt_kernels PUBLIC model_qwen4exp_kernels ${_gpu_runtime_target})
+add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu
   src/models/qwen4exp/prefill/lifecycle.cpp
   src/models/qwen4exp/prefill/refill.cpp
   src/models/qwen4exp/prefill/layout.cpp
@@ -206,7 +209,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/chunk_end.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine model_qwen4exp_prompt_kernels kernels_blas ${_gpu_runtime_target})
 
 target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
 
