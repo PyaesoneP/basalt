@@ -121,6 +121,11 @@ std::vector<unsigned long long> ExpertTiers::lend(int n) {
     return at;
 }
 
+uint64_t ExpertTiers::lend_bytes(uint64_t bytes) {
+    if (slot_bytes() < bytes) throw Failure("the VRAM tier is smaller than what a prompt's chunk takes", true);
+    return lend((int) slots_from_end(tier_, bytes)).front();
+}
+
 void ExpertTiers::take_back() {
     if (tier_.lent.empty()) return;
     const Clock::time_point t0 = Clock::now();

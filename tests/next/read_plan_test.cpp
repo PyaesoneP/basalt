@@ -1,5 +1,6 @@
-// tests/next/read_plan_test.cpp - a prompt cut into groups of chunks, on random cases.
+// tests/next/read_plan_test.cpp - a prompt cut into groups of chunks, and the ring its experts pass through, on random cases.
 #include "next/calc/read_plan.hpp"
+#include "next/calc/ring.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,10 +46,36 @@ void reads() {
     }
 }
 
+/// Every piece lies in the ring, and on none that was not said to leave first.
+void ring() {
+    std::mt19937 rng(7);
+    for (int round = 0; round < 60; ++round) {
+        Ring r;
+        r.bytes = 1000;
+        std::vector<Ring::Piece> all;
+        int64_t left = 0;
+        for (int i = 0; i < 400; ++i) {
+            const uint64_t bytes = 1 + rng() % (round % 3 == 0 ? 1000 : 180);
+            const RingPlace p = place_next(r, bytes);
+            check(p.at + bytes <= r.bytes, "a piece lies whole in the ring");
+            check(p.after >= left && p.after <= i, "the oldest leave first");
+            for (int64_t k = left = p.after; k < i; ++k)
+                check(all[(size_t) k].end <= p.at || all[(size_t) k].at >= p.at + bytes, "a piece lies on none that stays");
+            all.push_back({p.at, p.at + bytes});
+        }
+    }
+    Ring r;
+    r.bytes = 100;
+    std::vector<RingPlace> p;
+    for (int i = 0; i < 4; ++i) p.push_back(place_next(r, 30));
+    check(p[2].at == 60 && p[2].after == 0 && p[3].at == 0 && p[3].after == 1, "the ring turns where the next piece does not fit");
+}
+
 }  // namespace
 
 int main() {
     reads();
+    ring();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
 }

@@ -56,6 +56,7 @@ void sized() {
     check(ranked_slots(ranking, bytes, 4, 2, 3071, 100).size() == 4 && ranked_slots(ranking, bytes, 4, 2, 1 << 20, 2).size() == 3, "within the room and the count asked for");
     check(slots_within(at, 0) == 0 && slots_within(at, 1024) == 1 && slots_within(at, 2047) == 2 && slots_within(at, 1 << 20) == 4, "whole slots within a room");
     const VramTier t = landed(open_tier(2, 4, 2, at, ranking).tier);
+    check(slots_from_end(t, 1) == 1 && slots_from_end(t, 1024) == 1 + (at[4] - at[3] < 1024) && slots_from_end(t, at.back()) == 4, "the last slots that hold so many bytes");
     const auto to = addresses(t, 4096);
     check(to[4] == 4096 && to[2] == 4096 + 1024 && to[1] == 4096 + 1536 && to[7] == 4096 + 2048 && to[0] == 0, "each expert in its slot");
 }

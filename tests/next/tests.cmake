@@ -9,7 +9,7 @@ basalt_test(expert_split_test cpu SOURCES tests/next/expert_split_test.cpp LIBS 
 basalt_test(program_test cpu SOURCES tests/next/program_test.cpp LIBS next_calc warnings)
 # the VRAM tier's changes against a plain model of slots
 basalt_test(vram_tier_test cpu SOURCES tests/next/vram_tier_test.cpp LIBS next_calc warnings)
-# a prompt cut into groups of chunks
+# a prompt cut into groups of chunks, and the ring its experts pass through
 basalt_test(read_plan_test cpu SOURCES tests/next/read_plan_test.cpp LIBS next_calc warnings)
 basalt_test(options_test cpu SOURCES tests/next/options_test.cpp LIBS next_calc core warnings)
 # the server's decisions: request lines, what of a prompt is held and read, a reply window by window, pictures, its lines

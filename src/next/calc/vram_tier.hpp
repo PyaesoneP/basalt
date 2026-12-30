@@ -24,6 +24,8 @@ constexpr uint64_t slot_room(uint64_t room, uint64_t granule, uint64_t past) {
 }
 /// The slots that lie whole in the first `room` bytes.
 int64_t slots_within(const std::vector<uint64_t>& at, uint64_t room);
+/// The last slots that make `bytes` in one piece, at least one.
+int64_t slots_from_end(const VramTier& t, uint64_t bytes);
 
 /// An empty tier of the slots `at` places; `fill` is the ranking's first experts of live layers, one a slot.
 TierChange open_tier(int layers, int experts, int live, std::vector<uint64_t> at, const Ranked& ranking);

@@ -56,6 +56,12 @@ int64_t slots_within(const std::vector<uint64_t>& at, uint64_t room) {
     return std::upper_bound(at.begin() + 1, at.end(), room) - (at.begin() + 1);
 }
 
+int64_t slots_from_end(const VramTier& t, uint64_t bytes) {
+    int64_t first = t.slots - 1;
+    while (first > 0 && t.at[(size_t) t.slots] - t.at[(size_t) first] < bytes) --first;
+    return t.slots - first;
+}
+
 TierChange open_tier(int layers, int experts, int live, std::vector<uint64_t> at, const Ranked& ranking) {
     TierChange c;
     VramTier& t = c.tier;
