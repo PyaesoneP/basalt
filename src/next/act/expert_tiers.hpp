@@ -50,6 +50,7 @@ public:
     /// The most used experts without a slot in page-locked RAM, `headroom` bytes of which stay free; whether the card reads
     /// them there.
     bool open_ram(uint64_t budget, uint64_t headroom);
+    uint64_t ram_bytes() const { return src_.ram().complement_ready() ? src_.ram().resident_bytes() : 0; }
     /// Before a request: the experts lately routed most (counted) that the source has in RAM anyway take the places of the
     /// least used ones in the RAM copy.
     void rerank_ram();

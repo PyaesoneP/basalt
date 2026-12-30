@@ -1,0 +1,342 @@
+// src/models/qwen4exp/next/act/session.cpp - see session.hpp.
+#include "models/qwen4exp/next/act/session.hpp"
+
+#include "basalt/core/draft_cum.hpp"
+#include "basalt/kernels/exl3_native.hpp"
+#include "basalt/kernels/wait_abort.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "models/qwen4exp/next/calc/draft.hpp"
+#include "models/qwen4exp/next/calc/staging.hpp"
+#include "models/qwen4exp/next/calc/state.hpp"
+#include "models/qwen4exp/next/calc/window.hpp"
+#include "next/calc/expert_counts.hpp"
+#include "next/calc/memory.hpp"
+#include "next/calc/program.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <numeric>
+#include <utility>
+
+namespace basalt::qwen4exp {
+using next::Failure;
+using next::on;
+using next::Program;
+using next::Region;
+
+namespace {
+constexpr const char* kTag = "basalt qwen4exp";
+constexpr next::CacheSteps kCacheSteps{32768, 64, 16384};
+constexpr std::chrono::microseconds kCommitSoon{500};   // a commit launched before this has usually begun
+
+/// The recorded programs by key.
+enum class Kind : uint64_t { Window, Commit, LateCommit, CatchUp, FirstDraft, NextDraft };
+uint64_t key(Kind kind, int n = 0, bool more = false) { return (uint64_t) kind << 32 | (uint64_t) n << 1 | (more ? 1 : 0); }
+
+int card_blocks() {
+    int n = 0;
+    next::check(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, next::card_in_use()), "the card's size");
+    return n;
+}
+
+std::atomic_ref<uint32_t> word(uint32_t* w) { return std::atomic_ref<uint32_t>(*w); }
+
+template <class T>
+void put(T* to, const std::vector<T>& from) { std::memcpy(to, from.data(), from.size() * sizeof(T)); }
+}  // namespace
+
+Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
+    : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
+      facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.rows, {set_.drafts, false, 1, true}, state_bytes(s_), set_.kv == KvFmt::Int8 ? "kv=int8" : "kv=fp16"},
+      blocks_(card_blocks()), card_({kStreamCount, kEventCount, {kShared, kRing, kKeys, kValues, kIndex, kStage}, {}, true}),
+      draws_(card_, (int) s_.vocab, set_.rows), ngrams_(model_->file()), caches_(kTag, set_.context, kCacheSteps) {
+    // what the kernels keep for themselves on the card, before the rest of it is shared out
+    bk::rope_scaling_set(set_.rope);
+    bk::fused_gr_check();
+    bk::hc_fused_init();
+    bk::wait_abort_init();
+    for (int i = 0; i < kStreamCount; ++i) bk::exl3n::prepare(card_.stream(i));
+    lay_memory();
+    open_caches();
+    experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, io_, model_->file().range("experts"), std::move(start), model_->weights());
+    if (set_.read_ahead) open_ahead();
+    fit(0, true);
+    card_.finish_all();
+    experts_->open_tier(caches_.share_with(experts_->tiers(), beside_tier(set_)));
+    // the more of the experts the CPU reads from RAM, the more a row costs
+    facts_.drafts.caution = core::draft_cum_scale((float) ((double) experts_->tiers().ram_bytes() / (double) (s_.layers.size() * (size_t) s_.experts) / 1e6));
+    ngrams_.stay_awake();
+}
+
+void Session::lay_memory() {
+    const int staging = set_.ram_budget > 0 ? staging_slots(s_) : 0;
+    const auto lay = [&](next::Cursor& c) {
+        work_ = lay_work(s_, set_, c);
+        if (set_.read_ahead) guess_ = lay_ahead(s_, set_, c);
+        tables_ = lay_tables(s_, set_, (int64_t) s_.layers.size() * s_.experts, staging, c);
+    };
+    region_ = Region::on_card(next::measure(lay), "out of device memory for the conversation");
+    next::Cursor c{region_.at()};
+    lay(c);
+    mapped_ = Region::on_host(next::measure([&](next::Cursor& m) { lay_exchange(s_, set_, m); }), next::Host::Mapped,
+                              "cannot page-lock what windows exchange with the CPU");
+    std::memset(mapped_.as(), 0, mapped_.bytes());
+    next::Cursor m{mapped_.at()};
+    io_ = lay_exchange(s_, set_, m);
+
+    Program zero;
+    on(zero).fill(region_.as(), 0, region_.bytes());
+    card_.run(zero);
+    card_.finish(kMain);
+    if (!bk::gdn_commit_lazy_none(work_.records.claims)) throw Failure("the commits' counters could not be set");
+    std::vector<int32_t> pages((size_t) (work_.state.cells / attention_shapes(s_).page_size));
+    std::iota(pages.begin(), pages.end(), 0);
+    card_.upload(const_cast<int32_t*>(work_.state.pages), pages.data(), pages.size() * 4);
+}
+
+/// The caches' address ranges; fit() puts memory behind them. The rotary table's pages come filled.
+void Session::open_caches() {
+    const bk::QsaShapes a = attention_shapes(s_);
+    const GrowingArrays g = cache_arrays(s_, set_);
+    caches_.open_on_card(g.page, a.page_size, g.past);
+    const int64_t cells = work_.state.cells;
+    std::vector<uint8_t> table[2];
+    for (std::vector<uint8_t>& t : table) t.resize((size_t) (cells * (a.n_rot / 2)) * sizeof(float));
+    bk::build_rope_table((int) a.n_rot, set_.rope, (int) cells, reinterpret_cast<float*>(table[0].data()), reinterpret_cast<float*>(table[1].data()));
+    std::vector<uint8_t*> at;
+    for (size_t i = 0; i < g.page.size(); ++i) at.push_back(caches_.on_card().array(i));
+    for (size_t i = 0; i < 2; ++i) caches_.on_card().set_contents(g.page.size() - 2 + i, std::move(table[i]));
+    work_.state = bind_caches(std::move(work_.state), set_, at);
+    bk::rope_table_set(work_.state.cos, work_.state.sin, (int) cells, set_.rope);
+}
+
+void Session::open_ahead() {
+    AheadModel m{(int) s_.layers.size(), s_.experts, s_.used, {}, {}};
+    m.program = [this](int layer, int rows, float* scores) { return ahead_program(card(), work_.window, guess_, layer, rows, scores); };
+    m.held = [this](int layer, int expert) { return experts_->tiers().tier().slot_of[(size_t) layer * (size_t) s_.experts + (size_t) expert] >= 0; };
+    ahead_ = std::make_unique<Ahead>(card_, experts_->source(), std::move(m), set_.rows);
+}
+
+Session::~Session() {
+    ahead_.reset();
+    try {
+        card_.finish_all();
+    } catch (const std::exception& e) {
+        basalt::log::warn(kTag, "at the end: %s", e.what());
+    }
+}
+
+// ---- from window to window
+
+void Session::settle_at(int64_t pos) {
+    const next::Settling s = next::settle(c_, pos);
+    if (s.what == next::Settling::Refused) throw Failure("qwen4exp: " + s.why);
+    if (s.what == next::Settling::Keep) commit(s.kept);
+    if (s.what == next::Settling::Reset) {
+        finish_commit();
+        card_.run(reset_program(card()));
+        past_ = kNoPast, behind_ = {};
+    }
+    c_ = next::settled(c_, pos);
+}
+
+/// The first `kept` rows of the last window into the state, on the way while the caller goes on.
+void Session::commit(int kept) {
+    put(io_.commit, commit_words(kept, c_.pos, set_.rows, ++commits_));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    card_.play(key(Kind::Commit), [&] { return commit_program(card()); }, {kCommit});
+    Program p;
+    on(p, kCommit).signal(kCommitted);
+    card_.run(p);
+    (void) card_.busy(kCommit);
+    late_ = true;
+    past_ = past_after(past_, last_.data(), kept);
+    if (set_.drafts > 0) behind_ = {c_.pos, {last_.begin() + 1, last_.begin() + kept}, kept};
+}
+
+/// A window takes up the last commit in its first step, once the card has begun it: else it follows it.
+void Session::follow_commit() {
+    const auto until = std::chrono::steady_clock::now() + kCommitSoon;
+    while (word(io_.begun).load(std::memory_order_acquire) != (uint32_t) commits_) {
+        if (std::chrono::steady_clock::now() < until) {
+            platform::cpu_relax();
+            continue;
+        }
+        Program p;
+        on(p).wait(kCommitted);
+        return card_.run(p);
+    }
+}
+
+/// The state is whole, for who reads or replaces it.
+void Session::finish_commit() {
+    if (late_) card_.play(key(Kind::LateCommit), [&] { return late_commit_program(card()); }, {kCommit});
+    late_ = false;
+    card_.finish(kCommit);
+}
+
+/// The rows behind go into the drafter's cache; `next` is the token after the last of them.
+void Session::catch_up(int32_t next) {
+    if (behind_.rows == 0) return;
+    behind_.after.push_back(next);
+    const std::vector<int32_t> in = draft_inputs(s_, set_, behind_.after, behind_.pos);
+    card_.upload(work_.draft.io, in.data(), in.size() * 4);
+    card_.play(key(Kind::CatchUp, behind_.rows), [&] { return catch_up_program(card(), work_.draft, work_.window.streams, behind_.rows); });
+    behind_ = {};
+}
+
+// ---- windows
+
+const int32_t* Session::forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn) {
+    settle_at(pos);
+    catch_up(tokens[0]);
+    c_.known = false;
+    const int32_t* picks = nullptr;
+    try {
+        if (ahead_) ahead_->open((int) tokens.size());
+        picks = launch(tokens, pos, drawn);
+        experts_->serve((int) tokens.size(), [&](int layer) { if (ahead_) ahead_->look(layer); });
+        if (ahead_) ahead_->close();
+        card_.finish(kMain);
+    } catch (const std::exception& e) {
+        experts_->let_go();
+        throw Failure(std::string("qwen4exp: ") + e.what());
+    }
+    if (const unsigned long long code = bk::wait_abort_code(); code != 0) throw Failure("qwen4exp: a wait on the card gave up: " + bk::wait_abort_text(code));
+    last_ = tokens;
+    c_ = {pos, (int) tokens.size(), true};
+    return picks;
+}
+
+/// The window on its way with all it needs but the CPU's experts.
+const int32_t* Session::launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn) {
+    std::vector<int32_t> rotary(tokens.size());
+    std::iota(rotary.begin(), rotary.end(), (int32_t) pos);
+    const WindowInputs in = window_inputs(s_, set_.rows, tokens, pos, rotary);
+    put(io_.tokens, in.tokens), put(io_.step, in.step), put(io_.pos, in.pos);
+    for (uint32_t* const w : {io_.rung, io_.done, io_.ngram_in}) word(w).store(0, std::memory_order_relaxed);
+    ngrams_.start(tokens, past_);
+    experts_->begin_window();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    follow_commit();
+    const int rows = (int) tokens.size();
+    card_.play(key(Kind::Window, rows), [&] { return window_program(card(), work_.window, rows); }, {kMain, true});
+    late_ = false;   // the window does them
+    const int32_t* const picks = drawn ? draws_.draw() : nullptr;
+    (void) card_.busy(kMain);
+    ngrams_.finish(io_.ngram);
+    word(io_.ngram_in).store(1, std::memory_order_release);
+    return picks;
+}
+
+const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
+    if (rows < 1 || rows > set_.rows) throw Failure("qwen4exp: a window of " + std::to_string(rows) + " rows", true);
+    if (pos + rows > set_.context) throw Failure("qwen4exp: the window runs past the context", true);
+    fit(pos + rows, false);
+    draws_.prepare(work_.window.logits, rows, d);
+    return forward({tokens, tokens + rows}, pos, true);
+}
+
+void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
+                   const next::Stops&, const next::ReadWatch& watch) {
+    if (n < 1) return;
+    if (pos + n > set_.context) throw Failure("qwen4exp: the prompt runs past the context", true);
+    if (!pictures.empty()) throw Failure("qwen4exp: this engine was started without --vision", true);
+    fit(pos + std::max(n, total), true);
+    draws_.clear();
+    for (int64_t at = 0; at < n;) {
+        const int64_t rows = std::min<int64_t>(set_.rows, n - at);
+        forward({tokens + at, tokens + at + rows}, pos + at, false);
+        at += rows;
+        if (watch.stop && watch.stop()) throw Failure("qwen4exp: the read was stopped");
+        if (watch.progress) watch.progress(at);
+    }
+}
+
+// ---- the drafter
+
+void Session::draft_step(int step) {
+    const bool more = step + 1 < asked_;
+    if (step == 0) {
+        card_.play(key(Kind::FirstDraft, behind_.rows, more),
+                   [&] { return first_draft_program(card(), work_.draft, work_.window.streams, behind_.rows, more); });
+        behind_ = {};
+    } else {
+        card_.play(key(Kind::NextDraft, step, more), [&] { return next_draft_program(card(), work_.draft, step, more); });
+    }
+    (void) card_.busy(kMain);
+    launched_ = step + 1;
+    ++steps_;
+}
+
+void Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    asked_ = launched_ = 0;
+    n = std::min(n, set_.drafts);
+    if (n < 1 || pos < 1 || pos + n > set_.context) return;
+    settle_at(pos);
+    ngrams_.ahead(anchor, past_);
+    if (behind_.rows == 0) return;   // the state came from a checkpoint, without the last row's streams
+    asked_ = n;
+    behind_.after.push_back(anchor);
+    const std::vector<int32_t> in = draft_inputs(s_, set_, behind_.after, behind_.pos);
+    card_.upload(work_.draft.io, in.data(), in.size() * 4);
+    draft_past_ = past_after(past_, &anchor, 1);
+    draft_step(0);
+}
+
+next::Drafts Session::draft_end(const std::function<bool(const float*, int, int)>& worth) {
+    next::Drafts out;
+    for (int j = 0; j < asked_; ++j) {
+        if (j >= launched_) draft_step(j);
+        card_.finish(kMain);
+        const int32_t token = io_.drafted[j];
+        out.tokens.push_back(token), out.chance.push_back(io_.draft_chances[j]);
+        if (!worth(out.chance.data(), j, asked_)) {   // no window holds this draft, nor a later one
+            steps_saved_ += asked_ - 1 - j;
+            break;
+        }
+        ngrams_.ahead(token, draft_past_);
+        draft_past_ = past_after(draft_past_, &token, 1);
+    }
+    asked_ = launched_ = 0;
+    return out;
+}
+
+// ---- the running state
+
+void Session::save_state(int64_t pos, uint8_t* to) {
+    settle_at(pos);
+    finish_commit();
+    card_.run(state_program(s_, work_.state, to, true));
+    *past_in(s_, to) = past_;
+}
+
+void Session::load_state(int64_t pos, const uint8_t* from) {
+    finish_commit();
+    auto* const at = const_cast<uint8_t*>(from);
+    card_.run(state_program(s_, work_.state, at, false));
+    card_.finish(kMain);
+    past_ = *past_in(s_, at), behind_ = {};
+    c_ = {pos, 0, true};
+}
+
+std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>&) { throw Failure("this engine was started without --vision", true); }
+
+next::ExpertUse Session::expert_use() const {
+    const next::ExpertCounts n = experts_->counts();
+    return {n.card, n.card + n.staged + n.cpu};
+}
+
+std::string Session::work_line() {
+    const next::ExpertCounts now = experts_->counts(), was = std::exchange(told_, now);
+    return next::work_text(now, was, std::exchange(steps_, 0), std::exchange(steps_saved_, 0));
+}
+
+}  // namespace basalt::qwen4exp

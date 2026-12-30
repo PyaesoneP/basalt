@@ -1,0 +1,43 @@
+// src/models/qwen4exp/next/act/entry.cpp - the Qwen4 family as the program starts it.
+#include "basalt/platform/file.hpp"
+#include "basalt/program/qwen_forms.hpp"
+#include "models/qwen4exp/next/act/session.hpp"
+#include "models/qwen4exp/next/calc/settings.hpp"
+
+namespace basalt::qwen4exp {
+namespace {
+
+next::ModelTraits traits() {
+    next::ModelTraits t;
+    t.arch = "qwen4exp";
+    t.eos = {"<|endoftext|>", "<|im_end|>"}, t.turn = "<|im_start|>", t.reply_role = "assistant";
+    t.image_pad = "<|image_pad|>", t.video_pad = "<|video_pad|>";
+    t.tool_form = program::qwen_tool_form();
+    t.pretokenizer = "qwen35", t.split = program::tokenizer::pretok_qwen35;
+    t.options = own_options();
+    return t;
+}
+
+Flags flags_of(const next::Options& o) {
+    Flags f;
+    f.max_context = o.max_context, f.kv = o.kv, f.kv_resident = o.kv_resident, f.spec = (int) o.spec, f.suffix_draft = (int) o.suffix_draft;
+    f.mtp_window = o.mtp_window, f.expert_cache = o.expert_cache, f.reserve_mib = o.vram_reserve_mib;
+    f.resident_budget = (uint64_t) (o.resident_budget_gib * (double) next::kGiB);
+    f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
+    return f;
+}
+
+std::unique_ptr<next::Engine> open(const next::Options& o) {
+    auto model = std::make_unique<Model>(o.model, flags_of(o));
+    const int layers = (int) model->spec().layers.size(), experts = model->spec().experts;
+    const std::string shipped = platform::install_root() + "/data/profiles/" + model->spec().arch + "-" + std::to_string(layers) + "x" +
+                                std::to_string(experts) + ".prof";
+    next::ExpertStart start = next::expert_start(o, "basalt qwen4exp", layers, experts, shipped);
+    return std::make_unique<Session>(std::move(model), std::move(start));
+}
+
+}  // namespace
+
+next::ModelEntry model_entry() { return {traits(), open}; }
+
+}  // namespace basalt::qwen4exp

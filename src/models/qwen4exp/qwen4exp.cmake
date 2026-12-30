@@ -228,3 +228,7 @@ add_library(qwen4exp_calc STATIC
     src/models/qwen4exp/next/calc/state.cpp src/models/qwen4exp/next/calc/ngrams.cpp
     src/models/qwen4exp/next/calc/ahead.cpp src/models/qwen4exp/next/calc/warm.cpp)
 target_link_libraries(qwen4exp_calc PUBLIC next_calc model_qwen4exp_kernels kernels kernels_cpu core)
+add_library(qwen4exp_act STATIC src/models/qwen4exp/next/act/model.cpp src/models/qwen4exp/next/act/ngrams.cpp
+    src/models/qwen4exp/next/act/ahead.cpp src/models/qwen4exp/next/act/warm.cpp
+    src/models/qwen4exp/next/act/experts.cpp src/models/qwen4exp/next/act/session.cpp src/models/qwen4exp/next/act/entry.cpp)
+target_link_libraries(qwen4exp_act PUBLIC qwen4exp_calc next_act tiers kernels_cpu tokenizer ${_gpu_runtime_target})
