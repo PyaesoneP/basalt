@@ -16,6 +16,7 @@
 #include "next/act/pipe.hpp"
 #include "next/act/ram.hpp"
 #include "next/act/watchdog.hpp"
+#include "next/act/window_log.hpp"
 #include "next/calc/options.hpp"
 #include "next/calc/parking.hpp"
 #include "next/calc/picture.hpp"
@@ -85,11 +86,22 @@ int64_t checkpoints_kept(const Options& o, size_t bytes) {
     return (int64_t) most;
 }
 
+/// A reply under way.
+struct Writing {
+    Reply reply;
+    Drawing how;
+    Relaxed rule;
+    bool calling = false;          // inside a tool call
+    Drafts drafts;                 // for the next window
+    Clock::time_point launched;    // the last window
+    std::vector<WidthTally> widths;
+};
+
 class Server {
 public:
     Server(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts)
         : engine_(engine), f_(engine.facts()), o_(o), ids_(ids), texts_(texts), checkpoints_(f_.state_bytes, checkpoints_kept(o, f_.state_bytes)),
-          parking_(engine, parking_rules(o, platform::ram_reserve()), o.model), drafting_(f_.drafts, f_.max_window, (int) o.suffix_draft, f_.context),
+          parking_(engine, parking_rules(o, platform::ram_reserve()), o.model), drafting_(f_.drafts, f_.max_window, (int) o.suffix_draft, f_.context), log_(o),
           pipe_(texts, kHeldPrompts), ram_(platform::ram_reserve(), [this] { parking_.shed(); }) {}
 
     /// Answers the next command; false when there is none, or it was QUIT.
@@ -119,6 +131,9 @@ private:
     int64_t go_back(const Text& prompt, const Resume& held);
     int64_t read(const Job& j, int64_t from, Clock::time_point t0);
     Text write(Job& j, Report& r);
+    Writing begin_reply(const Job& j);
+    Window run(Writing& s, Drawn& drawn);
+    void step(Job& j, Writing& s);
     int hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead);
     Relaxed relaxed_rule(const Job& j) const;
     Text score(const Job& j, Report& r);
@@ -140,6 +155,7 @@ private:
     std::unique_ptr<Text> live_;   // what the engine's caches hold up to its position; none while a request changes it
     Parking parking_;
     Drafting drafting_;
+    WindowLog log_;
     program::serve::ConsoleStats console_;
     Pipe pipe_;
     RamGuard ram_;
@@ -493,65 +509,87 @@ Relaxed Server::relaxed_rule(const Job& j) const {
     return {exact ? 0 : j.ask.relaxed >= 0 ? j.ask.relaxed : o_.relaxed_drafting, ids_.control, ids_.call_open, ids_.call_close};
 }
 
-/// Writes the reply; what the engine's caches hold after it.
-Text Server::write(Job& j, Report& out) {
-    Reply r;
+Writing Server::begin_reply(const Job& j) {
+    Writing w;
+    Reply& r = w.reply;
     r.held.reserve(j.prompt.ids.size() + (size_t) j.want + (size_t) f_.max_window);
     r.held.assign(j.prompt.ids.begin(), j.prompt.ids.end() - 1);
     r.token = j.prompt.ids.back(), r.most = j.want;
     engine_.fit((int64_t) r.held.size(), true);
     engine_.set_bias(j.ask.bias.empty() ? nullptr : j.ask.bias.data());
-    Drawing d{j.ask.how, nullptr};
-    if (!j.ask.seeded) d.how.seed = (uint64_t) Clock::now().time_since_epoch().count();
-    const auto worth = [&](const float* chance, int made, int most) { return drafting_.worth(chance, made, most); };
+    w.how = {j.ask.how, nullptr};
+    if (!j.ask.seeded) w.how.how.seed = (uint64_t) Clock::now().time_since_epoch().count();
+    w.widths.resize((size_t) f_.max_window + 1);
+    w.rule = relaxed_rule(j);
+    w.calling = in_call(j.prompt.ids.data(), j.prompt.ids.size(), false, w.rule);
     drafting_.begin(j.prompt.ids);
-    std::vector<WidthTally> widths((size_t) f_.max_window + 1);
-    Drafts drafts;
-    const Relaxed rule = relaxed_rule(j);
-    bool calling = in_call(j.prompt.ids.data(), j.prompt.ids.size(), false, rule);
+    log_.begin(j.ask.how.temperature, f_.max_window);
+    return w;
+}
+
+/// The reply's next window, with its drafts and its draws.
+Window Server::run(Writing& s, Drawn& drawn) {
+    const int64_t at = (int64_t) s.reply.held.size();
+    const Window w = next_window(s.reply, {}, drafting_.choose(s.drafts), (int) std::min<int64_t>(f_.max_window, f_.context - at));
+    const std::vector<int32_t> history = penalty_history(s.reply, w, s.how.how.penalty_last_n);
+    Drawing d = s.how;
+    d.how.counter = s.reply.draws, d.history = history.empty() ? nullptr : history.data();
+    d.drafts = s.rule.least > 0 && w.drafts() > 0 ? w.tokens.data() + 1 : nullptr;
+    if (console_.on) console_.lookups_begin(lookups());
+    s.launched = Clock::now();
+    drawn = engine_.window(w.tokens.data(), w.rows(), at, d);
+    return w;
+}
+
+/// One window: its tokens go out, and the drafts for the next one are made meanwhile.
+void Server::step(Job& j, Writing& s) {
+    const Clock::time_point t0 = Clock::now();
+    const int64_t at = (int64_t) s.reply.held.size();
+    Drawn drawn;
+    const Window w = run(s, drawn);
+    const double run_ms = ms_since(s.launched);
+    std::vector<int32_t> picks(drawn.picks, drawn.picks + w.rows());
+    bool dead = false;
+    const int standing = drawn.chances != nullptr ? last_standing(w, picks, drawn.chances, s.rule, s.calling, s.reply.relaxed) : last_standing(w, picks.data());
+    const int last = hold_to_grammar(j, s.reply, w, picks, standing, dead);
+    log_.rows(engine_, at, last + 1);
+    Sent sent;
+    std::tie(s.reply, sent) = after_window(std::move(s.reply), w, picks.data(), last, dead, ids_.eos);
+    const Reply& r = s.reply;
+    s.calling = in_call(picks.data() + sent.first, (size_t) sent.count, s.calling, s.rule);
+    std::vector<float> chances;
+    if (j.ask.logprobs >= 0 && sent.count > 0)
+        chances = engine_.logprobs(sent.first, {picks.begin() + sent.first, picks.begin() + sent.first + sent.count}, j.ask.logprobs);
+    // the drafter starts first: the card works while the tokens go out
+    const int kept = std::max(0, last - w.forced);
+    drafting_.verified(kept, picks.data() + sent.first, sent.count);
+    const bool drafts_next = r.finish == nullptr && f_.drafts.most > 0;
+    if (drafts_next) engine_.draft_begin(r.token, (int64_t) r.held.size(), drafting_.ahead(w.rows()));
+    emit_text(token_lines(picks.data(), sent, chances.empty() ? nullptr : chances.data(), j.ask.logprobs));
+    core::progress_beat();
+    const auto worth = [&](const float* chance, int made, int most) { return drafting_.worth(chance, made, most); };
+    s.drafts = drafts_next ? engine_.draft_end(worth) : Drafts{};
+    const double ms = ms_since(t0), before = std::chrono::duration<double, std::milli>(s.launched - t0).count();
+    log_.window({w.rows(), kept, drafting_.repeated(), before, run_ms, ms - before - run_ms});
+    if (r.windows > 1 && r.finish == nullptr) {   // the first window, and one that ends the reply, take another time
+        drafting_.took(ms);
+        WidthTally& t = s.widths[(size_t) w.rows()];
+        ++t.windows, t.kept += kept, t.ms += ms;
+    }
+    if (console_.on) console_.window(0, w.drafts(), kept, sent.count), console_.lookups_end(lookups()), tell_console(false);
+}
+
+/// Writes the reply; what the engine's caches hold after it.
+Text Server::write(Job& j, Report& out) {
+    Writing w = begin_reply(j);
+    Reply& r = w.reply;
     while (r.finish == nullptr) {
-        const Clock::time_point t0 = Clock::now();
-        const int64_t at = (int64_t) r.held.size();
-        const Window w = next_window(r, {}, drafting_.choose(drafts), (int) std::min<int64_t>(f_.max_window, f_.context - at));
-        const std::vector<int32_t> history = penalty_history(r, w, d.how.penalty_last_n);
-        d.how.counter = r.draws, d.history = history.empty() ? nullptr : history.data();
-        if (console_.on) console_.lookups_begin(lookups());
-        d.drafts = rule.least > 0 && w.drafts() > 0 ? w.tokens.data() + 1 : nullptr;
-        const Drawn drawn = engine_.window(w.tokens.data(), w.rows(), at, d);
-        std::vector<int32_t> picks(drawn.picks, drawn.picks + w.rows());
-        bool dead = false;
-        const int standing = drawn.chances != nullptr ? last_standing(w, picks, drawn.chances, rule, calling, r.relaxed) : last_standing(w, picks.data());
-        const int last = hold_to_grammar(j, r, w, picks, standing, dead);
-        Sent sent;
-        std::tie(r, sent) = after_window(std::move(r), w, picks.data(), last, dead, ids_.eos);
-        calling = in_call(picks.data() + sent.first, (size_t) sent.count, calling, rule);
-        std::vector<float> chances;
-        if (j.ask.logprobs >= 0 && sent.count > 0)
-            chances = engine_.logprobs(sent.first, {picks.begin() + sent.first, picks.begin() + sent.first + sent.count}, j.ask.logprobs);
-        // the drafter starts first: the card works while the tokens go out
-        const int kept = std::max(0, last - w.forced);
-        drafting_.verified(kept, picks.data() + sent.first, sent.count);
-        const bool drafts_next = r.finish == nullptr && f_.drafts.most > 0;
-        if (drafts_next) engine_.draft_begin(r.token, (int64_t) r.held.size(), drafting_.ahead(w.rows()));
-        emit_text(token_lines(picks.data(), sent, chances.empty() ? nullptr : chances.data(), j.ask.logprobs));
-        core::progress_beat();
-        drafts = drafts_next ? engine_.draft_end(worth) : Drafts{};
-        if (r.windows > 1 && r.finish == nullptr) {   // the first window, and one that ends the reply, take another time
-            const double ms = ms_since(t0);
-            drafting_.took(ms);
-            WidthTally& t = widths[(size_t) w.rows()];
-            ++t.windows, t.kept += kept, t.ms += ms;
-        }
-        if (console_.on) {
-            console_.window(0, w.drafts(), kept, sent.count);
-            console_.lookups_end(lookups());
-            tell_console(false);
-        }
+        step(j, w);
         ram_.shed();
         if (r.finish == nullptr && halted()) r.finish = "cancel";
     }
     out.made = r.sent, out.windows = r.windows, out.offered = r.offered, out.accepted = r.accepted, out.relaxed = r.relaxed, out.finish = r.finish;
-    if (const std::string line = width_text(widths); !line.empty()) log::info(kTag, "%s", line.c_str());
+    if (const std::string line = width_text(w.widths); !line.empty()) log::info(kTag, "%s", line.c_str());
     return {std::move(r.held), j.prompt.images, j.prompt.steered};
 }
 

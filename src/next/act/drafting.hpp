@@ -24,6 +24,8 @@ public:
     std::vector<int32_t> choose(const Drafts& made);
     /// The first `kept` of them stood, and the window's `n` picks at `sent` are the reply's: told before the drafter goes on.
     void verified(int kept, const int32_t* sent, int n);
+    /// Whether that window's drafts came from a repeat.
+    bool repeated() const { return repeat_; }
     /// The time from that window's start to the next one's.
     void took(double ms);
     /// The drafts to ask for behind a window of `rows` rows.

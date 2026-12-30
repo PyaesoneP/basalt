@@ -24,4 +24,11 @@ struct WidthTally {
     double ms = 0;                   ///< with the wait for the drafts after it
 };
 
+/// One window, with the time to choose its drafts, to run it, and up to the next one.
+struct WindowTimes {
+    int rows = 0, kept = 0;      ///< kept: drafts that stood
+    bool repeat = false;         ///< they came from an earlier repeat of the text
+    double before = 0, run = 0, after = 0;
+};
+
 }  // namespace basalt::next

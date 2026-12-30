@@ -54,6 +54,8 @@ struct Options {
             conversation_cache_min_tokens = 0, conversation_cache_disk_mib = 0;
     std::string conversation_cache_dir;
     std::string ppl_base, ppl_out;
+    std::string draft_log;
+    bool diag_logit_hash = false;
 
     std::set<std::string> given;   ///< the options on the command line
 

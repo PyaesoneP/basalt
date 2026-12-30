@@ -117,10 +117,34 @@ def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens
         err.close()
 
 
-def logit_rows(err: Path) -> list[tuple[str, str]]:
-    """The (position, hash) of every accepted row an engine wrote with --diag-logit-hash, in order."""
-    rows = [line.split() for line in err.read_text(errors="replace").splitlines() if line.startswith("LH ")]
-    return [(f[2], f[3]) for f in rows if len(f) == 4]
+def logit_rows(err: Path) -> list[dict[int, str]]:
+    """What an engine wrote with --diag-logit-hash: of each request, the hash of every accepted row by position."""
+    requests: list[dict[int, str]] = []
+    last = None
+    for f in (line.split() for line in err.read_text(errors="replace").splitlines() if line.startswith("LH ")):
+        if len(f) != 4:
+            continue
+        pos = int(f[2])
+        if last is None or pos <= last:   # rows go up within a request
+            requests.append({})
+        requests[-1][pos] = f[3]
+        last = pos
+    return requests
+
+
+def first_difference(ref: list[dict[int, str]], new: list[dict[int, str]], tokens: list[int]) -> str | None:
+    """Where the requests' rows differ, else None. The engines may log other rows around a reply (a prompt's last ones, those
+    of a window past the reply's end), so the ones both have count: they must be the replies' `tokens` at least."""
+    if not len(ref) == len(new) == len(tokens):
+        return f"{len(ref)} requests (ref) and {len(new)} (new) of {len(tokens)} have rows"
+    for i, (x, y, n) in enumerate(zip(ref, new, tokens)):
+        both = sorted(x.keys() & y.keys())
+        if len(both) < n:
+            return f"request {i}: only {len(both)} rows in both"
+        for pos in both:
+            if x[pos] != y[pos]:
+                return f"request {i}, position {pos}"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -170,11 +194,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if a.logits:
         ref, new = (logit_rows(logs / f"{label}.err") for label in ("ref", "new"))
-        if not ref or ref != new:
-            i = next((k for k, (x, y) in enumerate(zip(ref, new)) if x != y), min(len(ref), len(new)))
-            print(f"LOGITS DIFFER at row {i} of {len(ref)} (ref) and {len(new)} (new) (logs: {logs})")
+        where = first_difference(ref, new, [len(r) for r in results["ref"]])
+        if where:
+            print(f"LOGITS DIFFER: {where} (logs: {logs})")
             return 1
-        print(f"logits: {len(ref)} rows bitwise")
+        print(f"logits: {sum(len(x.keys() & y.keys()) for x, y in zip(ref, new))} rows bitwise")
     print("GREEDY IDENTICAL")
     return 0
 

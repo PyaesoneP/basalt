@@ -25,6 +25,10 @@ std::string encoded_line(int count, const Picture& p, double ms);
 std::string request_text(const Report& r);
 std::string expert_text(const ExpertUse& u);
 std::string width_text(const std::vector<WidthTally>& by_rows);
+/// The lines of --draft-log: a reply's first one, then one for each window; and those of --diag-logit-hash.
+std::string reply_line(double temperature, int most);
+std::string window_line(const WindowTimes& w);
+std::string hash_line(int64_t pos, const std::vector<float>& logits);
 
 ExpertUse used_since(const ExpertUse& now, const ExpertUse& before);
 

@@ -4,6 +4,7 @@
 #include "next/data/memory.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <format>
 
 namespace basalt::next {
@@ -95,6 +96,18 @@ std::string width_text(const std::vector<WidthTally>& by_rows) {
         if (rows > 1) out += std::format(", {:.0f}% of the drafts kept", 100.0 * (double) t.kept / ((double) t.windows * (double) (rows - 1)));
     }
     return out;
+}
+
+std::string reply_line(double temperature, int most) { return std::format("R temp={:g} S={}\n", temperature, most); }
+
+std::string window_line(const WindowTimes& w) {
+    return std::format("W {} {} {} {:.3f} {:.3f} {:.3f}\n", w.rows, w.kept, w.repeat ? 1 : 0, w.before, w.run, w.after);
+}
+
+std::string hash_line(int64_t pos, const std::vector<float>& logits) {
+    uint64_t h = 1469598103934665603ull;   // FNV-1a over the words
+    for (const float x : logits) h = (h ^ std::bit_cast<uint32_t>(x)) * 1099511628211ull;
+    return std::format("LH -1 {} {:016x}\n", pos, h);
 }
 
 ExpertUse used_since(const ExpertUse& now, const ExpertUse& before) {

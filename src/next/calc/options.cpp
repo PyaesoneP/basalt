@@ -70,6 +70,8 @@ const std::vector<Option> kTable = {
     {"--conversation-cache-dir", &O::conversation_cache_dir, "DIR", "the folder they are parked in"},
     {"--ppl-base", &O::ppl_base, "FILE", "the reference logits of ppl= requests"},
     {"--ppl-out", &O::ppl_out, "FILE", "where ppl= and score= requests write their rows"},
+    {"--draft-log", &O::draft_log, "FILE", "a line for each window: its rows, the drafts kept, whether a repeat made them, and its times"},
+    {"--diag-logit-hash", &O::diag_logit_hash, "", "a hash of each kept row's logits on stderr"},
     {"--help", &O::help, "", "print this"},
     {"-h", &O::help, "", ""},
 };

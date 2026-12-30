@@ -29,7 +29,22 @@ class TestServeSoak(unittest.TestCase):
     def _start_server(self, hang_chat=False):
         unblock = threading.Event()
 
-        class Handler(BaseHTTPRequestHandler):
+        class TestLogitRows(unittest.TestCase):
+    def test_rows_are_compared_by_request_and_position(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "err"
+            log.write_text("a line\nLH -1 5 aa\nLH -1 6 bb\nLH -1 7 cc\nLH -1 2 dd\n")
+            ref = gi.logit_rows(log)
+        self.assertEqual(ref, [{5: "aa", 6: "bb", 7: "cc"}, {2: "dd"}])
+        new = [{6: "bb", 7: "cc", 8: "ee"}, {2: "dd"}]
+        self.assertIsNone(gi.first_difference(ref, new, [2, 1]))           # rows of one engine alone do not count
+        self.assertIn("only 2 rows", gi.first_difference(ref, new, [3, 1]))
+        self.assertIn("1 requests", gi.first_difference(ref[:1], new, [2, 1]))
+        new[0][7] = "xx"
+        self.assertEqual(gi.first_difference(ref, new, [2, 1]), "request 0, position 7")
+
+
+class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/v1/models":
                     body = json.dumps({"data": [{"id": "test-model"}]}).encode()

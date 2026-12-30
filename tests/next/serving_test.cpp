@@ -243,6 +243,8 @@ static void lines() {
     CHECK(request_text(r).find("+ 7 of 40 read") != std::string::npos && request_text(r).ends_with("(cancelled)"));
     CHECK(expert_text({}).empty() && expert_text(r.experts).find("33.3% (30 hits / 90 lookups); 10 more") != std::string::npos);
     CHECK(width_text({{}, {2, 0, 20}, {}, {4, 6, 80}}) == "windows of 1 rows: 2, 10.0 ms; 3 rows: 4, 20.0 ms, 75% of the drafts kept");
+    CHECK(reply_line(0, 8) == "R temp=0 S=8\n" && window_line({3, 1, true, 0.5, 20, 1.25}) == "W 3 1 1 0.500 20.000 1.250\n");
+    CHECK(hash_line(7, {}) == "LH -1 7 14650fb0739d0383\n" && hash_line(7, {1.f, 2.f}) != hash_line(7, {2.f, 1.f}));
     const ExpertUse u = used_since({9, 8, 7, 6, 5, 4}, {1, 1, 1, 1, 1, 1});
     CHECK(u.card == 8 && u.all == 7 && u.offloaded == 6 && u.ram_blobs == 5 && u.file_blobs == 4 && u.file_mb == 3);
 
