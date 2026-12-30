@@ -124,6 +124,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/mid_chain.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
+  src/models/qwen4exp/kernels/hc_fused_2048.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/f16_bf16.cu)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)   # kernels_cpu: the FP8 n-gram rows decode with fp8block

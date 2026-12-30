@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "models/qwen4exp/next/calc/draft.hpp"
+#include "models/qwen4exp/next/calc/parts.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/calc/staging.hpp"
 #include "models/qwen4exp/next/calc/state.hpp"
@@ -72,7 +73,7 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     // what the kernels keep for themselves on the card, before the rest of it is shared out
     bk::rope_scaling_set(set_.rope);
     bk::fused_gr_check();
-    bk::hc_fused_init();
+    if (reads_fused(s_)) bk::hc_fused_init((int) s_.width);
     bk::wait_abort_init();
     for (int i = 0; i < kStreamCount; ++i) bk::exl3n::prepare(card_.stream(i));
     if (set_.tower) tower_ = std::make_unique<Tower>(model_->file().range("vision/mmproj"), (int) s_.width);

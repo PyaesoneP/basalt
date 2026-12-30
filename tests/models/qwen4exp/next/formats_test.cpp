@@ -421,7 +421,7 @@ int main() {
     constexpr int kFlash = models::qwen4exp::kFlashShape, kA3b = models::qwen4exp::kA3bShape;
     next::Device card({kStreamCount, kEventCount, {kShared, kRing, kKeys, kValues, kIndex, kStage}, {}, true});
     bk::fused_gr_check();
-    bk::hc_fused_init();
+    bk::hc_fused_init(), bk::hc_fused_init(models::qwen4exp::kA3b.embd);
     bk::wait_abort_init();
     bk::mrope_table_set(nullptr);
     Rows plain[2];

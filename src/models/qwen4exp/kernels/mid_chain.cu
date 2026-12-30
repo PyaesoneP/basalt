@@ -19,6 +19,7 @@
 #include <type_traits>
 
 using namespace basalt::kernels;
+using namespace basalt::kernels::hc_flash;
 // the wait helpers of the bound header: this translation unit keeps its own copies
 #define mkb_word mid_mkb_word
 #define mkb_give_up mid_mkb_give_up

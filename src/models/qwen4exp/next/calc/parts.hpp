@@ -78,7 +78,7 @@ struct Parts {
     bk::HcFusedArgs read(const Read& r, const float* next_norm) const {
         const auto matrix = [](const Mix& m) { return reinterpret_cast<const uint16_t*>(m.codes); };
         bk::HcFusedArgs h;
-        h.T = rows, h.R = h.R_out = s.streams;
+        h.n_embd = c.spec.width, h.T = rows, h.R = h.R_out = s.streams;
         h.w_norm = r.norm, h.w_down = matrix(r.down), h.w_up = matrix(r.up), h.w_inject = matrix(r.inject);
         h.q_down = r.down.codes, h.s_down = r.down.scales, h.q_up = r.up.codes, h.s_up = r.up.scales;
         h.q_inject = r.inject.codes, h.s_inject = r.inject.scales;

@@ -25,6 +25,7 @@
 namespace basalt::kernels {
 
 struct HcFusedArgs {
+    int n_embd = 2560;                  ///< the shape: 2560 (hc_lr 320, 512 experts, 10 a token) or 2048 (256, 256, 8)
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
@@ -81,8 +82,10 @@ struct HcFusedArgs {
 /// The same read in three kernels, for any width: neither the router, xq nor the prefetches are its to do, and the 8-bit
 /// copies are named in `a` (q_* and s_*). A token's outputs do not depend on T.
 void hc8_read(const HcFusedArgs& a, int n_embd, int hc, int hc_lr, void* stream);
-/// The width, the rank of the reads' matrices and the experts that hc_fused_read is built for.
-constexpr bool hc_fused_covers(int n_embd, int hc_lr, int n_expert, int k) { return n_embd == 2560 && hc_lr == 320 && n_expert == 512 && k == 10; }
+/// The widths, the ranks of the reads' matrices and the experts that hc_fused_read is built for.
+constexpr bool hc_fused_covers(int n_embd, int hc_lr, int n_expert, int k) {
+    return (n_embd == 2560 && hc_lr == 320 && n_expert == 512 && k == 10) || (n_embd == 2048 && hc_lr == 256 && n_expert == 256 && k == 8);
+}
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and
 /// column).
@@ -126,9 +129,9 @@ void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, 
 void hc8_dequant_f16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream);
 
 /// Allocate the read's scratch on the current device (outside a stream capture, once).
-void hc_fused_init();
+void hc_fused_init(int n_embd = 2560);
 /// The current device runs the fused read (enough SMs for the role split); hc_fused_init ran there.
-bool hc_fused_supported();
+bool hc_fused_supported(int n_embd = 2560);
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
 /// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up

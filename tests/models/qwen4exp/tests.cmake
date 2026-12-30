@@ -201,6 +201,13 @@ basalt_test(hc_fused_parity gpu
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories}
             ARGS 20 1 8 --check-only --stress 200)
+# the fused read at each shape against its steps one after another, bitwise
+basalt_test(hc_fused_steps_parity gpu
+            SOURCES tests/models/qwen4exp/kernels/hc_fused_steps_parity.cpp
+            LIBS model_qwen4exp_kernels kernels ${_gpu_runtime_target}
+            INCLUDES ${_gpu_include_directories}
+            ARGS --no-bench
+            SKIP77)
 basalt_test(mid_chain_parity gpu
             SOURCES tests/models/qwen4exp/kernels/mid_chain_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
