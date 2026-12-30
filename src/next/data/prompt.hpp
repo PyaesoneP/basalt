@@ -27,6 +27,8 @@ struct TokenIds {
     int64_t tail_role = -1;               ///< the role of a short turn that a server adds before the reply
     bool turn_is_users = false;           ///< `turn` opens the user's turns alone: what the next one shares ends at the last token
     int64_t image_pad = -1, video_pad = -1;
+    int64_t call_open = -1, call_close = -1;   ///< the tags around a tool call
+    int64_t control = INT64_MAX;          ///< the lowest id of a control token
 };
 
 /// Where a prompt's read passes a point worth a checkpoint; -1: none.

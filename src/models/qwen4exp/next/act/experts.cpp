@@ -129,6 +129,7 @@ void Experts::compute(int layer, int rows) {
     const int pairs = rows * spec_.used;
     next::LayerSplit split;
     for (int i = 0; i < pairs; ++i) split.tier[i] = (next::Tier) ring.kind[i];
+    if (set_.routes.leave_out()) leave_out(layer, r, ring.w, split);
     const float* const in = io_.inputs + (int64_t) layer * set_.rows * spec_.width;
     cpu_->compute(layer, spec_.expert_fmt[(size_t) layer], r, next::pool_jobs(r, split), in, spec_.width, io_.results);
     word(io_.done).store((uint32_t) layer + 1, std::memory_order_release);
@@ -136,7 +137,19 @@ void Experts::compute(int layer, int rows) {
     // the card goes on: the rest is for the counts
     card_pairs_ += std::count(split.tier, split.tier + pairs, next::Tier::Card);
     cpu_->count_staged(std::count(split.tier, split.tier + pairs, next::Tier::Staged));
-    for (int i = 0; i < pairs; ++i) routed_.push_back(layer * spec_.experts + ring.ids[i]);
+    for (int i = 0; i < pairs; ++i)
+        if (split.tier[i] != next::Tier::None) routed_.push_back(layer * spec_.experts + ring.ids[i]);
+}
+
+/// The pairs that the routing dropped, and those of light experts that would have to be read from the drive.
+void Experts::leave_out(int layer, const next::Routing& r, const float* share, next::LayerSplit& split) {
+    std::vector<int32_t> light = next::light_experts(r, split, share, set_.routes.least);
+    std::erase_if(light, [&](int32_t e) { return src_.in_ram(layer, e); });
+    for (int i = 0; i < r.rows * r.k; ++i) {
+        if (r.ids[i] >= 0 && std::ranges::find(light, r.ids[i]) == light.end()) continue;
+        split.tier[i] = next::Tier::None, ++left_out_;
+        std::fill_n(io_.results + (int64_t) i * spec_.width, spec_.width, 0.f);
+    }
 }
 
 void Experts::serve(int rows, const std::function<void(int)>& routed) {
@@ -157,7 +170,7 @@ void Experts::let_go() const { release(io_); }
 
 next::ExpertCounts Experts::counts() const {
     next::ExpertCounts c = cpu_->counts();
-    c.card = card_pairs_, c.swapped = tiers_->swapped();
+    c.card = card_pairs_, c.none = left_out_, c.swapped = tiers_->swapped();
     return c;
 }
 

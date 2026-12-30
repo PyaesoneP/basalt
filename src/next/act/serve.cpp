@@ -120,6 +120,7 @@ private:
     int64_t read(const Job& j, int64_t from, Clock::time_point t0);
     Text write(Job& j, Report& r);
     int hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead);
+    Relaxed relaxed_rule(const Job& j) const;
     Text score(const Job& j, Report& r);
 
     bool halted() { return pipe_.stopped() || ram_.critical(); }
@@ -486,6 +487,12 @@ int Server::hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector
     return dead ? refused - 1 : refused;
 }
 
+/// Which drafts of the reply stay though they were not drawn: none of a greedy one, a biased one or one held to a grammar.
+Relaxed Server::relaxed_rule(const Job& j) const {
+    const bool exact = j.ask.how.greedy || !j.ask.bias.empty() || j.grammar;
+    return {exact ? 0 : j.ask.relaxed >= 0 ? j.ask.relaxed : o_.relaxed_drafting, ids_.control, ids_.call_open, ids_.call_close};
+}
+
 /// Writes the reply; what the engine's caches hold after it.
 Text Server::write(Job& j, Report& out) {
     Reply r;
@@ -500,6 +507,8 @@ Text Server::write(Job& j, Report& out) {
     drafting_.begin(j.prompt.ids);
     std::vector<WidthTally> widths((size_t) f_.max_window + 1);
     Drafts drafts;
+    const Relaxed rule = relaxed_rule(j);
+    bool calling = in_call(j.prompt.ids.data(), j.prompt.ids.size(), false, rule);
     while (r.finish == nullptr) {
         const Clock::time_point t0 = Clock::now();
         const int64_t at = (int64_t) r.held.size();
@@ -507,12 +516,15 @@ Text Server::write(Job& j, Report& out) {
         const std::vector<int32_t> history = penalty_history(r, w, d.how.penalty_last_n);
         d.how.counter = r.draws, d.history = history.empty() ? nullptr : history.data();
         if (console_.on) console_.lookups_begin(lookups());
-        const int32_t* const drawn = engine_.window(w.tokens.data(), w.rows(), at, d);
-        std::vector<int32_t> picks(drawn, drawn + w.rows());
+        d.drafts = rule.least > 0 && w.drafts() > 0 ? w.tokens.data() + 1 : nullptr;
+        const Drawn drawn = engine_.window(w.tokens.data(), w.rows(), at, d);
+        std::vector<int32_t> picks(drawn.picks, drawn.picks + w.rows());
         bool dead = false;
-        const int last = hold_to_grammar(j, r, w, picks, last_standing(w, picks.data()), dead);
+        const int standing = drawn.chances != nullptr ? last_standing(w, picks, drawn.chances, rule, calling, r.relaxed) : last_standing(w, picks.data());
+        const int last = hold_to_grammar(j, r, w, picks, standing, dead);
         Sent sent;
         std::tie(r, sent) = after_window(std::move(r), w, picks.data(), last, dead, ids_.eos);
+        calling = in_call(picks.data() + sent.first, (size_t) sent.count, calling, rule);
         std::vector<float> chances;
         if (j.ask.logprobs >= 0 && sent.count > 0)
             chances = engine_.logprobs(sent.first, {picks.begin() + sent.first, picks.begin() + sent.first + sent.count}, j.ask.logprobs);
@@ -538,7 +550,7 @@ Text Server::write(Job& j, Report& out) {
         ram_.shed();
         if (r.finish == nullptr && halted()) r.finish = "cancel";
     }
-    out.made = r.sent, out.windows = r.windows, out.offered = r.offered, out.accepted = r.accepted, out.finish = r.finish;
+    out.made = r.sent, out.windows = r.windows, out.offered = r.offered, out.accepted = r.accepted, out.relaxed = r.relaxed, out.finish = r.finish;
     if (const std::string line = width_text(widths); !line.empty()) log::info(kTag, "%s", line.c_str());
     return {std::move(r.held), j.prompt.images, j.prompt.steered};
 }

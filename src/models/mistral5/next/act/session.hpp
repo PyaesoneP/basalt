@@ -24,7 +24,7 @@ public:
     void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<Overlay>& pictures,
               const next::Stops& stops, const next::ReadWatch& watch) override;
 
-    const int32_t* window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) override;
+    next::Drawn window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) override;
     void set_bias(const float* bias) override { draws_.set_bias(bias); }
     int32_t draw_again(int row, const float* bias) override { return draws_.again(row, bias); }
     std::vector<float> logprobs(int row, const std::vector<int32_t>& picks, int top) override { return draws_.logprobs(row, picks, top); }

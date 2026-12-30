@@ -43,6 +43,9 @@ BASALT_BOTH inline bool can_stage(const Routing& r, const Residency& at, int i) 
 /// order are, since the pool starts on the first.
 LayerSplit split_experts(const Routing& r, const Residency& at, const int32_t* share);
 
+/// The experts of the pool that every pair naming them gives a share below `least`.
+std::vector<int32_t> light_experts(const Routing& r, const LayerSplit& split, const float* share, float least);
+
 /// The pool's part of the split.
 PoolJobs pool_jobs(const Routing& r, const LayerSplit& split);
 

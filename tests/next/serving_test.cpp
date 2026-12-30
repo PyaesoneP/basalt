@@ -138,6 +138,30 @@ static void room() {
     CHECK(why == "context_no_room prompt=15 context=23: prompt (15 tokens) leaves no room to answer in the context (23)");
 }
 
+static void relaxed() {
+    Reply r;
+    r.token = 3, r.most = 10;
+    const Window w = next_window(r, {}, {4, 5, 6}, 4);
+    const std::vector<float> chances = {.6f, .3f, .9f};
+    const Relaxed rule{.5, 100, 50, 51};
+    Ids picks = {7, 5, 8, 9};   // rows 0 and 2 drew another token than the draft after them
+    int64_t kept = 0;
+    CHECK(last_standing(w, picks, chances.data(), rule, false, kept) == 3 && kept == 2 && (picks == Ids{4, 5, 6, 9}));
+    picks = {7, 8, 6, 9}, kept = 0;
+    CHECK(last_standing(w, picks, chances.data(), rule, false, kept) == 1 && kept == 1 && (picks == Ids{4, 8, 6, 9}));   // 5 is too unlikely
+    picks = {7, 5, 6, 9}, kept = 0;
+    CHECK(last_standing(w, picks, chances.data(), rule, true, kept) == 0 && kept == 0 && picks[0] == 7);   // a call is exact
+    CHECK(last_standing(w, picks, chances.data(), {.5, 4, 50, 51}, false, kept) == 0 && kept == 0);        // so are control tokens
+    const Window call = next_window(r, {}, {50, 5, 51, 6}, 5);
+    picks = {50, 5, 51, 9, 9}, kept = 0;
+    const std::vector<float> sure(4, 1.f);
+    CHECK(last_standing(call, picks, sure.data(), rule, false, kept) == 4 && kept == 1);                   // after its end again
+    picks = {50, 9, 51, 6, 9}, kept = 0;
+    CHECK(last_standing(call, picks, sure.data(), rule, false, kept) == 1 && kept == 0);                   // not inside
+    const Ids text = {1, 50, 2, 51, 3};
+    CHECK(!in_call(text.data(), 5, true, rule) && in_call(text.data(), 3, false, rule) && in_call(text.data(), 1, true, rule));
+}
+
 static void windows() {
     Reply r;
     r.held = {1, 2}, r.token = 3, r.most = 10;
@@ -285,6 +309,7 @@ int main() {
     more_stops();
     room();
     windows();
+    relaxed();
     pictures();
     lines();
     parking();

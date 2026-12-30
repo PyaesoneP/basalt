@@ -23,6 +23,25 @@ int last_standing(const Window& w, const int32_t* picks) {
     return last;
 }
 
+bool in_call(const int32_t* tokens, size_t n, bool before, const Relaxed& rule) {
+    for (size_t i = n; i-- > 0;)
+        if (tokens[i] == rule.call_open || tokens[i] == rule.call_close) return tokens[i] == rule.call_open;
+    return before;
+}
+
+int last_standing(const Window& w, std::vector<int32_t>& picks, const float* chances, const Relaxed& rule, bool calling, int64_t& relaxed) {
+    int last = w.forced;
+    for (; last + 1 < w.rows(); ++last) {
+        const int32_t draft = w.tokens[(size_t) last + 1];
+        if (draft != picks[(size_t) last]) {
+            if (calling || draft >= rule.control || chances[last] < rule.least) break;
+            picks[(size_t) last] = draft, ++relaxed;
+        }
+        calling = in_call(&draft, 1, calling, rule);
+    }
+    return last;
+}
+
 Sent picks_to_send(const Reply& r, const Window& w, const int32_t* picks, int last, const std::vector<int32_t>& ends) {
     Sent s{w.forced, 0};
     bool end = false;

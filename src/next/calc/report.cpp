@@ -71,9 +71,9 @@ std::string request_text(const Report& r) {
     const bool cancelled = r.finish == "cancel";
     const std::string part = cancelled ? std::format(" of {}", r.prompt - r.reused) : "";
     return std::format("prompt {} tokens = {} reused + {}{} read in {:.0f} ms ({:.1f} tok/s), {} generated in {:.0f} ms ({:.1f} tok/s), "
-                       "drafts accepted {} of {}, {} checkpoints{}", r.prompt, r.reused, r.read, part, r.prompt_ms,
+                       "drafts accepted {} of {}{}, {} checkpoints{}", r.prompt, r.reused, r.read, part, r.prompt_ms,
                        a_second(r.read, r.prompt_ms), r.made, r.decode_ms, a_second(r.made, r.decode_ms), r.accepted, r.offered,
-                       r.checkpoints, cancelled ? " (cancelled)" : "");
+                       r.relaxed > 0 ? std::format(" ({} by --relaxed-drafting)", r.relaxed) : "", r.checkpoints, cancelled ? " (cancelled)" : "");
 }
 
 std::string expert_text(const ExpertUse& u) {

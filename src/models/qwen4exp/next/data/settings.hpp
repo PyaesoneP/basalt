@@ -17,6 +17,14 @@ struct KvForm {
     bool operator==(const KvForm&) const = default;
 };
 
+/// What a window's routing changes to need fewer experts that are not on the card; 0: nothing.
+struct RouteChanges {
+    float prior = 0;           ///< an expert on the card is chosen as if its log probability were this much higher
+    int kept = 0;              ///< of a row's experts, those behind the first `kept` are left out unless the card holds them
+    float least = 0;           ///< and those with a smaller share where the RAM does not hold them either
+    bool leave_out() const { return kept > 0 || least > 0; }
+};
+
 /// How the n-gram table's rows come from the drive.
 struct NgramReads {
     bool in_ram = false;       ///< the whole table is locked in RAM at the start
@@ -54,6 +62,7 @@ struct Flags {
     int64_t prompt_cache_every = 0;    ///< --prompt-cache-every
     NgramReads ngrams;                 ///< --ple-*
     SteeringFlags steering;            ///< --control-vector*, --cvec-*
+    RouteChanges routes;               ///< --route-prior, --route-tail-skip, --route-skip-uncached
     bool vision = false;               ///< --vision
     bool vision_external = false;      ///< --vision-external
 };
@@ -78,6 +87,7 @@ struct Settings {
     int64_t short_read = 0;      ///< up to so many rows are read in windows
     int64_t keep_every = 0;      ///< rows of a prompt after which its state is kept, besides at its turns (0: there alone)
     NgramReads ngrams;
+    RouteChanges routes;
     bool pictures = false;       ///< prompts may hold pictures: positions go through a table
     bool tower = false;          ///< and are encoded here
     std::string refusal;         ///< why the pack does not run with these flags

@@ -11,7 +11,7 @@ namespace basalt::next {
 
 struct Report {
     int64_t prompt = 0, reused = 0, read = 0;   ///< tokens: the prompt's, held before, read now
-    int64_t made = 0, windows = 0, offered = 0, accepted = 0;
+    int64_t made = 0, windows = 0, offered = 0, accepted = 0, relaxed = 0;
     double prompt_ms = 0, decode_ms = 0;
     std::string finish;                         ///< stop, length, cancel or error
     ExpertUse experts;                          ///< while it was written

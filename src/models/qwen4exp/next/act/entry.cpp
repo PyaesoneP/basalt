@@ -12,7 +12,7 @@ next::ModelTraits traits() {
     next::ModelTraits t;
     t.arch = "qwen4exp";
     t.eos = {"<|endoftext|>", "<|im_end|>"}, t.turn = "<|im_start|>", t.reply_role = "assistant";
-    t.image_pad = "<|image_pad|>", t.video_pad = "<|video_pad|>";
+    t.image_pad = "<|image_pad|>", t.video_pad = "<|video_pad|>", t.call_open = "<tool_call>", t.call_close = "</tool_call>";
     t.tool_form = program::qwen_tool_form();
     t.pretokenizer = "qwen35", t.split = program::tokenizer::pretok_qwen35;
     t.options = own_options();
@@ -33,6 +33,7 @@ Flags flags_of(const next::Options& o) {
     f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
     f.vision = o.vision, f.vision_external = o.vision_external;
     f.steering = steering_flags(o);
+    f.routes = {(float) o.route_prior, (int) o.route_tail_skip, (float) o.route_skip_uncached};
     return f;
 }
 

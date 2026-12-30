@@ -14,7 +14,8 @@ std::string work_text(const ExpertCounts& now, const ExpertCounts& was, int64_t 
                        "and computed {:.0f} ms ({:.0f} us a pair), {} pages read from the drive; drafter steps {} ({} saved){}", card, staged, cpu,
                        100.0 * (double) (card + staged) / (double) (card + staged + cpu), now.read_ms - was.read_ms, ms,
                        1000 * ms / (double) std::max<int64_t>(cpu, 1), now.faults - was.faults, steps, steps_saved,
-                       now.swapped > was.swapped ? std::format("; {} experts swapped into the card", now.swapped - was.swapped) : "");
+                       (now.none > was.none ? std::format("; {} left out", now.none - was.none) : "") +
+                           (now.swapped > was.swapped ? std::format("; {} experts swapped into the card", now.swapped - was.swapped) : ""));
 }
 
 }  // namespace basalt::next

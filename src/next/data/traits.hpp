@@ -18,6 +18,7 @@ struct ModelTraits {
     std::string turn, reply_role;      ///< what opens a chat turn, and the role after it that opens the model's reply
     bool turn_is_users = false;        ///< `turn` opens the user's turns alone
     std::string image_pad, video_pad;  ///< what stands for a picture's rows, for a video group's
+    std::string call_open, call_close; ///< the tags around a tool call, where they are tokens
     int max_slots = 1;                 ///< requests that decode together at most
     program::grammar::ToolForm tool_form;
     program::grammar::ReplyForm reply_form;

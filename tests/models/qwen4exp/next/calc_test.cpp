@@ -205,7 +205,7 @@ void window() {
     const Work o = lay_work(s, set, at);
     ExpertTables t = lay_tables(s, set, 100, 2, at);
     const Exchange x = lay_exchange(s, set, mapped);
-    const Card c{s, w, o.state, o.records, t, x, set.rope, 46, false};
+    const Card c{s, w, o.state, o.records, t, x, set.rope, set.routes, 46, false};
     const next::Program staged = window_program(c, o.window, 2);
     check(ordered(staged), "every wait has its signal before it");
     const std::string main = steps(staged, kMain);
@@ -241,7 +241,7 @@ void forms() {
         const GrowingArrays g = cache_arrays(s, set);
         std::vector<uint8_t*> arrays;
         for (size_t i = 0; i < g.page.size(); ++i) arrays.push_back(reinterpret_cast<uint8_t*>((i + 1) << 30));
-        const Card c{s, w, bind_caches(o.state, set, arrays), o.records, lay_tables(s, set, 100, 0, at), lay_exchange(s, set, mapped), set.rope, 46, false};
+        const Card c{s, w, bind_caches(o.state, set, arrays), o.records, lay_tables(s, set, 100, 0, at), lay_exchange(s, set, mapped), set.rope, set.routes, 46, false};
         const next::Program p = window_program(c, o.window, 2);
         check(ordered(p), "every wait has its signal before it");
         check_with(g, steps(p, kMain), steps(p, kKeys));
@@ -314,7 +314,7 @@ void steering() {
     const ExpertTables t = lay_tables(pack.spec, set, 100, 0, at);
     const Exchange x = lay_exchange(pack.spec, set, mapped);
     w.layers[3].steered = w.layers.back().steered = true;
-    const Card c{pack.spec, w, work.state, work.records, t, x, set.rope, 46, false};
+    const Card c{pack.spec, w, work.state, work.records, t, x, set.rope, set.routes, 46, false};
     const std::string main = steps(window_program(c, work.window, 2), kMain);
     check(count(main, "dec_moe_combine cvec_apply ") == 2 && count(main, "cvec_apply") == 2, "a steered layer's update goes in before the vector, not with the next read");
 }
@@ -330,7 +330,7 @@ void drafts() {
     const Work o = lay_work(s, set, at);
     const ExpertTables t = lay_tables(s, set, 100, 0, at);
     const Exchange x = lay_exchange(s, set, mapped);
-    const Card c{s, w, o.state, o.records, t, x, set.rope, 46, false};
+    const Card c{s, w, o.state, o.records, t, x, set.rope, set.routes, 46, false};
     check(o.draft.s.chosen_cells == 32768 && o.draft.s.streams != o.window.streams && o.draft.s.logits != o.window.logits && o.draft.s.mixed == o.window.mixed,
           "the drafter works in the window's scratch but keeps its results");
     const next::Program caught = catch_up_program(c, o.draft, o.window.streams, 2), first = first_draft_program(c, o.draft, o.window.streams, 2, true),
@@ -442,7 +442,7 @@ void ahead() {
     const ExpertTables tables = lay_tables(s, set, 8, 0, at);
     const Exchange io = lay_exchange(s, set, m);
     std::vector<float> to((size_t) (set.rows * s.experts));
-    const Card c{s, w.at, work.state, work.records, tables, io, set.rope, 46, true};
+    const Card c{s, w.at, work.state, work.records, tables, io, set.rope, {}, 46, true};
     const next::Program p = ahead_program(c, work.window, a, 1, 2, to.data());
     bool alone = true, inside = true;
     for (const next::Step& step : p) {

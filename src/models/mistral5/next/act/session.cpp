@@ -145,16 +145,16 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos, int heads, c
     c_ = {pos, rows, true};
 }
 
-const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
+next::Drawn Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
     if (rows < 1 || rows > kRows) throw Failure("mistral5: a window of " + std::to_string(rows) + " rows");
     if (pos + rows > set_.context) throw Failure("mistral5: the window runs past the context", true);
     fit(pos, false);
     draws_.prepare(work_.state.logits, rows, d);
     forward(tokens, rows, pos, rows, {});
-    const int32_t* const picks = draws_.draw();
+    const next::Drawn drawn = draws_.draw();
     card_.finish(kMain);
     experts_->check();
-    return picks;
+    return drawn;
 }
 
 // ---- the drafter

@@ -49,10 +49,18 @@ struct ExpertMemory {
 };
 
 /// How a window's rows are drawn. `how.counter`: the draw index of its first row; `history`: the tokens the penalties count,
-/// how.penalty_last_n a row.
+/// how.penalty_last_n a row; `drafts`: tokens whose chance is wanted too, the one after each row but the last.
 struct Drawing {
     kernels::SamplerParams how;
     const int32_t* history = nullptr;
+    const int32_t* drafts = nullptr;
+};
+
+/// What a window's rows drew, there until the next window: `picks`, and `chances`, how likely each row was to draw the draft
+/// after it (null: not asked for).
+struct Drawn {
+    const int32_t* picks = nullptr;
+    const float* chances = nullptr;
 };
 
 /// What the drafter made: the last one may be too unlikely to verify.

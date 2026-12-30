@@ -61,7 +61,7 @@ static void ids() {
     ModelTraits m;
     m.arch = "some", m.eos = {"</s>", "<gone>"}, m.turn = "[INST]", m.image_pad = "<|pad*|>";
     const TokenIds pack = token_ids(m, vocabulary, {});
-    CHECK(pack.eos == std::vector<int32_t>{2} && pack.turn == 3 && pack.image_pad == 10 && pack.video_pad == -1);
+    CHECK(pack.control == 2 && pack.call_open == -1 && pack.eos == std::vector<int32_t>{2} && pack.turn == 3 && pack.image_pad == 10 && pack.video_pad == -1);
     const Options given = read_options({"--eos-ids", "5,6", "--turn-token", "8", "--serve"}, {});
     const TokenIds own = token_ids(m, vocabulary, given);
     CHECK((own.eos == std::vector<int32_t>{5, 6}) && own.turn == 8 && refusal(given, m, own).empty());

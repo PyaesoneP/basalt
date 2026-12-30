@@ -116,6 +116,14 @@ std::vector<next::Option> own_options() {
         {"--adapt-decay", &O::adapt_decay, "F", "what a round leaves of the counts it went by, 0 .. 1 (default 0.85)", 0, 1},
         {"--read-ahead", &O::read_ahead, "off|gpu", "with --direct-cache-gib: while the CPU computes a layer's experts, a guess made on the\n"
                                                     "GPU at those a later layer wants is read into that cache (default off)"},
+        {"--relaxed-drafting", &O::relaxed_drafting, "[P]", "a drawn reply keeps a draft that its row was at least as likely as P to draw (P alone left out: 0.5);\n"
+                                                            "greedy replies, those under a grammar or a bias and tool calls stay exact", 0, 1, 0.5,
+         "keeps drafts the model did not draw"},
+        {"--route-prior", &O::route_prior, "[LAMBDA]", "a window chooses its experts as if those on the GPU had LAMBDA more log probability (left out: 0.5)", 0, 16, 0.5,
+         "chooses other experts"},
+        {"--route-tail-skip", &O::route_tail_skip, "[R]", "of a row's experts, those behind the first R count only where the GPU holds them (left out: 9)", 0, 64, 9, "leaves experts out"},
+        {"--route-skip-uncached", &O::route_skip_uncached, "W", "an expert with a share below W in all rows of a window counts only where the GPU or the RAM holds it",
+         0, 1, 0, "leaves experts out"},
     };
 }
 
@@ -129,6 +137,8 @@ Settings read_flags(const Flags& f, const Spec& s) {
     set.kv_on_card = f.kv_resident > 0 ? std::min(f.kv_resident, f.max_context) : f.max_context;
     set.rope = rope_of(f.rope, s);
     if (set.refusal.empty()) set.refusal = rope_refusal(f.rope, s, set.rope);
+    if (set.refusal.empty() && f.routes.kept >= s.used)
+        set.refusal = "--route-tail-skip " + std::to_string(f.routes.kept) + ": this model routes " + std::to_string(s.used) + " experts a row";
     if (const NamedForm* form = form_named(f.kv)) set.kv = form->form;
     if (f.spec >= 2) {
         const int rows = std::min(f.spec, bk::kVerifyMaxT), drafted = f.mtp_max_t > 0 ? std::min(f.mtp_max_t, rows) : rows;
@@ -144,7 +154,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     const ChunkRows chunk = chunk_rows(f.prefill);
     set.read_rows = chunk.rows, set.read_most = chunk.most;
     set.read_group = f.prefill_layer_major, set.short_read = f.short_read, set.keep_every = f.prompt_cache_every;
-    set.ngrams = f.ngrams;
+    set.ngrams = f.ngrams, set.routes = f.routes;
     set.pictures = f.vision || f.vision_external, set.tower = f.vision;
     return set;
 }

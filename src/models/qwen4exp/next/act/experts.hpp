@@ -53,6 +53,7 @@ private:
     uint64_t headroom() const;
     void await(int layer) const;
     void compute(int layer, int rows);
+    void leave_out(int layer, const next::Routing& r, const float* share, next::LayerSplit& split);
 
     next::Device& card_;
     const Spec& spec_;
@@ -66,7 +67,7 @@ private:
     std::unique_ptr<next::BlobCopier> copier_;
     std::unique_ptr<next::ExpertTiers> tiers_;
     std::vector<int32_t> routed_;   // the window's, as the tiers count them
-    int64_t card_pairs_ = 0;
+    int64_t card_pairs_ = 0, left_out_ = 0;
 };
 
 }  // namespace basalt::qwen4exp

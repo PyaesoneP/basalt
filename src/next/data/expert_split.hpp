@@ -8,8 +8,9 @@ namespace basalt::next {
 /// The (row, expert) pairs one layer of a window routes at most.
 constexpr int kMaxPairs = 256;
 
-/// Where a pair is computed: by the CPU pool, from its slot in VRAM, or on the card from a copy made for this layer.
-enum class Tier : int32_t { Cpu = -1, Card = 0, Staged = 1 };
+/// Where a pair is computed: by the CPU pool, from its slot in VRAM, or on the card from a copy made for this layer. None:
+/// nowhere, it adds nothing to its row.
+enum class Tier : int32_t { None = -2, Cpu = -1, Card = 0, Staged = 1 };
 
 /// A layer's routing: `rows` rows of `k` experts each, row-major.
 struct Routing {
@@ -62,6 +63,7 @@ struct ExpertCounts {
     double file_mb = 0;
     int64_t file_blobs = 0, ram_blobs = 0;
     int64_t swapped = 0;                ///< experts that took another's slot
+    int64_t none = 0;                   ///< pairs left out
 };
 
 }  // namespace basalt::next

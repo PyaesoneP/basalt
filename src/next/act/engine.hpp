@@ -37,8 +37,8 @@ public:
     virtual void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<Overlay>& pictures,
                       const Stops& stops, const ReadWatch& watch) = 0;
 
-    /// Runs rows [pos, pos + rows) and draws each: `rows` picks, valid until the next window.
-    virtual const int32_t* window(const int32_t* tokens, int rows, int64_t pos, const Drawing& d) = 0;
+    /// Runs rows [pos, pos + rows) and draws each.
+    virtual Drawn window(const int32_t* tokens, int rows, int64_t pos, const Drawing& d) = 0;
     /// Whether the control vector applies from here on. The conversation goes on only as it began.
     virtual void steer(bool /*on*/) {}
     /// Added to the logits of the windows that follow, [vocab]; null: nothing.

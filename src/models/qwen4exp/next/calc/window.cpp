@@ -4,11 +4,13 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -187,6 +189,11 @@ void Window::route(int l) const {
     const LayerWeights& w = layer(l);
     const float* const after = l + 1 < layers() ? layer(l + 1).mixer_read.norm : c.w.head_read.norm;
     overlapping().launch<&bk::hc_fused_read>(ffn_read(w.ffn_read, w.ffn, after));
+    bk::ResidentTabs held;
+    held.add(c.experts.slot + (int64_t) l * c.spec.experts);
+    if (c.routes.prior > 0) main().launch<&bk::route_prior_top10>(s.route, held, c.routes.prior, s.ids, s.share, rows, nullptr);
+    if (c.routes.kept > 0)
+        main().launch<&bk::route_tail_skip>(s.ids, s.share, held, rows * c.spec.used, c.spec.used, c.routes.kept, c.spec.experts, nullptr);
 
     bk::DmRouteArgs plan = tiers(l), ring = plan;
     plan.mode = 1, ring.mode = 2;

@@ -14,6 +14,10 @@ Window next_window(const Reply& r, const std::vector<int32_t>& prompt_left, cons
 
 /// The last row whose pick stands: every draft before it was what the row before drew.
 int last_standing(const Window& w, const int32_t* picks);
+/// Whether text that begins inside a tool call (`before`) or not ends inside one.
+bool in_call(const int32_t* tokens, size_t n, bool before, const Relaxed& rule);
+/// The same with the drafts that `rule` keeps, each put in place of its row's pick. `calling`: the reply is inside a tool call.
+int last_standing(const Window& w, std::vector<int32_t>& picks, const float* chances, const Relaxed& rule, bool calling, int64_t& relaxed);
 /// The picks that would be sent with rows up to `last` standing: until the reply has its most tokens or an end token.
 Sent picks_to_send(const Reply& r, const Window& w, const int32_t* picks, int last, const std::vector<int32_t>& ends);
 

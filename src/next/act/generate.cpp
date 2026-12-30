@@ -26,7 +26,7 @@ void generate(Engine& engine, const Options& o, const std::vector<int32_t>& prom
     double first_s = 0;
     for (const int64_t room = std::min(o.max_new, engine.facts().context - before); made < room;) {
         d.how.counter = (uint64_t) made;
-        token = engine.window(&token, 1, before + made, d)[0];
+        token = engine.window(&token, 1, before + made, d).picks[0];
         std::printf("%d ", token);
         if (++made == 1) first_s = since(t0);
         if ((o.stop_eos || o.has("--eos-ids")) && std::find(eos.begin(), eos.end(), token) != eos.end()) break;

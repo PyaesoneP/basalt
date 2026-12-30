@@ -24,7 +24,7 @@ public:
     /// which would wait for a window that waits for the CPU.
     void prepare(const float* logits, int rows, const Drawing& d);
     /// Draws them, launched behind the window: the picks are there once the stream is done.
-    const int32_t* draw();
+    Drawn draw();
     /// The last window has no logits to ask for.
     void clear() { rows_ = 0; }
 
@@ -42,8 +42,8 @@ private:
     Region region_, history_, host_;
     float *bias_ = nullptr, *other_bias_ = nullptr, *scratch_ = nullptr;
     int32_t *picks_ = nullptr, *asked_ = nullptr;   // in mapped RAM, like the log probabilities
-    float* chances_ = nullptr;
-    bool biased_ = false;
+    float *chances_ = nullptr, *likely_ = nullptr;
+    bool biased_ = false, compared_ = false;   // compared: the drafts' chances are wanted
     const float *logits_ = nullptr, *asked_logits_ = nullptr;
     int rows_ = 0, asked_rows_ = 0;
     std::set<std::vector<double>> seen_;   // the kinds of draws

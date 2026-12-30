@@ -36,7 +36,7 @@ public:
     void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
               const next::Stops& stops, const next::ReadWatch& watch) override;
 
-    const int32_t* window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) override;
+    next::Drawn window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) override;
     void steer(bool on) override;
     void set_bias(const float* bias) override { draws_.set_bias(bias); }
     int32_t draw_again(int row, const float* bias) override { return draws_.again(row, bias); }
@@ -66,7 +66,7 @@ private:
     void lay_memory();
     void open_caches();
     void open_ahead();
-    Card card() const { return {s_, model_->weights(), work_.state, work_.records, experts_->tables(), io_, set_.rope, blocks_, set_.read_ahead}; }
+    Card card() const { return {s_, model_->weights(), work_.state, work_.records, experts_->tables(), io_, set_.rope, set_.routes, blocks_, set_.read_ahead}; }
 
     void place(const std::vector<next::Overlay>& pictures);
     std::vector<next::Picture> encode(const std::vector<Patches>& all);
@@ -76,8 +76,8 @@ private:
     void follow_commit();
     void finish_commit();
     void catch_up(int32_t next);
-    const int32_t* forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
-    const int32_t* launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
+    next::Drawn forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
+    next::Drawn launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     void draft_step(int step);
     void read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
                      const next::Stops& stops, const next::ReadWatch& watch);

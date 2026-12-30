@@ -108,12 +108,30 @@ void shares() {
     check(stage_share(rates, blob, 64, 0) == std::vector<int32_t>(65, 0), "no slots stage nothing");
 }
 
+void light() {
+    const int32_t ids[] = {3, 5, 7, -1, 5, 3, 8, 9};
+    const float share[] = {.5f, .1f, .1f, 0, .2f, .05f, .1f, .3f};
+    const Routing r{ids, 2, 4, 16};
+    LayerSplit s;
+    for (int i = 0; i < 8; ++i) s.tier[i] = Tier::Cpu;
+    s.tier[3] = Tier::None, s.tier[6] = Tier::Card;
+    check(light_experts(r, s, share, .15f) == std::vector<int32_t>{7}, "light in every pair, and the pool's");
+    check(light_experts(r, s, share, .25f) == std::vector<int32_t>({5, 7}), "light by its heaviest pair");
+    check(light_experts(r, s, share, 0).empty(), "nothing is light without a bound");
+    for (const int i : {1, 2, 4}) s.tier[i] = Tier::None;
+    const PoolJobs p = pool_jobs(r, s);
+    check(p.n_experts == 2 && p.pairs == 3, "the pool leaves out what nobody computes");
+}
+
 void counts() {
     const ExpertCounts was{10, 0, 100, 1, 50, 4}, now{40, 10, 250, 3, 110, 24};
     check(work_text(now, was, 7, 2) ==
               "expert pairs: 30 on the card, 10 staged, 150 on the CPU (21.1% on the card); the CPU waited 2 ms on blobs and computed 60 ms "
               "(400 us a pair), 20 pages read from the drive; drafter steps 7 (2 saved)", "the log's line on the experts' work");
     check(work_text(now, now, 7, 2).empty(), "nothing done, nothing to tell");
+    ExpertCounts less = now;
+    less.none = 6;
+    check(work_text(less, was, 7, 2) == work_text(now, was, 7, 2) + "; 6 left out", "the pairs left out");
 }
 
 }  // namespace
@@ -121,6 +139,7 @@ void counts() {
 int main() {
     random_routings();
     shares();
+    light();
     counts();
     std::printf("expert split: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;

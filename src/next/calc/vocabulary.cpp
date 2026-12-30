@@ -3,6 +3,8 @@
 
 #include "next/calc/options.hpp"
 
+#include <algorithm>
+
 namespace basalt::next {
 namespace {
 
@@ -33,6 +35,11 @@ TokenIds token_ids(const ModelTraits& m, const core::Json& vocabulary, const Opt
     ids.image_pad = o.has("--image-pad-id") ? o.image_pad_id : id_of(vocabulary, m.image_pad);
     ids.video_pad = id_of(vocabulary, m.video_pad);
     ids.tail_role = o.tail_role_token, ids.turn_is_users = m.turn_is_users;
+    ids.call_open = id_of(vocabulary, m.call_open), ids.call_close = id_of(vocabulary, m.call_close);
+    std::vector<std::string> controls = m.eos;
+    controls.insert(controls.end(), {m.turn, m.image_pad, m.call_open});
+    for (const std::string& name : controls)
+        if (const int64_t id = id_of(vocabulary, name); id >= 0) ids.control = std::min(ids.control, id);
     return ids;
 }
 

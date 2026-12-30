@@ -16,6 +16,7 @@ struct Card {
     const ExpertTables& experts;
     const Exchange& io;
     const bk::RopeScaling& rope;
+    const RouteChanges& routes;
     int blocks = 0;            ///< its shader modules
     bool looks_ahead = false;  ///< another stream's work runs while a layer waits for the CPU
 };

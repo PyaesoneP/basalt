@@ -18,7 +18,7 @@ using P = kernels::SamplerParams;
 
 struct Key {
     const char* name;
-    std::variant<int R::*, int64_t R::*, int P::*, float P::*, uint64_t P::*> to;
+    std::variant<int R::*, int64_t R::*, double R::*, int P::*, float P::*, uint64_t P::*> to;
     double least, most;
     const char* range;   ///< what the refusal says
 };
@@ -49,6 +49,7 @@ const std::vector<Key> kKeys = {
     {"gprompt", &R::made, -kAny, kAny, "gprompt: an integer"},
     {"clip", &R::clip, 0, 1, "clip: 0 or 1"},
     {"cvec", &R::steering, 0, 1, "cvec: 0 or 1"},
+    {"relax", &R::relaxed, 0, 1, "relax: 0..1"},
     {"ppl", &R::chunk, -1, INT32_MAX, "ppl: a chunk's number"},
     {"ppl_t", &R::forced_rows, 1, INT32_MAX, "ppl_t: rows a window, from 1"},
     {"score", &R::score, -1, kAny, "score: a position"},

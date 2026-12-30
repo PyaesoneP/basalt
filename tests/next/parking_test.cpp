@@ -55,7 +55,7 @@ public:
     void copy_rows(const std::vector<RowCopy>& list, bool out) override {
         for (const RowCopy& c : list) std::memcpy(out ? c.ram : c.cache, out ? c.cache : c.ram, c.bytes);
     }
-    const int32_t* window(const int32_t*, int, int64_t, const Drawing&) override { return nullptr; }
+    Drawn window(const int32_t*, int, int64_t, const Drawing&) override { return {}; }
     void set_bias(const float*) override {}
     int32_t draw_again(int, const float*) override { return 0; }
     std::vector<float> logprobs(int, const std::vector<int32_t>&, int) override { return {}; }

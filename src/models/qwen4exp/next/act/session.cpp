@@ -215,11 +215,11 @@ void Session::catch_up(int32_t next) {
 
 // ---- windows
 
-const int32_t* Session::forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn) {
+next::Drawn Session::forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn) {
     settle_at(pos);
     catch_up(tokens[0]);
     c_.known = false;
-    const int32_t* picks = nullptr;
+    next::Drawn picks;
     try {
         if (ahead_) ahead_->open((int) tokens.size());
         picks = launch(tokens, pos, drawn);
@@ -237,7 +237,7 @@ const int32_t* Session::forward(const std::vector<int32_t>& tokens, int64_t pos,
 }
 
 /// The window on its way with all it needs but the CPU's experts.
-const int32_t* Session::launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn) {
+next::Drawn Session::launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn) {
     std::vector<int32_t> rotary(tokens.size());
     std::iota(rotary.begin(), rotary.end(), (int32_t) pos);
     const WindowInputs in = window_inputs(s_, set_.rows, tokens, pos, rotary);
@@ -250,14 +250,14 @@ const int32_t* Session::launch(const std::vector<int32_t>& tokens, int64_t pos, 
     const int rows = (int) tokens.size();
     card_.play(key(Kind::Window, rows), [&] { return window_program(card(), work_.window, rows); }, {kMain, true});
     late_ = false;   // the window does them
-    const int32_t* const picks = drawn ? draws_.draw() : nullptr;
+    const next::Drawn picks = drawn ? draws_.draw() : next::Drawn{};
     (void) card_.busy(kMain);
     ngrams_.finish(io_.ngram);
     word(io_.ngram_in).store(1, std::memory_order_release);
     return picks;
 }
 
-const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
+next::Drawn Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
     if (rows < 1 || rows > set_.rows) throw Failure("qwen4exp: a window of " + std::to_string(rows) + " rows", true);
     if (pos + rows > set_.context) throw Failure("qwen4exp: the window runs past the context", true);
     fit(pos + rows, false);

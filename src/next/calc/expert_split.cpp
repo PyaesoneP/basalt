@@ -26,6 +26,18 @@ LayerSplit split_experts(const Routing& r, const Residency& at, const int32_t* s
     return s;
 }
 
+std::vector<int32_t> light_experts(const Routing& r, const LayerSplit& split, const float* share, float least) {
+    std::vector<int32_t> out;
+    for (int i = 0; i < r.rows * r.k; ++i) {
+        if (split.tier[i] != Tier::Cpu || !names_first(r, i)) continue;
+        float most = 0;
+        for (int j = i; j < r.rows * r.k; ++j)
+            if (r.ids[j] == r.ids[i]) most = std::max(most, share[j]);
+        if (most < least) out.push_back(r.ids[i]);
+    }
+    return out;
+}
+
 PoolJobs pool_jobs(const Routing& r, const LayerSplit& split) {
     PoolJobs p;
     int open[kMaxPairs];   // [into experts] its job with room

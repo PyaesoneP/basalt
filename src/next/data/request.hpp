@@ -25,6 +25,7 @@ struct Request {
     int64_t score = -1;               ///< the ids scored from this position on
     int score_top = 20;
     int steering = 1;                 ///< cvec: a loaded control vector applies
+    double relaxed = -1;              ///< relax: in place of --relaxed-drafting (-1: that)
     std::string pictures;             ///< GENI: the file with the pictures' rows
     std::string prompt;               ///< the ids, or #<handle>[+ids] for a held prompt
     std::string error;                ///< why it is no request
