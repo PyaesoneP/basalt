@@ -26,6 +26,7 @@ struct EngineFacts {
     DraftRule drafts;
     size_t state_bytes = 0;    ///< the running state a checkpoint holds
     std::string info;          ///< what a client is told of it: key=value words
+    std::string chosen;        ///< what the start chose for options left out: "name value, name value"
 };
 
 /// The routed experts since the start, by where they ran, and what they were read from.

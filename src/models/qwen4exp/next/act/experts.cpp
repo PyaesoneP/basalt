@@ -12,10 +12,12 @@
 #include "models/qwen4exp/next/data/streams.hpp"
 #include "next/calc/expert_split.hpp"
 #include "next/calc/memory.hpp"
+#include "next/data/memory.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <format>
 
 namespace basalt::qwen4exp {
 using next::Failure;
@@ -24,6 +26,7 @@ namespace {
 constexpr const char* kTag = "basalt qwen4exp";
 constexpr int kAdmit = 16;            // experts a window without a profile admits at most, copied in while the next runs
 constexpr int kDepth = 32;            // blobs read ahead of their copies to the card
+constexpr uint64_t kRoomy = 8 * next::kGiB;
 constexpr uint64_t kReadPast = 4096;  // bytes the experts' products may load past the last blob
 constexpr std::chrono::milliseconds kAsk{2};
 constexpr std::chrono::seconds kPatience{20};
@@ -61,6 +64,19 @@ Experts::Experts(next::Device& card, const Spec& spec, const Settings& set, cons
 
 Experts::~Experts() { g_open = nullptr; }
 
+/// What stays free beside the RAM copy: more when nobody said how large it may be.
+uint64_t Experts::headroom() const { return std::max(set_.ram_fits ? kRoomy : 0, core::plan_reserve(platform::ram_reserve())); }
+
+uint64_t Experts::ram_copy() const {
+    if (tiers_->ranking().empty()) return 0;
+    const uint64_t room = tiers_->ram_room(headroom());
+    if (set_.ram_fits) return room;
+    if (set_.ram_budget > room)
+        throw Failure(std::format("--resident-budget-gib: the RAM has room for {:.1f} GiB with {:.1f} GiB left free", (double) room / (double) next::kGiB,
+                                  (double) headroom() / (double) next::kGiB));
+    return set_.ram_budget;
+}
+
 void Experts::open_tier(const next::CacheRoom::Share& share) {
     const uint64_t room = tiers_->usable(share.room);
     const auto live = (int64_t) spec_.layers.size() * spec_.experts, most = set_.expert_slots > 0 ? std::min(set_.expert_slots, live) : live;
@@ -78,7 +94,8 @@ void Experts::open_tier(const next::CacheRoom::Share& share) {
     tiers_->open(std::move(at), share.room - share.elastic);
     t_.slots = tiers_->base();
     card_.upload(t_.slot_at, tiers_->tier().at.data(), (size_t) slots * 8);
-    const bool staged = set_.ram_budget > 0 && slots > 0 && tiers_->open_ram(set_.ram_budget, core::plan_reserve(platform::ram_reserve()));
+    const uint64_t budget = set_.ram_fits && !tiers_->ranking().empty() ? core::ResidentCopy::kResidentWhatFits : set_.ram_budget;
+    const bool staged = budget > 0 && slots > 0 && tiers_->open_ram(budget, headroom());
     if (!staged) return void(t_.ram = nullptr);
     const std::vector<int32_t> shares = staged_shares(spec_);
     card_.upload(t_.share, shares.data(), shares.size() * 4);

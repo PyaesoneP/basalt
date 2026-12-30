@@ -17,6 +17,8 @@
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
 #include "next/calc/program.hpp"
+#include "next/calc/report.hpp"
+#include "next/data/memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -54,7 +56,7 @@ void put(T* to, const std::vector<T>& from) { std::memcpy(to, from.data(), from.
 
 Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
-      facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.rows, {set_.drafts, false, 1, true}, state_bytes(s_), set_.kv == KvFmt::Int8 ? "kv=int8" : "kv=fp16"},
+      facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.rows, {set_.drafts, false, 1, true}, state_bytes(s_), set_.kv == KvFmt::Int8 ? "kv=int8" : "kv=fp16", {}},
       blocks_(card_blocks()), card_({kStreamCount, kEventCount, {kShared, kRing, kKeys, kValues, kIndex, kStage}, {}, true}),
       draws_(card_, (int) s_.vocab, set_.rows), ngrams_(model_->file()), caches_(kTag, set_.context, kCacheSteps) {
     // what the kernels keep for themselves on the card, before the rest of it is shared out
@@ -65,18 +67,21 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     for (int i = 0; i < kStreamCount; ++i) bk::exl3n::prepare(card_.stream(i));
     lay_memory();
     open_caches();
+    const next::PoolStart pool = start.pool;
     experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, io_, model_->file().range("experts"), std::move(start), model_->weights());
     if (set_.read_ahead) open_ahead();
     fit(0, true);
     card_.finish_all();
-    experts_->open_tier(caches_.share_with(experts_->tiers(), beside_tier(set_)));
+    experts_->open_tier(caches_.share_with(experts_->tiers(), beside_tier(set_, experts_->ram_copy())));
+    facts_.chosen = next::chosen_text(set_.ram_fits ? (double) experts_->tiers().ram_bytes() / (double) next::kGiB : -1, pool.affinity_given ? "" : "auto",
+                                      pool.workers > 0 ? 0 : experts_->workers());
     // the more of the experts the CPU reads from RAM, the more a row costs
     facts_.drafts.caution = core::draft_cum_scale((float) ((double) experts_->tiers().ram_bytes() / (double) (s_.layers.size() * (size_t) s_.experts) / 1e6));
     ngrams_.stay_awake();
 }
 
 void Session::lay_memory() {
-    const int staging = set_.ram_budget > 0 ? staging_slots(s_) : 0;
+    const int staging = set_.ram_budget > 0 || set_.ram_fits ? staging_slots(s_) : 0;
     const auto lay = [&](next::Cursor& c) {
         work_ = lay_work(s_, set_, c);
         if (set_.read_ahead) guess_ = lay_ahead(s_, set_, c);

@@ -207,6 +207,9 @@ static void lines() {
     CHECK(start_lines(f, o, {2, 3}, true, "1.0", "abc", {{0, 1, 2, 5}, {7}}) ==
           "INFO logit_bias=9 context=64 spec=4 mtp_max=3 lookup=0 engine=1.0\nINFO eos_ids=2,3\nINFO text_prompt=1\n"
           "INFO commit=abc cpu_l3=0-2,5;7\nINFO kv=fp8\n");
+    CHECK(chosen_text(-1, "", 0).empty() && chosen_text(1.16, "auto", 15) == "resident 1.2 GB, pool-affinity auto, pool-workers 15");
+    f.chosen = chosen_text(-1, "auto", 0);
+    CHECK(start_lines(f, o, {}, false, "1.0", "abc", {}).starts_with("auto flags: pool-affinity auto\nINFO logit_bias=9"));
 }
 
 static void moves() {

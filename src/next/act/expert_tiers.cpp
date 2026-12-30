@@ -185,6 +185,12 @@ void ExpertTiers::resize(uint64_t room) {
 
 // ---- the RAM copy
 
+uint64_t ExpertTiers::ram_room(uint64_t headroom) const {
+    const uint64_t avail = platform::available_memory(), all = src_.expert_bytes();
+    const core::FileCache file{*std::max_element(m_.layer_bytes.begin(), m_.layer_bytes.end()) * (uint64_t) m_.experts, 0, src_.app_cache_on()};
+    return std::min(all, core::ram_tier_room(avail, headroom + core::file_cache_keep(avail, headroom, true, all, file), true));
+}
+
 bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     if (ranking_.empty()) {
         basalt::log::warn(m_.tag, "--resident-budget-gib needs an expert profile: no RAM expert tier");

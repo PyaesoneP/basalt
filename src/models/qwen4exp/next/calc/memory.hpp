@@ -35,8 +35,8 @@ Exchange lay_exchange(const Spec& s, const Settings& set, next::Cursor& mapped);
 uint8_t* blocks_of_inputs(const Spec& s, const Exchange& io, int most_rows, int layer);
 
 /// The bytes of the card the VRAM tier leaves free: the reserve, the recorded programs, and what the card's page tables take
-/// for a RAM copy it reads.
-uint64_t beside_tier(const Settings& set);
+/// for a RAM copy of `ram_copy` bytes it reads.
+uint64_t beside_tier(const Settings& set, uint64_t ram_copy);
 
 /// The caches' arrays that grow with the positions: the bytes a page of each takes, and the bytes past the last page.
 /// Every attention layer's come first, then the drafter's, then the rotary table's two.

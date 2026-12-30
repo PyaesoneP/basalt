@@ -20,6 +20,7 @@ struct Flags {
     int64_t mtp_window = 0;            ///< --mtp-window
     int64_t expert_cache = 0;          ///< --expert-cache
     uint64_t resident_budget = 0;      ///< --resident-budget-gib, in bytes
+    bool resident_fits = false;        ///< it was not given: what fits
     int64_t reserve_mib = 0;           ///< --vram-reserve-mib
     bool read_ahead = false;           ///< --read-ahead gpu
     uint64_t direct_cache = 0;         ///< --direct-cache-gib, in bytes
@@ -34,6 +35,7 @@ struct Settings {
     int64_t draft_reach = 0;     ///< positions before its own a draft attends to
     int64_t expert_slots = 0;    ///< the VRAM tier's at most (0: what fits)
     uint64_t ram_budget = 0;     ///< the RAM copy of experts
+    bool ram_fits = false;       ///< it takes what fits instead
     uint64_t reserve = 0;        ///< left free on the card
     bool read_ahead = false;     ///< the experts later layers will likely want are read from the drive ahead of them
     std::string refusal;         ///< why the pack does not run with these flags

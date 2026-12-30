@@ -21,12 +21,21 @@ std::string ranges(const std::vector<int>& v) {
 
 }  // namespace
 
+std::string chosen_text(double ram_gib, const std::string& cores, int workers) {
+    std::string out;
+    const auto add = [&](const std::string& item) { out += (out.empty() ? "" : ", ") + item; };
+    if (ram_gib >= 0) add(std::format("resident {:.1f} GB", ram_gib));
+    if (!cores.empty()) add("pool-affinity " + cores);
+    if (workers > 0) add("pool-workers " + std::to_string(workers));
+    return out;
+}
+
 std::string start_lines(const EngineFacts& f, const Options& o, const std::vector<int32_t>& ends, bool takes_text,
                         const std::string& version, const std::string& commit, const std::vector<std::vector<int>>& l3) {
     std::string ids, caches;
     for (const int32_t id : ends) ids += (ids.empty() ? "" : ",") + std::to_string(id);
     for (const std::vector<int>& g : l3) caches += (caches.empty() ? "" : ";") + ranges(g);
-    return "INFO logit_bias=" + std::to_string(f.vocab) + " context=" + std::to_string(f.context) + " spec=" + std::to_string(o.spec) +
+    return (f.chosen.empty() ? "" : "auto flags: " + f.chosen + "\n") + "INFO logit_bias=" + std::to_string(f.vocab) + " context=" + std::to_string(f.context) + " spec=" + std::to_string(o.spec) +
            " mtp_max=" + std::to_string(f.drafts.most) + " lookup=" + std::to_string(f.drafts.repeats ? o.suffix_draft : 0) + " engine=" + version + "\n" +
            "INFO eos_ids=" + ids + "\n" + (takes_text ? "INFO text_prompt=1\n" : "") +
            "INFO commit=" + commit + (caches.empty() ? "" : " cpu_l3=" + caches) + "\n" +

@@ -23,6 +23,7 @@ Flags flags_of(const next::Options& o) {
     f.max_context = o.max_context, f.kv = o.kv, f.kv_resident = o.kv_resident, f.spec = (int) o.spec, f.suffix_draft = (int) o.suffix_draft;
     f.mtp_window = o.mtp_window, f.expert_cache = o.expert_cache, f.reserve_mib = o.vram_reserve_mib;
     f.resident_budget = (uint64_t) (o.resident_budget_gib * (double) next::kGiB);
+    f.resident_fits = !o.has("--resident-budget-gib");
     f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
     return f;
 }

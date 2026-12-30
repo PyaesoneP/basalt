@@ -157,7 +157,7 @@ uint8_t* blocks_of_inputs(const Spec& s, const Exchange& io, int most_rows, int 
     return io.input_blocks + layer * blocks_of(most_rows, s.width);
 }
 
-uint64_t beside_tier(const Settings& set) { return set.reserve + kPrograms + core::pin_mapping_bytes(set.ram_budget); }
+uint64_t beside_tier(const Settings& set, uint64_t ram_copy) { return set.reserve + kPrograms + core::pin_mapping_bytes(ram_copy); }
 
 GrowingArrays cache_arrays(const Spec& s, const Settings& set) {
     const bk::QsaShapes a = attention_shapes(s);

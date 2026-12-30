@@ -43,7 +43,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     }
     set.draft_reach = f.mtp_window > 0 ? std::min(f.mtp_window, f.max_context) : f.max_context;
     set.expert_slots = std::max<int64_t>(f.expert_cache, 0);
-    set.ram_budget = f.resident_budget;
+    set.ram_budget = f.resident_budget, set.ram_fits = f.resident_fits;
     set.reserve = (uint64_t) std::max<int64_t>(f.reserve_mib, 0) * next::kMiB;
     set.read_ahead = f.read_ahead;
     return set;

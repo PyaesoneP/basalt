@@ -28,7 +28,10 @@ public:
 
     next::ExpertTiers& tiers() { return *tiers_; }
     core::FileExpertSource& source() { return src_; }
-    /// The VRAM tier in its share of the card, then the RAM copy of the next experts (--resident-budget-gib).
+    int workers() const { return cpu_->pool().workers(); }
+    /// The RAM copy's bytes: the budget given, else what fits.
+    uint64_t ram_copy() const;
+    /// The VRAM tier in its share of the card, then the RAM copy of the next experts.
     void open_tier(const next::CacheRoom::Share& share);
     /// As the programs name them; they stay where they are once the tier is open.
     const ExpertTables& tables() const { return t_; }
@@ -45,6 +48,7 @@ public:
 
 private:
     const int32_t* slots_of(int layer) const { return tiers_->tier().slot_of.data() + (int64_t) layer * spec_.experts; }
+    uint64_t headroom() const;
     void await(int layer) const;
     void compute(int layer, int rows);
 

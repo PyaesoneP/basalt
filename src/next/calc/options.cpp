@@ -39,7 +39,8 @@ const std::vector<Option> kTable = {
     {"--expert-profile-save", &O::expert_profile_save, "FILE", "save what the run learned as a ranking here; a start with the file present\n"
                                                                "places from it"},
     {"--vram-reserve-mib", &O::vram_reserve_mib, "N", "VRAM left free (default 700)", 0, kMibMost},
-    {"--resident-budget-gib", &O::resident_budget_gib, "F", "experts copied into page-locked RAM, the hottest VRAM does not hold", 0, 1e6},
+    {"--resident-budget-gib", &O::resident_budget_gib, "F", "experts copied into page-locked RAM, the hottest VRAM does not hold (default 0, or what fits\n"
+                                                            "beside 8 GiB for a model whose windows also compute them on the card)", 0, 1e6},
     {"--direct-cache-gib", &O::direct_cache_gib, "F", "RAM for the experts read from the drive, past the OS file cache", 0, 4096},
     {"--ram-reserve-mib", &O::ram_reserve_mib, "N", "RAM left free for the rest of the system (default 2048, 0 = no guard)", 0, kMibMost},
     {"--pool-workers", &O::pool_workers, "N", "the CPU expert pool's workers (default chosen from the cores)", 0, 1024},
