@@ -9,7 +9,7 @@ add_library(next_act STATIC src/next/act/device.cpp src/next/act/bell.cpp src/ne
   src/next/act/cpu_experts.cpp src/next/act/expert_tiers.cpp src/next/act/expert_stream.cpp src/next/act/expert_start.cpp src/next/act/cache_room.cpp src/next/act/drafting.cpp src/next/act/draws.cpp
   src/next/act/serve.cpp src/next/act/pipe.cpp src/next/act/checkpoints.cpp src/next/act/texts.cpp src/next/act/ram.cpp
   src/next/act/watchdog.cpp src/next/act/waiting_rows.cpp)
-target_link_libraries(next_act PUBLIC next_calc core tiers grammar tokenizer spec ${_gpu_runtime_target} PRIVATE warnings)
+target_link_libraries(next_act PUBLIC next_calc vision_core core tiers grammar tokenizer spec ${_gpu_runtime_target} PRIVATE warnings)
 
 # basalt-next: the program, over the models that have an entry (cmake/models.cmake)
 add_executable(basalt-next src/next/act/main.cpp src/program/cli/serve.cpp)

@@ -4,6 +4,7 @@
 // A failed call throws a Failure; one marked refused left the conversation as it was. Threads: the caller's.
 #pragma once
 
+#include "basalt/vision/video.hpp"
 #include "next/act/failure.hpp"
 #include "next/data/engine.hpp"
 #include "next/data/options.hpp"
@@ -56,6 +57,8 @@ public:
 
     /// The pictures of these image files, as the model reads them; refused by a model that was started without them.
     virtual std::vector<Picture> encode(const std::vector<ImageFile>& files) = 0;
+    /// The video file at `path`, sampled as `ask` says.
+    virtual Film encode_video(const std::string& path, const vision::VideoOptions& ask);
 
     virtual ExpertUse expert_use() const = 0;
     /// A line for the log on the experts' work since the last one; empty when windows did none.
@@ -63,6 +66,8 @@ public:
     /// What the run learned is written where the options say.
     virtual void save_learned(const char* why) = 0;
 };
+
+inline Film Engine::encode_video(const std::string&, const vision::VideoOptions&) { throw Failure("this model reads no video", true); }
 
 /// A model of this build.
 struct ModelEntry {

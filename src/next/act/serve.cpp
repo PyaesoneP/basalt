@@ -93,6 +93,7 @@ public:
 private:
     bool command(const Command& c);
     void encode(const std::vector<std::string>& words);
+    void encode_video(const std::string& line);
     void request(const Command& c);
 
     Job read_job(const Command& c);
@@ -152,7 +153,8 @@ bool Server::command(const Command& c) {
     if (name == "QUIT") return engine_.save_learned("QUIT"), false;
     if (name == "STATS") return console_.on = true, tell_console(true), true;
     if (name == "PFREE") return pipe_.release(handle), true;
-    if (name == "ENC" || name == "ENCV") return encode(words), true;
+    if (name == "ENC") return encode(words), true;
+    if (name == "ENCV") return encode_video(c.line), true;
     if (name == "BSTOP" || name == "BYIELD") return true;   // for a slot whose request has ended
     if (name == "PMATCH") {   // what each idle slot holds of the prompt
         std::vector<int32_t> ids;
@@ -167,7 +169,6 @@ bool Server::command(const Command& c) {
 
 void Server::encode(const std::vector<std::string>& words) {
     if (!o_.vision) throw Failure("this engine was started without --vision", true);
-    if (words[0] == "ENCV") throw Failure("this model reads no video", true);
     if (words.size() < 3 || words.size() % 2 == 0) throw Failure("expected: ENC <image> <output> [<image> <output> ...]", true);
     const Busy busy("pictures");
     std::vector<ImageFile> files;
@@ -180,6 +181,24 @@ void Server::encode(const std::vector<std::string>& words) {
         lines += encoded_line(p.nx * p.ny, p, p.ms) + "\n";
     }
     emit_text(lines);
+}
+
+void Server::encode_video(const std::string& line) {
+    if (!o_.vision) throw Failure("this engine was started without --vision", true);
+    vision::VideoOptions ask;
+    std::string from, to, err;
+    if (!vision::parse_encv(line, from, to, ask, err)) throw Failure(err, true);
+    const Busy busy("a video");
+    const Film film = engine_.encode_video(from, ask);
+    std::vector<uint8_t> records;
+    double ms = 0;
+    for (const Picture& p : film.groups) {
+        const std::vector<uint8_t> one = picture_record(p, f_.width);
+        records.insert(records.end(), one.begin(), one.end());
+        ms += p.ms;
+    }
+    write_file(to, records);
+    emit_text(encoded_line((int) film.groups.size(), film.groups.front(), ms) + " " + vision::times_text(film.times) + "\n");
 }
 
 void Server::tell_console(bool now) {

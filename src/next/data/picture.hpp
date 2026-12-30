@@ -15,6 +15,12 @@ struct Picture {
     double ms = 0;   ///< what its encode took
 };
 
+/// A video as the model reads it: a picture of every two of its frames, and their times in seconds.
+struct Film {
+    std::vector<Picture> groups;
+    std::vector<double> times;
+};
+
 struct ImageFile {
     std::string name;
     std::vector<uint8_t> bytes;
