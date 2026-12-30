@@ -3,6 +3,7 @@
 
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "models/mistral5/next/calc/counts.hpp"
 #include "next/calc/memory.hpp"
 
 #include <algorithm>
@@ -417,15 +418,7 @@ next::ExpertUse Session::expert_use() const {
 
 std::string Session::work_line() {
     const ExpertCounts now = experts_->counts(), was = std::exchange(told_, now);
-    const int64_t card = now.card - was.card, staged = now.staged - was.staged, cpu = now.cpu - was.cpu;
-    char line[400];
-    std::snprintf(line, sizeof line, "expert pairs: %lld on the card, %lld staged, %lld on the CPU (%.1f%% on the card); the CPU "
-                  "waited %.0f ms on blobs and computed %.0f ms in %lld visits, %lld of them read %lld pages from the drive; "
-                  "drafter steps %lld (%lld saved)", (long long) card, (long long) staged, (long long) cpu,
-                  100.0 * (double) (card + staged) / (double) std::max<int64_t>(card + staged + cpu, 1), now.read_ms - was.read_ms,
-                  now.pool_ms - was.pool_ms, (long long) (now.visits - was.visits), (long long) (now.fault_visits - was.fault_visits),
-                  (long long) (now.faults - was.faults), (long long) std::exchange(steps_, 0), (long long) std::exchange(steps_saved_, 0));
-    return line;
+    return work_text(now, was, std::exchange(steps_, 0), std::exchange(steps_saved_, 0));
 }
 
 }  // namespace basalt::mistral5

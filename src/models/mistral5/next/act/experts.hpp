@@ -12,6 +12,7 @@
 #include "basalt/core/kv_arena.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
+#include "models/mistral5/next/data/counts.hpp"
 #include "models/mistral5/next/data/plan.hpp"
 #include "next/act/bell.hpp"
 #include "next/act/blob_copier.hpp"
@@ -34,17 +35,6 @@ struct ExpertsStart {
     int workers = 0;                    ///< --pool-workers
     kernels::cpu::PoolAffinity affinity = kernels::cpu::PoolAffinity::Auto;
     bool affinity_given = false;
-};
-
-/// The expert pairs windows computed and the CPU's time for its own, since the start.
-struct ExpertCounts {
-    int64_t card = 0, staged = 0, cpu = 0;
-    int64_t visits = 0;                 ///< layers the pool had a part in
-    double read_ms = 0, pool_ms = 0;
-    int64_t faults = 0, fault_visits = 0, fault_pairs = 0;   ///< pages read from the drive during the pool's work, its visits
-    double fault_ms = 0;                                     ///< that had some, their pairs and time
-    double file_mb = 0;
-    int64_t file_blobs = 0, ram_blobs = 0;
 };
 
 class Experts {
