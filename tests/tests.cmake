@@ -23,6 +23,13 @@ basalt_test(batch_window_test cpu
             SOURCES tests/model/batch_window_test.cpp
             LIBS warnings
             INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+# NVFP4 experts with their activations as two FP4 terms against double-precision math
+basalt_test(fp4_two_terms_test gpu
+            SOURCES tests/prefill/fp4_two_terms_test.cpp
+            LIBS prefill_fp4 ggml_quants ${_gpu_runtime_target}
+            ARGS --no-bench
+            SKIP77
+            TIMEOUT 300)
 # the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
 basalt_test(adapter_builtin_test gpu SOURCES tests/model/adapter_builtin_test.cpp LIBS models)
 # the two-pass QSA scorer's bound and cut-off rule (no GPU)
