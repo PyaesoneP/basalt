@@ -255,8 +255,11 @@ class TestCMakeInvariants(unittest.TestCase):
         cmake = "\n".join(f.read_text(encoding="utf-8") for f in files)
         # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label.
         raw_add_tests = re.findall(r"^\s*add_test\((.*)\)$", cmake, re.M)
-        self.assertEqual(len(raw_add_tests), 2)  # _basalt_labelled_test(${ARGN}) and model_layering (labelled cpu)
-        self.assertIn("NAME model_layering", raw_add_tests[1])
+        # _basalt_labelled_test(${ARGN}), then the checks of the tree's text (labelled cpu)
+        names = re.findall(r"^NAME (\w+)", "\n".join(raw_add_tests), re.M)
+        self.assertEqual((len(raw_add_tests), sorted(names)), (3, ["layers", "model_layering"]))
+        for name in names:
+            self.assertIn(f"set_property(TEST {name} APPEND PROPERTY LABELS cpu)", cmake)
 
 
 if __name__ == "__main__":
