@@ -8,32 +8,13 @@
 // off the card, and the layer's combine waits for their results.
 #pragma once
 
-#include "models/qwen4exp/next/data/buffers.hpp"
-#include "models/qwen4exp/next/data/streams.hpp"
-#include "models/qwen4exp/next/data/weights.hpp"
-#include "next/calc/program.hpp"
-
-#include "basalt/kernels/gdn_window.hpp"
-#include "basalt/kernels/rope_scaling.hpp"
-#include "basalt/kernels/sampler.hpp"
+#include "models/qwen4exp/next/data/card.hpp"
+#include "next/data/program.hpp"
 
 #include <string>
 #include <vector>
 
 namespace basalt::qwen4exp {
-
-/// The model and the conversation's buffers, by address.
-struct Card {
-    const Spec& spec;
-    const Weights& w;
-    const State& state;
-    const Records& records;
-    const ExpertTables& experts;
-    const Exchange& io;
-    bk::RopeScaling rope;
-    int blocks = 0;            ///< its shader modules
-    bool looks_ahead = false;  ///< another stream's work runs while a layer waits for the CPU
-};
 
 /// Why windows do not run these weights, or nothing.
 std::string window_refusal(const Spec& s, const Weights& w);

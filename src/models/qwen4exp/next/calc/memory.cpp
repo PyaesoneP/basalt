@@ -30,7 +30,7 @@ Scratch lay_scratch(const Spec& s, const Settings& set, Cursor& c) {
     for (float** p : {&o.mixer_inject, &o.ffn_inject, &o.rms}) *p = take<float>(c, R * kStreams);
     o.ngram_work = take<float>(c, 2 * R * s.hyper());
     o.low = take<float>(c, R * s.rank);
-    o.blocks = take<uint8_t>(c, blocks_of(R, std::max<int64_t>({E, s.value_cols(), s.q_cols()})));
+    o.blocks = take<uint8_t>(c, blocks_of(std::max<int64_t>(R, kDraftColumns), std::max<int64_t>({E, s.value_cols(), s.q_cols()})));
     o.z = take<float>(c, R * s.value_cols());
     o.q_gate = take<float>(c, 2 * R * s.q_cols()), o.q = take<float>(c, R * s.q_cols());
     o.k = take<float>(c, R * s.kv_cols()), o.v = take<float>(c, R * s.kv_cols());
@@ -46,6 +46,25 @@ Scratch lay_scratch(const Spec& s, const Settings& set, Cursor& c) {
     o.shared_hidden = take<float>(c, R * s.ff), o.shared_up = take<float>(c, R * s.ff), o.shared_gate = take<float>(c, R);
     o.logits = take<float>(c, R * s.vocab);
     return o;
+}
+
+DraftScratch lay_draft(const Spec& s, const Settings& set, const Scratch& window, Cursor& c) {
+    const int64_t R = set.rows, S = R + set.drafts, E = s.width, K = s.used;
+    const bk::QsaShapes a = attention_shapes(s);
+    DraftScratch d;
+    d.s = window;
+    d.s.streams = take<float>(c, R * s.hyper()), d.s.logits = take<float>(c, s.vocab);
+    d.io = take<int32_t>(c, draft_inputs_size(s, set));
+    d.tokens = d.io, d.row = d.tokens + R, d.step = d.row + 2, d.pos = d.step + S * bk::kStepCount;
+    d.from_embedding = take<float>(c, R * E), d.from_streams = take<float>(c, R * s.hyper()), d.streams_normed = take<float>(c, R * s.hyper());
+    d.side_blocks = take<uint8_t>(c, blocks_of(kDraftColumns, E)), d.row_blocks = take<uint8_t>(c, blocks_of(1, E));
+    d.s.chosen_cells = (int64_t) next::round_up((uint64_t) set.draft_reach, 64);
+    d.cells = take<int32_t>(c, d.s.chosen_cells);
+    d.s.attn_work = take<float>(c, (int64_t) bk::qsa_decode_attn_scratch_floats(d.s.chosen_cells, a));
+    d.group = take<unsigned long long>(c, K), d.group_start = take<int32_t>(c, K + 1), d.group_counts = take<int32_t>(c, 4);
+    d.group_dst = take<int32_t>(c, K), d.group_row = take<int32_t>(c, K);
+    d.picked = take<int32_t>(c, 1), d.chance = take<float>(c, 1);
+    return d;
 }
 
 Records lay_records(const Spec& s, int rows, Cursor& c) {
@@ -84,6 +103,10 @@ bk::QsaShapes attention_shapes(const Spec& s) {
     return a;
 }
 
+int64_t draft_inputs_size(const Spec& s, const Settings& set) {
+    return set.rows + 2 + (set.rows + set.drafts) * (int64_t) (bk::kStepCount + s.heads);
+}
+
 int64_t cache_cells(const Spec& s, const Settings& set) {
     return (int64_t) next::round_up((uint64_t) set.context, (uint64_t) attention_shapes(s).page_size);
 }
@@ -91,6 +114,7 @@ int64_t cache_cells(const Spec& s, const Settings& set) {
 Work lay_work(const Spec& s, const Settings& set, Cursor& c) {
     Work w;
     w.window = lay_scratch(s, set, c);
+    if (set.drafts > 0) w.draft = lay_draft(s, set, w.window, c);
     w.records = lay_records(s, set.rows, c);
     w.state = lay_state(s, set, c);
     return w;
@@ -122,6 +146,7 @@ Exchange lay_exchange(const Spec& s, const Settings& set, Cursor& m) {
     x.rings = take<bk::DmRing>(m, L);
     x.inputs = take<float>(m, L * R * E), x.input_blocks = take<uint8_t>(m, L * blocks_of(R, E));
     x.picks = take<int32_t>(m, R), x.chances = take<float>(m, R);
+    x.drafted = take<int32_t>(m, set.drafts), x.draft_chances = take<float>(m, set.drafts);
     return x;
 }
 

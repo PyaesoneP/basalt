@@ -4,7 +4,6 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -12,8 +11,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/parts.hpp"
 
 #include <algorithm>
 
@@ -28,8 +27,6 @@ using next::Start;
 namespace {
 
 constexpr int kCommitBlocks = 32, kStageBlocks = 8;
-
-bk::W16 plain_format(const Matrix& m) { return m.type == kTypeF16 ? bk::W16::F16 : bk::W16::Bf16; }
 
 /// The DeltaNet layers whose commit runs beside the next window: all but the first.
 bool commits_late(const Layer& l) { return l.mixer == Mixer::DeltaNet && l.state > 0; }
@@ -56,38 +53,22 @@ bk::NativeExpertLayout expert_layout(const bk::cpu::NativeFmt& f) {
 }
 
 /// The window under construction: each function appends one part of it to `p`.
-struct Window {
-    const Card& c;
-    const Scratch& s;
-    Program& p;
-    int rows;
-
-    On main() const { return on(p, kMain); }
-    On overlapping() const { return main().starting(Start::Overlap); }
+struct Window : Parts {
     const LayerWeights& layer(int l) const { return c.w.layers[(size_t) l]; }
     int layers() const { return (int) c.w.layers.size(); }
     /// Whether the last commit's remaining layers go on beside layer `l`'s experts: when the layer after it is one of
     /// them, or has no state they change.
     bool commits_beside(int l) const { return l + 1 < layers() && (commits_late(layer(l + 1).layer) || layer(l + 1).layer.mixer == Mixer::Attention); }
 
-    void product(On to, const Matrix& m, const void* x, float* y) const {
-        to.launch<&bk::native_mmvq>(m.type, m.w, x, y, (int) m.cols, (int) m.rows, rows);
-    }
-    void plain_product(On to, const Matrix& m, const float* x, float* y) const {
-        to.launch<&bk::bf16_gemv_fp32_mmvf_multi>(x, m.cols, m.w16(), plain_format(m), y, m.rows, m.cols, m.rows, rows);
-    }
-
     void inputs() const;
     void ngram_rows() const;
     void ngram_join(const NgramWeights& w) const;
-    bk::HcFusedArgs read(const Read& r, const float* next_norm) const;
     void mixer(int l) const;
     void delta_net(const DeltaNetWeights& w, int index) const;
     void keys(const AttentionWeights& w, int index) const;
     void attention(const AttentionWeights& w, int index) const;
     void route(int l) const;
     bk::DmRouteArgs tiers(int l) const;
-    void shared_expert(const FfnWeights& w) const;
     bk::GdnLazyPf warmed(int l) const;
     void experts(int l) const;
     void head() const;
@@ -127,19 +108,6 @@ void Window::ngram_join(const NgramWeights& w) const {
     if (w.conv_f16) by.conv1d_f16 = static_cast<const uint16_t*>(w.conv);
     else by.conv1d_f32 = static_cast<const float*>(w.conv);
     main().launch<&bk::native_ple_window>(a, by);
-}
-
-/// The streams' read by `r`: the 8-bit copies of its matrices are all there is of them.
-bk::HcFusedArgs Window::read(const Read& r, const float* next_norm) const {
-    const auto matrix = [](const Mix& m) { return reinterpret_cast<const uint16_t*>(m.codes); };
-    bk::HcFusedArgs h;
-    h.T = rows, h.R = h.R_out = s.streams;
-    h.w_norm = r.norm, h.w_down = matrix(r.down), h.w_up = matrix(r.up), h.w_inject = matrix(r.inject);
-    h.q_down = r.down.codes, h.s_down = r.down.scales, h.q_up = r.up.codes, h.s_up = r.up.scales;
-    h.q_inject = r.inject.codes, h.s_inject = r.inject.scales;
-    h.eps = kEps, h.lo = s.low, h.rs = s.rms, h.xn = s.normed, h.mixed = s.mixed;
-    h.pf[0] = next_norm, h.pf_bytes[0] = next_norm == nullptr ? 0 : (size_t) c.spec.hyper() * sizeof(float);
-    return h;
 }
 
 void Window::mixer(int l) const {
@@ -233,11 +201,8 @@ void Window::attention(const AttentionWeights& w, int index) const {
 /// the CPU, the staged copies and the shared expert on streams of their own.
 void Window::route(int l) const {
     const LayerWeights& w = layer(l);
-    bk::HcFusedArgs h = read(w.ffn_read, l + 1 < layers() ? layer(l + 1).mixer_read.norm : c.w.head_read.norm);
-    h.apply = true, h.bo_prev = s.update, h.inj_prev = s.mixer_inject, h.inject_out = s.ffn_inject;
-    h.w_router = w.ffn.router.w16(), h.router_f16 = w.ffn.router.type == kTypeF16;
-    h.logits = s.route, h.ids = s.ids, h.weights = s.share;
-    overlapping().launch<&bk::hc_fused_read>(h);
+    const float* const after = l + 1 < layers() ? layer(l + 1).mixer_read.norm : c.w.head_read.norm;
+    overlapping().launch<&bk::hc_fused_read>(ffn_read(w.ffn_read, w.ffn, after));
 
     bk::DmRouteArgs plan = tiers(l), ring = plan;
     plan.mode = 1, ring.mode = 2;
@@ -255,7 +220,8 @@ void Window::route(int l) const {
         stage.launch<&bk::dec_moe_stage>(plan, c.experts.staging, c.experts.stride, (int64_t) c.spec.blob_bytes(l), kStageBlocks);
         stage.signal(kStageJoin);
     }
-    shared_expert(w.ffn);
+    shared_expert(on(p, kShared), w.ffn);
+    on(p, kShared).signal(kSharedJoin);
 }
 
 /// Where layer `l`'s experts are and where their inputs go.
@@ -273,16 +239,6 @@ bk::DmRouteArgs Window::tiers(int l) const {
     a.host_seq_m = c.io.rung, a.ring = (uint32_t) l + 1, a.ctr = t.arrivals;
     if (t.ram != nullptr) a.stage_src = t.ram + at, a.stage_k = t.share + (int64_t) l * (bk::kDmCap + 1);
     return a;
-}
-
-void Window::shared_expert(const FfnWeights& w) const {
-    bk::NativeSharedWeights by;
-    by.gate_type = w.gate.type, by.gate_data = w.gate.w, by.up_type = w.up.type, by.up_data = w.up.w;
-    by.down_type = w.down.type, by.down_data = w.down.w, by.q8_1 = s.shared_blocks;
-    const On side = on(p, kShared);
-    side.launch<&bk::shared_expert_multi>(rows, s.mixed, by, w.shared_gate.w16(), plain_format(w.shared_gate), s.shared_hidden, s.shared_up,
-                                          s.shared_gate, s.shared, c.spec.width, c.spec.ff);
-    side.signal(kSharedJoin);
 }
 
 /// What the late commits also bring into the card's L2 while layer `l` waits for the CPU: the next layer's weights in the
@@ -335,9 +291,7 @@ void Window::experts(int l) const {
 
 void Window::head() const {
     if (commits_beside(layers() - 2) && !commits_late(layer(layers() - 1).layer)) main().wait(kLazyJoin);
-    bk::HcFusedArgs h = read(c.w.head_read, nullptr);
-    h.apply = true, h.bo_prev = s.update, h.inj_prev = s.ffn_inject, h.mixed = s.final, h.xq = s.blocks;
-    main().launch<&bk::hc_fused_read>(h);
+    main().launch<&bk::hc_fused_read>(head_read(c.w.head_read));
     product(main(), c.w.head.m, s.blocks, s.logits);
 }
 
@@ -361,7 +315,7 @@ std::string window_refusal(const Spec& s, const Weights& w) {
 
 Program window_program(const Card& c, const Scratch& s, int rows) {
     Program p;
-    const Window w{c, s, p, rows};
+    const Window w{{c, s, p, rows}};
     w.inputs();
     for (int l = 0; l < w.layers(); ++l) {
         w.mixer(l);

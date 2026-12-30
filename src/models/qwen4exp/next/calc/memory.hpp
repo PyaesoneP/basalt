@@ -11,12 +11,16 @@ namespace basalt::qwen4exp {
 
 /// The attention kernels' shapes for this model.
 bk::QsaShapes attention_shapes(const Spec& s);
+constexpr int kDraftColumns = 8;   ///< streams of its input rows a product of the drafter takes at once
+/// The integers of DraftScratch::io.
+int64_t draft_inputs_size(const Spec& s, const Settings& set);
 /// The positions a context's caches have: whole pages.
 int64_t cache_cells(const Spec& s, const Settings& set);
 
 /// The buffers of windows and of the conversation; the caches' arrays are bound by bind_caches.
 struct Work {
     Scratch window;
+    DraftScratch draft;
     Records records;
     State state;
 };

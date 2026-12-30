@@ -16,6 +16,7 @@ struct Flags {
     int64_t kv_resident = 0;           ///< --kv-resident
     int spec = 0;                      ///< --spec
     int suffix_draft = 0;              ///< --suffix-draft
+    int64_t mtp_window = 0;            ///< --mtp-window
     int64_t expert_cache = 0;          ///< --expert-cache
     uint64_t resident_budget = 0;      ///< --resident-budget-gib, in bytes
     int64_t reserve_mib = 0;           ///< --vram-reserve-mib
@@ -26,6 +27,7 @@ struct Settings {
     KvFmt kv = KvFmt::Fp16;
     int drafts = 0;              ///< the drafter's steps at most (0: no drafter)
     int rows = 1;                ///< a window's at most: the last token and what the drafter or a repeat in the text adds
+    int64_t draft_reach = 0;     ///< positions before its own a draft attends to
     int64_t expert_slots = 0;    ///< the VRAM tier's at most (0: what fits)
     uint64_t ram_budget = 0;     ///< the RAM copy of experts
     uint64_t reserve = 0;        ///< left free on the card

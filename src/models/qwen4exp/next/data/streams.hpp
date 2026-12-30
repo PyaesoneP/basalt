@@ -5,12 +5,13 @@ namespace basalt::qwen4exp {
 
 /// Windows run on kMain, with branches beside it: the last commit's remaining layers (kLazy), the n-gram rows (kNgram), an
 /// attention's keys, values and indexer, a layer's shared expert, the ring for the CPU and the staged copies. The commits
-/// run on kCommit.
-enum Stream { kMain, kCommit, kLazy, kNgram, kKeys, kValues, kIndex, kShared, kRing, kStage, kStreamCount };
+/// run on kCommit. The drafter, between windows, has branches of its own on two of the streams.
+enum Stream { kMain, kCommit, kLazy, kNgram, kKeys, kValues, kIndex, kShared, kRing, kStage, kStreamCount, kDraftSide = kShared, kDraftWarm = kLazy };
 
 enum Event {
     kLazyFork, kLazyJoin, kNgramFork, kNgramJoin, kMixerRead, kValuesOut, kIndexed, kKeysIn, kIndexQueriesOut,
-    kSharedFork, kSharedJoin, kRingFork, kRingJoin, kStageFork, kStageJoin, kWindowOut, kCommitted, kEventCount
+    kSharedFork, kSharedJoin, kRingFork, kRingJoin, kStageFork, kStageJoin, kWindowOut, kCommitted,
+    kDraftFork, kDraftJoin, kDraftWarmFork, kDraftWarmJoin, kEventCount
 };
 
 }  // namespace basalt::qwen4exp

@@ -29,6 +29,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
         set.drafts = s.draft_experts > 0 ? rows - 1 : 0;
         set.rows = f.suffix_draft > 0 ? std::min(rows + kLookedUp, bk::kVerifyMaxT) : rows;
     }
+    set.draft_reach = f.mtp_window > 0 ? std::min(f.mtp_window, f.max_context) : f.max_context;
     set.expert_slots = std::max<int64_t>(f.expert_cache, 0);
     set.ram_budget = f.resident_budget;
     set.reserve = (uint64_t) std::max<int64_t>(f.reserve_mib, 0) * next::kMiB;

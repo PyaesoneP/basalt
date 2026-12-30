@@ -44,6 +44,22 @@ struct Scratch {
     float *final = nullptr, *logits = nullptr;                     ///< [width], [vocab]
 };
 
+/// The drafter's: the window's scratch, free once the window is through, but for the streams and the logits it left.
+struct DraftScratch {
+    Scratch s;
+    // the inputs, one block: a row for each of the last window's rows, then one for each step
+    int32_t* io = nullptr;
+    int32_t *tokens = nullptr, *row = nullptr, *step = nullptr, *pos = nullptr;   ///< row: the draft's among the window's rows, and 0
+    float *from_embedding = nullptr, *from_streams = nullptr;      ///< [width], [hyper] its input's two sides
+    float* streams_normed = nullptr;                               ///< [hyper]
+    void *side_blocks = nullptr, *row_blocks = nullptr;            ///< a product's input rows beside s.blocks
+    int32_t* cells = nullptr;                                      ///< [s.chosen_cells] the positions a step attends to
+    unsigned long long* group = nullptr;                           ///< [used] a step's experts, by address
+    int32_t *group_start = nullptr, *group_counts = nullptr, *group_dst = nullptr, *group_row = nullptr;
+    int32_t* picked = nullptr;
+    float* chance = nullptr;
+};
+
 /// An attention layer's cache. Positions lie in pages of bk::QsaShapes::page_size.
 struct KvCache {
     int8_t *k_codes = nullptr, *v_codes = nullptr;                 ///< --kv int8
@@ -109,6 +125,8 @@ struct Exchange {
     uint8_t* input_blocks = nullptr;            ///< [layer][rows] the same in 8-bit blocks
     int32_t* picks = nullptr;                   ///< [rows]
     float* chances = nullptr;                   ///< [rows] of the tokens after them
+    int32_t* drafted = nullptr;                 ///< [drafts]
+    float* draft_chances = nullptr;             ///< [drafts] the drafter's own
 };
 
 }  // namespace basalt::qwen4exp

@@ -1,10 +1,12 @@
 // tests/models/qwen4exp/next/calc_test.cpp - the Qwen4 family's calculations on a small pack: its metadata, where its
 // weights and buffers go, and the programs of a window.
+#include "models/qwen4exp/next/calc/draft.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/calc/spec.hpp"
 #include "models/qwen4exp/next/calc/weights.hpp"
 #include "models/qwen4exp/next/calc/window.hpp"
+#include "models/qwen4exp/next/data/streams.hpp"
 #include "next/calc/memory.hpp"
 #include "tiny.hpp"
 
@@ -205,6 +207,33 @@ void window() {
     check(reset_program(c).size() == 2 + 3 * 12, "a reset clears what positions carry on");
 }
 
+void drafts() {
+    const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
+    const Spec& s = pack.spec;
+    Flags f;
+    f.max_context = 131072, f.kv = "int8", f.spec = 3, f.suffix_draft = 3, f.mtp_window = 32768;
+    const Settings set = read_flags(f, s);
+    next::Cursor at{1 << 20}, ram{1ull << 40}, mapped{1ull << 41};
+    const Weights w = place_weights(pack, true, at, ram).at;
+    const Work o = lay_work(s, set, at);
+    const ExpertTables t = lay_tables(s, set, 100, 0, at);
+    const Exchange x = lay_exchange(s, set, mapped);
+    const Card c{s, w, o.state, o.records, t, x, {}, 46, false};
+    check(o.draft.s.chosen_cells == 32768 && o.draft.s.streams != o.window.streams && o.draft.s.logits != o.window.logits && o.draft.s.mixed == o.window.mixed,
+          "the drafter works in the window's scratch but keeps its results");
+    const next::Program caught = catch_up_program(c, o.draft, o.window.streams, 2), first = first_draft_program(c, o.draft, o.window.streams, 2, true),
+                        only = first_draft_program(c, o.draft, o.window.streams, 2, false), second = next_draft_program(c, o.draft, 1, false);
+    for (const next::Program* p : {&caught, &first, &only, &second}) check(ordered(*p), "every wait of a draft has its signal before it");
+    check(count(steps(caught, kMain), "qsa_dec_attn ") == 0 && count(steps(caught, kDraftSide), "qsa_dec_kv_post ") == 1, "catching up stops at the cache");
+    check(count(steps(first, kMain), "mtp_step_end ") == 1 && count(steps(first, kDraftSide), "qsa_dec_kv_post ") == 1, "the first draft takes the last row's keys from it");
+    check(only.size() < first.size() && steps(second, kDraftWarm).empty(), "the next step's input is made ready only where one may follow");
+    const std::vector<int32_t> io = draft_inputs(s, set, {7, 8}, 5000);
+    const size_t rows = (size_t) set.rows;
+    check((int64_t) io.size() == draft_inputs_size(s, set) && io[0] == 7 && io[1] == 8 && io[rows] == 1 && io[rows + 1] == 0, "the tokens after the rows, and which row drafts");
+    const int32_t* const step = io.data() + rows + 2;
+    check(step[4] == 5001 && step[4 + 3] == 5002 && step[8] == 0 && step[rows * 4] == 5001 && step[rows * 4 + 4] == 5002, "a draft goes on where the last row is");
+}
+
 void inputs() {
     const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
     const WindowInputs in = window_inputs(s, 4, {7, 8}, 5000, {5000, 5001});
@@ -223,6 +252,7 @@ int main() {
     settings();
     memory();
     window();
+    drafts();
     inputs();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
