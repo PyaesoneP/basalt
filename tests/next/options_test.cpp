@@ -1,0 +1,67 @@
+// The option table: values, ranges, a model's own options, and the ids a start takes from its pack's vocabulary.
+#include "next/calc/options.hpp"
+#include "next/calc/vocabulary.hpp"
+
+#include <cstdio>
+
+using namespace basalt;
+using namespace basalt::next;
+
+static int g_failed = 0;
+#define CHECK(x) do { if (!(x)) { std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); ++g_failed; } } while (0)
+
+static void values() {
+    const Options o = read_options({"--model", "m.basalt", "--max-new", "7", "--serve", "--seed", "18446744073709551615",
+                                    "--resident-budget-gib", "7.5", "--expert-cache", "auto", "--grammar", "on"}, "");
+    CHECK(o.error.empty() && o.model == "m.basalt" && o.max_new == 7 && o.serve && o.seed == UINT64_MAX);
+    CHECK(o.resident_budget_gib == 7.5 && o.expert_cache == -1 && o.grammar == "on");
+    CHECK(o.has("--seed") && !o.has("--max-context") && o.max_context == 8192);
+    CHECK(read_options({"--expert-cache", "600"}, "").expert_cache == 600);
+    CHECK(read_options({"--slots", "4"}, "").batch == 4);
+    CHECK(read_options({"-h"}, "").help);
+}
+
+static void refused() {
+    const auto error = [](std::vector<std::string> args, const char* arch = "") { return read_options(args, arch).error; };
+    CHECK(error({"--max-neww", "3"}) == "unknown argument: --max-neww");
+    CHECK(error({"--max-new"}) == "--max-new needs a value");
+    CHECK(!error({"--max-new", "3x"}).empty() && !error({"--max-new", "-1"}).empty() && !error({"--max-new", "auto"}).empty());
+    CHECK(!error({"--top-p", "0"}).empty() && !error({"--top-p", "nan"}).empty() && error({"--top-p", "1"}).empty());
+    CHECK(!error({"--grammar", "maybe"}).empty() && !error({"--pool-affinity", ""}).empty());
+    CHECK(!error({"--prefill-chunk", "128"}).empty() && error({"--prefill-chunk", "128"}, "mistral5").empty());
+}
+
+static void help() {
+    const std::string text = option_help();
+    for (const Option& row : option_table()) CHECK(*row.help == '\0' || text.find(std::string("  ") + row.name) != std::string::npos);
+}
+
+static void ids() {
+    std::string err;
+    CHECK((read_ids("1,2 3\n4", err) == std::vector<int32_t>{1, 2, 3, 4}) && err.empty());
+    CHECK(read_ids("1,x", err).empty() && !err.empty());
+    CHECK((err.clear(), read_ids(" ", err).empty()) && !err.empty());
+
+    core::Json vocabulary;
+    const std::string text = R"({"</s>": 2, "[INST]": 3, "<|pad:9|>": 10})";
+    CHECK(core::parse_json(text.data(), text.size(), vocabulary, err));
+    ModelTraits m;
+    m.arch = "some", m.eos = {"</s>", "<gone>"}, m.turn = "[INST]", m.image_pad = "<|pad*|>";
+    const TokenIds pack = token_ids(m, vocabulary, {});
+    CHECK(pack.eos == std::vector<int32_t>{2} && pack.turn == 3 && pack.image_pad == 10 && pack.video_pad == -1);
+    const Options given = read_options({"--eos-ids", "5,6", "--turn-token", "8", "--serve"}, "");
+    const TokenIds own = token_ids(m, vocabulary, given);
+    CHECK((own.eos == std::vector<int32_t>{5, 6}) && own.turn == 8 && refusal(given, m, own).empty());
+    CHECK(!refusal(read_options({"--serve"}, ""), m, {}).empty());
+    CHECK(!refusal(read_options({"--batch", "2"}, ""), m, pack).empty());
+    CHECK(!refusal(read_options({"--kv-pool", "off"}, ""), m, pack).empty());
+}
+
+int main() {
+    values();
+    refused();
+    help();
+    ids();
+    if (g_failed == 0) std::printf("options_test: ok\n");
+    return g_failed != 0;
+}

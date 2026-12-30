@@ -44,6 +44,15 @@ foreach(_m IN LISTS BASALT_MODELS)
 endforeach()
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/builtin_models.inc CONTENT "${_basalt_registrations}" @ONLY)
 
+# The same for the layered engine (src/next/act/main.cpp), over the models it runs.
+set(_basalt_registrations "")
+foreach(_m IN LISTS BASALT_MODELS)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/${_m}/next/act/entry.cpp)
+    string(APPEND _basalt_registrations "BASALT_BUILT_MODEL(${_m})\n")
+  endif()
+endforeach()
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/next_models.inc CONTENT "${_basalt_registrations}" @ONLY)
+
 # The registry names the models in its error for a pack whose model this build left out.
 string(REPLACE ";" "," _basalt_known "${BASALT_BUILTIN_MODELS}")
 string(REPLACE ";" "," _basalt_built "${BASALT_MODELS}")

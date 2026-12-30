@@ -9,3 +9,4 @@ basalt_test(expert_split_test cpu SOURCES tests/next/expert_split_test.cpp LIBS 
 basalt_test(program_test cpu SOURCES tests/next/program_test.cpp LIBS next_calc warnings)
 # the VRAM tier's changes against a plain model of slots
 basalt_test(vram_tier_test cpu SOURCES tests/next/vram_tier_test.cpp LIBS next_calc warnings)
+basalt_test(options_test cpu SOURCES tests/next/options_test.cpp LIBS next_calc core warnings)

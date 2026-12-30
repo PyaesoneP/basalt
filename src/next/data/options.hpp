@@ -1,0 +1,51 @@
+// src/next/data/options.hpp - what a start was asked for.
+#pragma once
+
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace basalt::next {
+
+struct Options {
+    std::string model, tokens, tokens_file;
+    int64_t max_new = 16, max_context = 8192;
+    std::string gpu;
+    bool help = false, gpu_plan = false, serve = false, stop_eos = false, greedy = false;
+    std::string eos_ids;
+    uint64_t seed = 0;
+    int64_t top_k = 20;
+    double top_p = 0.95, temperature = 1;
+
+    // the card and the RAM
+    std::string kv;
+    int64_t kv_resident = 0, vram_reserve_mib = 700, ram_reserve_mib = 2048;
+    int64_t expert_cache = 0;           ///< -1 and 0: what fits
+    std::string expert_profile, expert_profile_save;
+    double resident_budget_gib = 0, direct_cache_gib = 0;
+    int64_t pool_workers = 0;
+    std::string pool_affinity = "auto";
+
+    // prompts and windows
+    int64_t spec = 0, suffix_draft = 3;
+    int64_t prefill_chunk = -1, prefill_layer_major = 32768;
+
+    // serving
+    int64_t batch = 0;
+    std::string kv_pool = "on", grammar = "off", more_samplers = "off";
+    bool vision = false, vision_external = false;
+    int64_t image_pad_id = -1, turn_token = -1, tail_role_token = -1;
+    int64_t prompt_cache = 6, prompt_cache_root = 2048, checkpoint_pool_mib = 4096;
+    int64_t conversation_cache_mib = 0, conversation_cache_slots = 4, conversation_cache_min_free_mib = 2560,
+            conversation_cache_min_tokens = 0, conversation_cache_disk_mib = 0;
+    std::string conversation_cache_dir;
+    std::string ppl_base, ppl_out;
+
+    std::set<std::string> given;   ///< the options on the command line
+
+    std::string error;             ///< why the command line is no start
+    bool has(const char* name) const { return given.count(name) != 0; }
+};
+
+}  // namespace basalt::next

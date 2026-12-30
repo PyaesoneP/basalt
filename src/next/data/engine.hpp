@@ -1,0 +1,47 @@
+// src/next/data/engine.hpp - what a model's engine is asked for and what it answers.
+#pragma once
+
+#include "basalt/kernels/sampler.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::next {
+
+/// What the shared code has to know of a started model.
+struct EngineFacts {
+    int64_t context = 0;       ///< positions a conversation can have
+    int vocab = 0, width = 0;  ///< width: floats of a token's embedding row (a picture's rows have the same)
+    int max_window = 1;        ///< rows of a window: the last token and its drafts
+    size_t state_bytes = 0;    ///< the running state a checkpoint holds
+    std::string kv;            ///< the format of the attention rows
+};
+
+/// How a window's rows are drawn. `how.counter`: the draw index of its first row; `history`: the tokens the penalties count,
+/// how.penalty_last_n a row.
+struct Drawing {
+    kernels::SamplerParams how;
+    const int32_t* history = nullptr;
+};
+
+struct Drafts {
+    std::vector<int32_t> tokens;
+    std::vector<float> chance;   ///< the drafter's own for each
+};
+
+/// Rows [pos, pos + rows) of a prompt whose streams come from RAM in place of their tokens' embeddings (a picture's).
+struct Overlay {
+    int64_t pos = 0;
+    int rows = 0;
+    const float* from = nullptr;
+};
+
+/// The rows a read passes on the way whose running state is kept: positions inside it, each with state_bytes of RAM.
+struct Stops {
+    std::vector<int64_t> at;
+    std::vector<uint8_t*> to;
+};
+
+}  // namespace basalt::next

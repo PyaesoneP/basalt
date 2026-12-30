@@ -1,0 +1,27 @@
+// src/next/data/traits.hpp - how a model's text is written: its control tokens by name, its calls and its thinking.
+#pragma once
+
+#include "basalt/program/grammar/reply_form.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace basalt::next {
+
+/// The names are texts of the pack's vocabulary; one `*` in a name stands for any text.
+struct ModelTraits {
+    std::string arch;                  ///< the pack's general.architecture
+    std::vector<std::string> eos;
+    std::string turn, reply_role;      ///< what opens a chat turn, and the role after it that opens the model's reply
+    std::string image_pad, video_pad;  ///< what stands for a picture's rows, for a video group's
+    int max_slots = 1;                 ///< requests that decode together at most
+    program::grammar::ToolForm tool_form;
+    program::grammar::ReplyForm reply_form;
+    std::string pretokenizer;          ///< its name in the pack's tokenizer.json
+    void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;   ///< the text into the pieces BPE merges
+    bool whole_pieces = false;         ///< a piece that is a vocabulary entry is that token
+};
+
+}  // namespace basalt::next
