@@ -78,6 +78,12 @@ struct HcFusedArgs {
     const uint16_t* s_inject = nullptr; ///< f16 [hc][hc * n_embd / 32]
 };
 
+/// The same read in three kernels, for any width: neither the router, xq nor the prefetches are its to do, and the 8-bit
+/// copies are named in `a` (q_* and s_*). A token's outputs do not depend on T.
+void hc8_read(const HcFusedArgs& a, int n_embd, int hc, int hc_lr, void* stream);
+/// The width, the rank of the reads' matrices and the experts that hc_fused_read is built for.
+constexpr bool hc_fused_covers(int n_embd, int hc_lr, int n_expert, int k) { return n_embd == 2560 && hc_lr == 320 && n_expert == 512 && k == 10; }
+
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and
 /// column).
 bool hc8_enabled();

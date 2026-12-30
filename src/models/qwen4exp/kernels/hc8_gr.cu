@@ -240,6 +240,17 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
 }
 __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up(p, blockIdx.x); }
 
+void launch(const Hc8Gr& p, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    hc8_norm_kernel<<<dim3((unsigned) p.hc, (unsigned) p.T), 256, 0, st>>>(p);
+    hc8_down_kernel<<<(unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
+    hc8_up_kernel<<<(unsigned) ((p.n + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 }  // namespace
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
@@ -280,16 +291,35 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
     p.apply = a[0].apply; p.eps = a[0].eps;
-    cudaStream_t st = (cudaStream_t) stream;
-    hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), 256, 0, st>>>(p);
-    hc8_down_kernel<<<(unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
-    hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
+    launch(p, stream);
+    return true;
+}
+
+void hc8_read(const HcFusedArgs& a, int n_embd, int hc, int hc_lr, void* stream) {
+    const bool inj = a.q_inject != nullptr;
+    if (a.T < 1 || a.T > MT || hc < 1 || hc > MAX_HC || hc_lr > MAX_LR || n_embd % G8 != 0 || hc_lr % G8 != 0 || !a.R || !a.R_out ||
+        !a.w_norm || !a.q_down || !a.s_down || !a.q_up || !a.s_up || !a.lo || !a.rs || !a.mixed ||
+        (inj && (!a.s_inject || !a.inject_out)) || (a.apply && (!a.bo_prev || !a.inj_prev))) {
+        basalt::log::error("basalt", "hc8_read: invalid arguments (%d tokens, n_embd %d, hc %d, lr %d)", a.T, n_embd, hc, hc_lr);
         std::exit(1);
     }
-    return true;
+    const auto scales = [](int cols) { return (cols / G8 + 7) & ~7; };
+    const auto row = [](auto* rows, int64_t at) { return rows == nullptr ? nullptr : rows + at; };
+    const int D = n_embd * hc;
+    Hc8Gr p{};
+    for (int t = 0; t < a.T; ++t) {
+        p.R[t] = row(a.R, (int64_t) t * D); p.R_out[t] = row(a.R_out, (int64_t) t * D);
+        p.bo[t] = row(a.bo_prev, (int64_t) t * n_embd); p.inj_prev[t] = row(a.inj_prev, (int64_t) t * hc);
+        p.lo[t] = row(a.lo, (int64_t) t * hc_lr); p.rs[t] = row(a.rs, (int64_t) t * hc);
+        p.inj_out[t] = row(a.inject_out, (int64_t) t * hc); p.mixed[t] = row(a.mixed, (int64_t) t * n_embd);
+    }
+    p.w_norm = a.w_norm;
+    p.qd = a.q_down; p.sd = a.s_down; p.sd_row = scales(D);
+    p.qu = a.q_up; p.su = a.s_up; p.su_row = scales(hc_lr);
+    p.qi = a.q_inject; p.si = a.s_inject; p.si_row = scales(D);
+    p.T = a.T; p.n = n_embd; p.hc = hc; p.lr = hc_lr; p.ninj = inj ? hc : 0;
+    p.apply = a.apply; p.eps = a.eps;
+    launch(p, stream);
 }
 
 }  // namespace basalt::kernels
