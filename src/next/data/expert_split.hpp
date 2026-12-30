@@ -40,4 +40,18 @@ struct LayerSplit {
     int n_staged = 0;
 };
 
+/// The CPU pool's work for a layer: the distinct experts it reads, in routing order, and its jobs, each up to kJobRows rows
+/// of one expert.
+constexpr int kJobRows = 8;
+struct PoolJobs {
+    struct Job {
+        int expert = 0;              ///< into `experts`
+        int rows = 0;
+        int16_t pair[kJobRows];      ///< the pairs it computes: pair p is row p / k of the layer's inputs
+    };
+    int n_experts = 0, n_jobs = 0, pairs = 0;
+    int32_t experts[kMaxPairs];
+    Job jobs[kMaxPairs];
+};
+
 }  // namespace basalt::next

@@ -7,3 +7,5 @@ set_property(TEST layers APPEND PROPERTY LABELS cpu)
 basalt_test(expert_split_test cpu SOURCES tests/next/expert_split_test.cpp LIBS next_calc warnings)
 # a program's steps and arguments, and a layout measured and handed out
 basalt_test(program_test cpu SOURCES tests/next/program_test.cpp LIBS next_calc warnings)
+# the VRAM tier's changes against a plain model of slots
+basalt_test(vram_tier_test cpu SOURCES tests/next/vram_tier_test.cpp LIBS next_calc warnings)

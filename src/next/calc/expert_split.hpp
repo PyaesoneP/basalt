@@ -43,6 +43,9 @@ BASALT_BOTH inline bool can_stage(const Routing& r, const Residency& at, int i) 
 /// order are, since the pool starts on the first.
 LayerSplit split_experts(const Routing& r, const Residency& at, const int32_t* share);
 
+/// The pool's part of the split.
+PoolJobs pool_jobs(const Routing& r, const LayerSplit& split);
+
 /// share[m] for m = 0..max_misses: the count that makes the slower of pool and copy finish soonest, at most `slots`.
 /// A tie keeps the smaller count.
 std::vector<int32_t> stage_share(const StageRates& rates, int64_t blob_bytes, int max_misses, int slots);

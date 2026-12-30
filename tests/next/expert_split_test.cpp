@@ -17,6 +17,29 @@ void check(bool ok, const char* what) {
     if (!ok && ++failures <= 20) std::printf("FAIL %s\n", what);
 }
 
+/// The pool computes every pair of its tier once, an expert's rows in routing order, a job full before the next one.
+void check_jobs(const Routing& r, const LayerSplit& split) {
+    const PoolJobs p = pool_jobs(r, split);
+    std::vector<int> times((size_t) (r.rows * r.k), 0), last((size_t) std::max(p.n_experts, 1), -1);
+    std::vector<bool> open((size_t) std::max(p.n_experts, 1), true);
+    int pairs = 0;
+    for (int j = 0; j < p.n_jobs; ++j) {
+        const PoolJobs::Job& job = p.jobs[j];
+        check(job.rows >= 1 && job.rows <= kJobRows && open[(size_t) job.expert], "a job's rows");
+        open[(size_t) job.expert] = job.rows == kJobRows;
+        for (int i = 0; i < job.rows; ++i, ++pairs) {
+            check(r.ids[job.pair[i]] == p.experts[job.expert] && job.pair[i] > last[(size_t) job.expert], "a job's pairs");
+            last[(size_t) job.expert] = job.pair[i];
+            ++times[(size_t) job.pair[i]];
+        }
+    }
+    check(pairs == p.pairs, "the count of pairs");
+    for (int i = 0; i < r.rows * r.k; ++i) {
+        const bool wants = split.tier[i] == Tier::Cpu && r.ids[i] >= 0 && r.ids[i] < r.n_expert;
+        check(times[(size_t) i] == (wants ? 1 : 0), "each of the pool's pairs once");
+    }
+}
+
 /// The rule in words: distinct misses in routing order; of those the card can copy and that no row names twice where they
 /// first appear, the last share[misses] are staged.
 LayerSplit plain(const Routing& r, const Residency& at, const std::vector<int32_t>& share) {
@@ -63,6 +86,7 @@ void random_routings() {
                 check(a.n_staged == b.n_staged, "the staged count");
                 check(std::equal(a.staged, a.staged + a.n_staged, b.staged), "the staged experts and their slots");
                 check(std::equal(a.tier, a.tier + rows * k, b.tier), "the tiers");
+                check_jobs(r, a);
             }
 }
 

@@ -26,6 +26,26 @@ LayerSplit split_experts(const Routing& r, const Residency& at, const int32_t* s
     return s;
 }
 
+PoolJobs pool_jobs(const Routing& r, const LayerSplit& split) {
+    PoolJobs p;
+    int open[kMaxPairs];   // [into experts] its job with room
+    for (int i = 0; i < r.rows * r.k; ++i) {
+        const int32_t e = r.ids[i];
+        if (split.tier[i] != Tier::Cpu || e < 0 || e >= r.n_expert) continue;
+        const int at = (int) (std::find(p.experts, p.experts + p.n_experts, e) - p.experts);
+        const bool first = at == p.n_experts;
+        if (first) p.experts[p.n_experts++] = e;
+        if (first || p.jobs[open[at]].rows == kJobRows) {
+            open[at] = p.n_jobs++;
+            p.jobs[open[at]].expert = at;
+        }
+        PoolJobs::Job& job = p.jobs[open[at]];
+        job.pair[job.rows++] = (int16_t) i;
+        ++p.pairs;
+    }
+    return p;
+}
+
 std::vector<int32_t> stage_share(const StageRates& rates, int64_t blob_bytes, int max_misses, int slots) {
     std::vector<int32_t> share((size_t) max_misses + 1, 0);
     const double pool_us = (double) blob_bytes / rates.pool_bytes_us, link_us = (double) blob_bytes / rates.link_bytes_us;
