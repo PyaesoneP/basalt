@@ -92,7 +92,9 @@ void sizes() {
     check(read_sizes(s, set, 300, 4ull << 30).chunks == 1 && read_sizes(s, set, 300, 4ull << 30).rows == 512, "a short prompt is one chunk of its own size");
     check(read_sizes(s, set, 60000, 4ull << 30).chunks > 1, "a long one is several");
     check(read_sizes(s, given(0), 5000, 4ull << 30).rows == 0, "--prefill-chunk 0: none");
-    check(read_sizes(s, given(1000), 5000, 4ull << 30).rows == 1000 && read_sizes(s, given(1000), 5000, 4ull << 30).chunks == 5, "--prefill-chunk N: chunks of N");
+    const ReadSizes cut = read_sizes(s, given(1000), 5000, 4ull << 30), even = read_sizes(s, given(1792), 8999, 4ull << 30);
+    check(cut.rows == 1024 && cut.chunks == 5, "--prefill-chunk N: chunks of N, in whole blocks");
+    check(even.rows == 1536 && even.chunks == 6, "and even ones, so that the last is no sliver");
     check(read_sizes(s, given(-1, 0), 60000, 4ull << 30).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
 }
 

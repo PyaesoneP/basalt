@@ -10,7 +10,7 @@ namespace basalt::qwen4exp {
 
 namespace {
 
-constexpr int kGrid = 256;
+constexpr int kGrid = 256;          // whole blocks of the recurrence, so that no cut between chunks changes a row
 constexpr int kPassing = 96;       // experts in the ring while one chunk reads them in turn
 constexpr int kLentPercent = 85;   // of the tier: what is lent has to be read back
 
@@ -37,16 +37,16 @@ ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tie
     const auto one_chunk = [&](int64_t rows) { return ReadSizes{(int) rows, 1, rows, passing, buffers(s, set, rows, rows, false)}; };
     if (set.read_rows == 0 || room <= passing) return {};
 
-    const int64_t most = set.read_rows > 0 ? set.read_rows : kMostReadRows, least = std::min<int64_t>(most, kGrid);
-    const int64_t alone = std::min(rows_within(s, set, room - passing, 0, rounded(most)), most);
-    if (alone < least) return {};
-    if (n <= alone) return one_chunk(set.read_rows > 0 ? most : rounded(n));
+    const int64_t most = set.read_rows > 0 ? rounded(set.read_rows) : kMostReadRows;
+    const int64_t alone = rows_within(s, set, room - passing, 0, most);
+    if (alone == 0) return {};
+    if (n <= alone) return one_chunk(rounded(n));
 
     const int64_t together = std::min(n, set.read_group);
-    const int64_t shared = room > layer && together > 0 ? std::min(rows_within(s, set, room - layer, together, rounded(most)), most) : 0;
-    if (shared < least || together <= alone) return one_chunk(set.read_rows > 0 ? most : std::min(alone, rounded(n)));
+    const int64_t shared = room > layer && together > 0 ? rows_within(s, set, room - layer, together, most) : 0;
+    if (shared == 0 || together <= alone) return one_chunk(alone);
     const int64_t chunks = (together + shared - 1) / shared;
-    const int64_t rows = set.read_rows > 0 ? shared : std::min(shared, rounded((together + chunks - 1) / chunks));
+    const int64_t rows = std::min(shared, rounded((together + chunks - 1) / chunks));   // (even, so that the last is no sliver)
     const int64_t group = std::max(rows, together);
     return {(int) rows, (int) chunks, group, layer, buffers(s, set, rows, group, true)};
 }

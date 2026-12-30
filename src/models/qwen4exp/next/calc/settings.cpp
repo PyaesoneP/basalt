@@ -25,7 +25,7 @@ std::vector<next::Option> own_options() {
     return {
         {"--kv", &O::kv, "fp16|int8", "how the attention rows are kept (default fp16)"},
         {"--mtp-window", &O::mtp_window, "N", "the positions before its own a draft attends to (default 32768, 0 = all)", 0, 1ull << 40},
-        {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk (default -1: chosen; 0: prompts read in windows)", -1, 32768},
+        {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk at most (default -1: chosen; 0: prompts read in windows)", -1, 32768},
         {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
                                                                 "experts are read once a group (default 32768, 0 = a chunk at a time)"},
         {"--short-read", &O::short_read, "N", "read up to N rows in windows (default 64)"},
