@@ -527,3 +527,7 @@ basalt_test(ple_q5_1_parity cpu
             SOURCES tests/kernels/ple_q5_1_parity.cpp
             LIBS model_qwen4exp_kernels kernels core ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories})
+
+# the layered engine's calculations on a small pack
+basalt_test(qwen4exp_calc_test cpu SOURCES tests/models/qwen4exp/next/calc_test.cpp INCLUDES tests/models/qwen4exp/next
+            LIBS qwen4exp_calc)
