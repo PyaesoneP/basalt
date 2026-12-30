@@ -148,9 +148,9 @@ const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, con
     if (rows < 1 || rows > kRows) throw Failure("mistral5: a window of " + std::to_string(rows) + " rows");
     if (pos + rows > set_.context) throw Failure("mistral5: the window runs past the context", true);
     fit(pos, false);
-    draws_.prepare(rows, d);
+    draws_.prepare(work_.state.logits, rows, d);
     forward(tokens, rows, pos, rows, {});
-    const int32_t* const picks = draws_.draw(work_.state.logits);
+    const int32_t* const picks = draws_.draw();
     card_.finish(kMain);
     experts_->check();
     return picks;

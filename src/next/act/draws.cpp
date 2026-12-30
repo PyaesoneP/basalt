@@ -8,6 +8,14 @@
 namespace basalt::next {
 namespace bk = kernels;
 
+namespace {
+/// What the sampler chooses its kernels and their scratch by: all but the seed, the place in the text and the addresses.
+std::vector<double> kind_of(int rows, const bk::SamplerParams& h) {
+    return {(double) rows, (double) h.top_k, h.top_p, h.min_p, h.temperature, h.tfs_z, h.typical_p, h.top_a, h.xtc_prob, h.dyna_low, h.dyna_high,
+            h.smooth_factor, (double) h.penalty_last_n, h.logit_bias != nullptr ? 1.0 : 0.0, h.greedy ? 1.0 : 0.0};
+}
+}  // namespace
+
 Draws::Draws(Device& card, int vocab, int rows) : card_(card), vocab_(vocab), most_(rows) {
     const auto lay = [&](Cursor& c) {
         bias_ = take<float>(c, vocab), other_bias_ = take<float>(c, vocab);
@@ -30,8 +38,8 @@ void Draws::set_bias(const float* bias) {
     if (biased_) card_.upload(bias_, bias, (size_t) vocab_ * 4);
 }
 
-void Draws::prepare(int rows, const Drawing& d) {
-    asked_rows_ = rows, how_ = d.how;
+void Draws::prepare(const float* logits, int rows, const Drawing& d) {
+    asked_logits_ = logits, asked_rows_ = rows, how_ = d.how;
     how_.logit_bias = biased_ ? bias_ : nullptr;
     if (d.history == nullptr) how_.penalty_last_n = 0;
     const int past = how_.penalty_last_n;
@@ -41,15 +49,22 @@ void Draws::prepare(int rows, const Drawing& d) {
         history_ = Region::on_card(most, "out of device memory for the sampling history");
     }
     if (past > 0) card_.upload(history_.as(), d.history, (size_t) rows * (size_t) past * 4);
+    if (!seen_.insert(kind_of(rows, how_)).second) return;
+    launch(logits, rows);
+    card_.finish(0);
 }
 
-const int32_t* Draws::draw(const float* logits) {
-    logits_ = logits, rows_ = asked_rows_;
+const int32_t* Draws::draw() {
+    logits_ = asked_logits_, rows_ = asked_rows_;
+    launch(logits_, rows_);
+    return picks_;
+}
+
+void Draws::launch(const float* logits, int rows) {
     const int past = how_.penalty_last_n;
     Program p;
-    on(p).launch<&bk::sample_tokens>(logits, rows_, vocab_, past > 0 ? history_.as<int32_t>() : nullptr, past, how_, picks_);
+    on(p).launch<&bk::sample_tokens>(logits, rows, vocab_, past > 0 ? history_.as<int32_t>() : nullptr, past, how_, picks_);
     card_.run(p);
-    return picks_;
 }
 
 const float* Draws::row(int first, int n) const {
