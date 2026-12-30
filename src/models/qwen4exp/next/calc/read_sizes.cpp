@@ -37,7 +37,8 @@ uint64_t least_tier(const Spec& s, const Settings& set) {
     return (ring(s, kPassing) + buffers(s, set, kGrid, kGrid, false)) / next::kLentPercent * 100 + 100;
 }
 
-ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier, bool in_ram) {
+ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier, uint64_t on_drive) {
+    const bool each_reads = on_drive <= kDriveAChunk;
     const uint64_t room = tier / 100 * next::kLentPercent, passing = ring(s, kPassing);
     const uint64_t layer = ring(s, s.experts + 1);   // (a blob's room is lost where the ring turns)
     const auto rounded = [](int64_t rows) { return (int64_t) next::round_up((uint64_t) rows, kGrid); };
@@ -48,10 +49,10 @@ ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tie
         const int64_t chunks = (rows + chunk - 1) / chunk;
         return std::min(chunk, rounded((rows + chunks - 1) / chunks));
     };
-    const int64_t most = rounded(set.read_rows > 0 ? set.read_rows : in_ram ? std::min<int64_t>(set.read_most, kRowsFromRam) : set.read_most);
+    const int64_t most = rounded(set.read_rows > 0 ? set.read_rows : each_reads ? std::min<int64_t>(set.read_most, kRowsAtOnce) : set.read_most);
     const int64_t alone = rows_within(s, set, room - passing, 0, most);
     if (alone == 0) return {};
-    if (n <= alone || in_ram) return one_chunk(evenly(n, alone));
+    if (n <= alone || each_reads) return one_chunk(evenly(n, alone));
 
     const int64_t together = std::min(n, set.read_group);
     const int64_t shared = room > layer && together > 0 ? rows_within(s, set, room - layer, together, most) : 0;

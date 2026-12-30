@@ -304,15 +304,16 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     return true;
 }
 
-bool ExpertTiers::ram_has_the_rest() const {
-    if (!src_.ram().complement_ready()) return false;
+uint64_t ExpertTiers::on_drive_alone() const {
+    const bool ram = src_.ram().complement_ready();
     const int64_t lent = first_lent(tier_);
+    uint64_t bytes = 0;
     for (int layer = 0; layer < tier_.live; ++layer)
         for (int e = 0; e < tier_.experts; ++e) {
             const int32_t slot = tier_.slot_of[index_of(tier_, {layer, e})];
-            if ((slot < 0 || slot >= lent) && !src_.ram().has_resident(layer, e)) return false;
+            if ((slot < 0 || slot >= lent) && !(ram && src_.ram().has_resident(layer, e))) bytes += m_.layer_bytes[(size_t) layer];
         }
-    return true;
+    return bytes;
 }
 
 ExpertMemory ExpertTiers::memory() const {

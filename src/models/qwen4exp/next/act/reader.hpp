@@ -26,7 +26,7 @@ public:
     ~Reader();
 
     /// How a read of `n` rows would go now.
-    ReadSizes sizes(int64_t n) const { return read_sizes(model_.spec(), model_.settings(), n, experts_.tiers().slot_bytes(), experts_.tiers().ram_has_the_rest()); }
+    ReadSizes sizes(int64_t n) const { return read_sizes(model_.spec(), model_.settings(), n, experts_.tiers().slot_bytes(), experts_.tiers().on_drive_alone()); }
 
     struct Job {
         const int32_t* tokens = nullptr;
