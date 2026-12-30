@@ -63,6 +63,7 @@ struct ExpertCounts {
     double fault_ms = 0;                                     ///< that had some, their pairs and time
     double file_mb = 0;
     int64_t file_blobs = 0, ram_blobs = 0;
+    int64_t swapped = 0;                ///< experts that took another's slot
 };
 
 }  // namespace basalt::next

@@ -62,6 +62,7 @@ private:
     next::WaitingRows waiting_;
     NgramSlices slices_;
     std::vector<int64_t> entry_of_;     // [layer][expert] its entry in the stream, or -1
+    std::vector<uint32_t> routed_;      // [layer][expert] the read's rows that go to it
     std::vector<int64_t> layer_end_;    // [layer] the entry after its last
     bool normed_ = false;               // the last program left the next read's norm
 };

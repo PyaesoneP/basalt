@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/rope_scaling.hpp"
 #include "models/qwen4exp/next/data/spec.hpp"
+#include "next/data/vram_tier.hpp"
 
 #include <string>
 
@@ -31,6 +32,9 @@ struct Flags {
     int64_t reserve_mib = 0;           ///< --vram-reserve-mib
     bool read_ahead = false;           ///< --read-ahead gpu
     uint64_t direct_cache = 0;         ///< --direct-cache-gib, in bytes
+    int adapt_every = 0;               ///< --adapt-every
+    int adapt_swaps = 0;               ///< --adapt-swaps
+    float adapt_decay = 0;             ///< --adapt-decay
     int64_t prefill_chunk = -1;        ///< --prefill-chunk
     int64_t prefill_layer_major = 0;   ///< --prefill-layer-major
     int64_t short_read = 0;            ///< --short-read
@@ -49,6 +53,7 @@ struct Settings {
     uint64_t ram_budget = 0;     ///< the RAM copy of experts
     bool ram_fits = false;       ///< it takes what fits instead
     uint64_t reserve = 0;        ///< left free on the card
+    next::Following follow;      ///< the VRAM tier what windows route
     bool read_ahead = false;     ///< the experts later layers will likely want are read from the drive ahead of them
     int read_rows = -1;          ///< a prompt chunk's (-1: chosen for each prompt, 0: prompts are read in windows)
     int64_t read_group = 0;      ///< rows read together layer by layer at most

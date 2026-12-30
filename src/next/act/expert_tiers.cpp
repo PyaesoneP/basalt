@@ -24,7 +24,8 @@ double gib(uint64_t bytes) { return (double) bytes / (double) kGiB; }
 ExpertTiers::ExpertTiers(Device& card, core::FileExpertSource& src, BlobCopier& copier, TierModel model, const TierTables& tables, Ranked ranking)
     : card_(card), src_(src), copier_(copier), m_(std::move(model)), t_(tables), ranking_(std::move(ranking)),
       tier_(open_tier(m_.layers, m_.experts, m_.live, even_slots(0, 0), {}).tier), granule_(core::vmm::granularity()),
-      heat_(tier_.slot_of.size(), 0.0), recent_(tier_.slot_of.size(), 0.f) {
+      heat_(tier_.slot_of.size(), 0.0), recent_(tier_.slot_of.size(), 0.f),
+      places_in_ranking_(places_in(ranking_, m_.layers, m_.experts)) {
     publish();
 }
 
@@ -53,8 +54,10 @@ void ExpertTiers::publish_ram() {
 }
 
 void ExpertTiers::settle() {
-    publish_ram();
+    const bool came = !coming_.empty();
     land();
+    if (follows() && !came) swap_on();   // (a window sees what a round brought before the next one counts)
+    publish_ram();
 }
 
 // ---- what is in the slots
@@ -67,6 +70,57 @@ void ExpertTiers::land() {
     card_.reach(m_.filled);
     tier_ = landed(std::move(tier_));
     publish();
+    for (const Swap& s : coming_) (void) src_.ram().spare_release(s.in.layer, s.in.expert);
+    coming_.clear();
+}
+
+/// No copy is on its way, and none is about to be.
+void ExpertTiers::stand_still() {
+    land();
+    if (leaving_.empty()) return;
+    card_.reach(m_.filled);
+    for (const Leaves& l : leaving_)
+        if (l.to_ram) src_.ram().spare_return(l.swap.out.layer, l.place);
+    leaving_.clear();
+}
+
+// ---- swaps
+
+/// A round goes a step a window, so that where an expert is depends on the windows alone: the experts that go are copied
+/// out while windows still read them; those that come are copied into their slots; windows read these there.
+void ExpertTiers::swap_on() {
+    if (!leaving_.empty()) {
+        card_.reach(m_.filled);
+        for (const Leaves& l : leaving_) {
+            if (l.to_ram && !src_.ram().spare_land(l.swap.out.layer, l.swap.out.expert, l.place)) throw Failure("an expert that left the card has no place in RAM");
+            coming_.push_back(l.swap);
+        }
+        leaving_.clear();
+        TierChange c = next::swap(std::move(tier_), coming_);
+        tier_ = std::move(c.tier);
+        publish();
+        swapped_ += (int64_t) coming_.size();
+        return fill_beside(std::move(c.fill));
+    }
+    if (++windows_ % following_.every != 0) return;
+    const SwapRound round = choose_swaps(tier_, m_.layer_bytes, recent_, places_in_ranking_, following_.most, more_swaps_);
+    more_swaps_ = round.more;
+    for (float& r : recent_) r *= following_.keep;
+    if (round.swaps.empty()) return;
+    Program p;
+    for (const Swap& s : round.swaps) {
+        Leaves l{s};
+        const core::ResidentCopy& ram = src_.ram();
+        l.to_ram = ram.complement_ready() && ram.has_resident(s.in.layer, s.in.expert) && !ram.has_resident(s.out.layer, s.out.expert);
+        if (l.to_ram) {
+            uint8_t* const place = src_.ram().spare_take(s.out.layer, l.place);
+            if (place == nullptr) continue;   // a later round's
+            on(p, m_.fills).copy(place, base() + tier_.at[(size_t) s.out.slot], m_.layer_bytes[(size_t) s.out.layer], Way::CardToHost);
+        }
+        leaving_.push_back(l);
+    }
+    on(p, m_.fills).signal(m_.filled);
+    card_.run(p);
 }
 
 // ---- copies into slots
@@ -99,7 +153,7 @@ void ExpertTiers::change(TierChange c) {
 }
 
 void ExpertTiers::admit(const std::vector<int32_t>& routed, int most) {
-    if (tier_.slots == 0) return;
+    if (tier_.slots == 0 || filler_.joinable()) return;
     TierChange c = next::admit(std::move(tier_), routed, most);
     tier_ = std::move(c.tier);
     if (!c.fill.empty()) fill_beside(std::move(c.fill));
@@ -124,7 +178,7 @@ void ExpertTiers::count(const std::vector<int32_t>& routed) {
 
 std::vector<unsigned long long> ExpertTiers::lend(int n) {
     if (tier_.slots < n) throw Failure("the VRAM tier holds less than a layer of experts", true);
-    land();
+    stand_still();
     tier_ = next::lend(std::move(tier_), n);
     publish();
     std::vector<unsigned long long> at;
@@ -198,7 +252,7 @@ void ExpertTiers::resize(uint64_t room) {
     if (!slots_.valid()) return;
     int64_t slots = slots_within(tier_.at, usable(room));
     if (slots == tier_.slots) return;
-    land();
+    stand_still();
     const auto pages = [&](int64_t n) { return n == 0 ? 0 : (int64_t) (round_up(tier_.at[(size_t) n] + m_.read_past, granule_) / granule_); };
     std::string err;
     if (slots < tier_.slots) {
@@ -230,6 +284,7 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     const Clock::time_point t0 = Clock::now();
     std::string err;
     core::ResidentCopy& ram = src_.ram();
+    if (follows()) ram.set_spares(following_.most * kMoreSwaps);
     if (!ram.pin_cache_complement({tier_.slots, tier_.slot_of, true}, err, true, -1, headroom, budget, &ranking_)) {
         basalt::log::warn(m_.tag, "no RAM expert tier (%s): the rest are read from the pack", err.c_str());
         return false;
@@ -248,6 +303,7 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
 
 void ExpertTiers::rerank_ram() {
     if (!src_.ram().complement_ready() || !src_.app_cache_on()) return;
+    stand_still();
     const Clock::time_point t0 = Clock::now();
     const std::vector<core::detail::RerankMove> moves = core::detail::choose_rerank_moves(
         recent_, m_.layers, m_.experts, [&](int64_t l, int64_t e) { return src_.ram().has_resident(l, e); },
@@ -259,7 +315,8 @@ void ExpertTiers::rerank_ram() {
         const uint64_t bytes = src_.rerank_swap(m.layer, m.in, m.out);
         moved += bytes, n += bytes > 0;
     }
-    for (float& r : recent_) r *= 0.5f;
+    if (!follows())
+        for (float& r : recent_) r *= 0.5f;
     if (n > 0) basalt::log::info(m_.tag, "RAM tier: %d experts moved in from the application cache (%.2f GiB, %.0f ms)", n, gib(moved), ms_since(t0));
 }
 

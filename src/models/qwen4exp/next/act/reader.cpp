@@ -75,6 +75,7 @@ void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const
         bk::row_blas_work(blas_, b_.blas.work, b_.blas.work_bytes);
         b_.blas = blas_;
         entry_of_.assign(s_.layers.size() * (size_t) s_.experts, -1), layer_end_.assign(s_.layers.size(), 0);
+        routed_.assign(entry_of_.size(), 0);
         for (size_t i = 0; i < groups.size(); ++i) {
             const next::ReadGroup& g = groups[i];
             const bool whole = g.rows >= kWholeLayers;
@@ -93,6 +94,7 @@ void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const
         if (!failed) failed = std::current_exception();
     }
     if (failed) std::rethrow_exception(failed);
+    if (experts_.tiers().follows()) experts_.tiers().count_prompt(routed_, job.rows);
     const next::BlobCopier::Totals now = experts_.copier().totals();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt qwen4exp", "prompt: %lld rows in %.2f s (%.0f rows/s), %d a chunk, %d chunks a group; %.1f GiB of experts into the card, "
@@ -192,6 +194,7 @@ void Reader::run_experts(const Pass& g, int layer, const ChunkAt& at, bool last)
     const std::vector<ExpertRows> list = rows_by_expert(io_.ids, at.rows, s_.used, s_.experts, io_.pair_at, io_.row_of);
     if (list.empty()) throw Failure("qwen4exp: a chunk's routing names no expert");
     card_.run(order_program(s_, b_, io_, at.rows));
+    for (const ExpertRows& e : list) routed_[(size_t) layer * (size_t) s_.experts + (size_t) e.expert] += (uint32_t) e.count;
     if (!g.whole) {
         std::vector<int> routed;
         for (const ExpertRows& e : list) routed.push_back(e.expert);

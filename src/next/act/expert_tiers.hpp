@@ -2,7 +2,7 @@
 //
 // The tables on the card and their host copies are the same between windows, and change only there.
 //
-// Threads: one that copies the experts a window admitted into free slots; settle() joins it. Everything else runs on the
+// Threads: one that copies experts into slots beside the windows, those a window admitted or a swap brings; settle() joins it. Everything else runs on the
 // thread that drives the card.
 #pragma once
 
@@ -10,6 +10,7 @@
 #include "basalt/core/kv_arena.hpp"
 #include "next/act/blob_copier.hpp"
 #include "next/act/device.hpp"
+#include "next/calc/swaps.hpp"
 #include "next/calc/vram_tier.hpp"
 
 #include <functional>
@@ -58,12 +59,18 @@ public:
     /// least used ones in the RAM copy.
     void rerank_ram();
 
-    /// Before a window: finished copies are in the tables, and so are the RAM copy's places.
+    /// The tier follows what windows route from now on; before open_ram, which keeps free places for the experts that go.
+    void follow(const Following& how) { following_ = how; }
+    bool follows() const { return following_.every > 0; }
+    /// Before a window: finished copies are in the tables, a round of swaps goes a step on, and so do the RAM copy's places.
     void settle();
     /// The experts a window routed ([layer * experts + expert]) into free slots, `most` of them, while the next runs.
     void admit(const std::vector<int32_t>& routed, int most);
     /// Counts them for rerank_ram and save_profile.
     void count(const std::vector<int32_t>& routed);
+    /// What a prompt's `rows` routed ([layer * experts + expert]), for the swaps that follow.
+    void count_prompt(const std::vector<uint32_t>& routed, int64_t rows) { recent_ = counts_after_prompt(std::move(recent_), routed, rows, tier_); }
+    int64_t swapped() const { return swapped_; }
 
     /// The last `n` slots' addresses, for work between windows; their experts are off the card until take_back().
     std::vector<unsigned long long> lend(int n);
@@ -87,7 +94,8 @@ private:
     void publish();
     void publish_ram();
     void land();
-    void fill(const std::vector<InSlot>& list);
+    void stand_still();
+    void swap_on();
     void change(TierChange c);
     void start_reading(const std::vector<InSlot>& list);
     void copy_in(const std::vector<InSlot>& list);
@@ -109,7 +117,19 @@ private:
     uint64_t places_ = 0;
     bool off_card_ = true;
     std::vector<double> heat_;    // since the start
-    std::vector<float> recent_;   // halved at every rerank_ram
+    std::vector<float> recent_;   // halved at every rerank_ram, or fading with the rounds of swaps
+
+    Following following_;
+    struct Leaves {
+        Swap swap;
+        bool to_ram = false;
+        uint64_t place = 0;   // in the RAM copy
+    };
+    std::vector<Leaves> leaving_;   // a round's first step: still read from their slots
+    std::vector<Swap> coming_;      // its second: into these
+    std::vector<int32_t> places_in_ranking_;
+    int64_t windows_ = 0, swapped_ = 0;
+    bool more_swaps_ = false;
 };
 
 }  // namespace basalt::next

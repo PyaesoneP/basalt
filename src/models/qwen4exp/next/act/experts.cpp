@@ -55,6 +55,7 @@ Experts::Experts(next::Device& card, const Spec& spec, const Settings& set, cons
     copier_ = std::make_unique<next::BlobCopier>(src_, bytes, kDepth);
     const next::TierModel model{kTag, layers, spec.experts, layers, bytes, kReadPast, kFill, kFilled};
     tiers_ = std::make_unique<next::ExpertTiers>(card, src_, *copier_, model, next::TierTables{t_.card, t_.ram, t_.slot}, std::move(start.ranking));
+    tiers_->follow(set.follow);
     g_open = &io_;
     core::release_gpu_fn() = [](std::FILE*) {
         if (const Exchange* const open = g_open.load()) release(*open);
@@ -156,7 +157,7 @@ void Experts::let_go() const { release(io_); }
 
 next::ExpertCounts Experts::counts() const {
     next::ExpertCounts c = cpu_->counts();
-    c.card = card_pairs_;
+    c.card = card_pairs_, c.swapped = tiers_->swapped();
     return c;
 }
 

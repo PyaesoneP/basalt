@@ -23,6 +23,17 @@ struct VramTier {
     std::vector<int32_t> taken;     ///< [layer] slots taken of a layer's share, in a tier filled as windows route
 };
 
+/// An expert that takes the slot of another.
+struct Swap {
+    InSlot in, out;
+};
+/// How a tier follows what windows route: a round of swaps every so many of them (0: never).
+struct Following {
+    int every = 0;
+    int most = 0;          ///< swaps a round
+    float keep = 0.85f;    ///< of the counts of what was routed, after a round
+};
+
 /// A tier after a change and the experts to copy into slots for it.
 struct TierChange {
     VramTier tier;

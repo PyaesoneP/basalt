@@ -64,6 +64,10 @@ std::vector<next::Option> own_options() {
         {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
                                                                 "experts are read once a group (default 32768, 0 = a chunk at a time)"},
         {"--short-read", &O::short_read, "N", "read up to N rows in windows (default 64)"},
+        {"--adapt-swaps", &O::adapt_swaps, "N", "experts a round exchanges at most, those windows route lately for those they do not:\n"
+                                                "faster, and a reply then depends on the ones before it (default 96, 0 = none)", 0, 4096},
+        {"--adapt-every", &O::adapt_every, "N", "a round of it every N windows (default 1)", 1, 1 << 20},
+        {"--adapt-decay", &O::adapt_decay, "F", "what a round leaves of the counts it went by, 0 .. 1 (default 0.85)", 0, 1},
         {"--read-ahead", &O::read_ahead, "off|gpu", "with --direct-cache-gib: while the CPU computes a layer's experts, a guess made on the\n"
                                                     "GPU at those a later layer wants is read into that cache (default off)"},
     };
@@ -87,6 +91,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     set.ram_budget = f.resident_budget, set.ram_fits = f.resident_fits;
     set.reserve = (uint64_t) std::max<int64_t>(f.reserve_mib, 0) * next::kMiB;
     set.read_ahead = f.read_ahead;
+    if (f.adapt_swaps > 0) set.follow = {f.adapt_every, f.adapt_swaps, f.adapt_decay};
     set.read_rows = (int) f.prefill_chunk, set.read_group = f.prefill_layer_major, set.short_read = f.short_read;
     set.pictures = f.vision || f.vision_external, set.tower = f.vision;
     return set;
