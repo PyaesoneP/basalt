@@ -22,6 +22,8 @@ constexpr uint64_t slot_room(uint64_t room, uint64_t granule, uint64_t past) {
     const uint64_t whole = room / granule * granule;
     return whole > past ? whole - past : 0;
 }
+/// Of a tier's bytes, the most that work between windows borrows.
+constexpr int kLentPercent = 85;
 /// The slots that lie whole in the first `room` bytes.
 int64_t slots_within(const std::vector<uint64_t>& at, uint64_t room);
 /// The last slots that make `bytes` in one piece, at least one.

@@ -1,8 +1,8 @@
 // src/next/act/blob_copier.hpp - expert blobs from wherever the source has them into the card's memory.
 //
-// Reader threads bring the blobs into page-locked buffers ahead of their copies (prefill::Stager): from the drive around
-// the OS's file cache, or from RAM when the RAM tier, the application cache or at least half of the file cache's pages have
-// them.
+// The card copies what page-locked RAM holds from there. Reader threads bring the others into page-locked buffers ahead of
+// their copies (prefill::Stager): from the drive around the OS's file cache, or from RAM when the application cache or at
+// least half of the file cache's pages have them. The RAM tier moves nothing while a list is copied.
 //
 // Threads: the stager's readers. One thread at a time calls a copier; the one that computes experts on the CPU calls start(),
 // for a slot of the application cache may be one it still reads into.
@@ -41,12 +41,17 @@ public:
     Totals totals() const { return totals_; }
 
 private:
-    prefill::Stager::Job job(const Blob& b);
+    /// Where a blob comes from: the buffer of the stager's `job`, or `ram` itself without one.
+    struct From {
+        const uint8_t* ram = nullptr;   ///< where the source has it in RAM, or null
+        int job = -1;
+    };
+    prefill::Stager::Job job(const Blob& b, const uint8_t* ram);
 
     core::FileExpertSource& src_;
     std::vector<uint64_t> layer_bytes_;
     std::vector<Blob> reading_;
-    std::vector<const uint8_t*> warm_;   // [blob] where the source has it in RAM, or null
+    std::vector<From> from_;   // [blob]
     prefill::Stager stager_;
     std::vector<unsigned char> pages_;
     Totals totals_;

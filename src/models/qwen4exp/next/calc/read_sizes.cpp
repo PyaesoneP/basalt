@@ -3,6 +3,7 @@
 
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/vram_tier.hpp"
 
 #include <algorithm>
 
@@ -12,7 +13,6 @@ namespace {
 
 constexpr int kGrid = 256;          // whole blocks of the recurrence, so that no cut between chunks changes a row
 constexpr int kPassing = 96;       // experts in the ring while one chunk reads them in turn
-constexpr int kLentPercent = 85;   // of the tier: what is lent has to be read back
 
 uint64_t buffers(const Spec& s, const Settings& set, int64_t rows, int64_t group, bool several) {
     return next::measure([&](next::Cursor& c) { (void) lay_read(s, set, (int) rows, group, several, c); });
@@ -31,11 +31,11 @@ int64_t rows_within(const Spec& s, const Settings& set, uint64_t room, int64_t t
 }  // namespace
 
 uint64_t least_tier(const Spec& s, const Settings& set) {
-    return (kPassing * s.max_blob + buffers(s, set, kGrid, kGrid, false)) / kLentPercent * 100 + 100;
+    return (kPassing * s.max_blob + buffers(s, set, kGrid, kGrid, false)) / next::kLentPercent * 100 + 100;
 }
 
 ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier) {
-    const uint64_t room = tier / 100 * kLentPercent, passing = kPassing * s.max_blob;
+    const uint64_t room = tier / 100 * next::kLentPercent, passing = kPassing * s.max_blob;
     const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;   // (a blob's room is lost where the ring turns)
     const auto rounded = [](int64_t rows) { return (int64_t) next::round_up((uint64_t) rows, kGrid); };
     const auto one_chunk = [&](int64_t rows) { return ReadSizes{(int) rows, 1, rows, passing, buffers(s, set, rows, rows, false)}; };

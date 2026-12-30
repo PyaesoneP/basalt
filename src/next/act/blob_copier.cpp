@@ -14,13 +14,11 @@ BlobCopier::BlobCopier(core::FileExpertSource& src, std::vector<uint64_t> layer_
     if (!stager_.init((size_t) *std::max_element(layer_bytes_.begin(), layer_bytes_.end()), 8)) throw Failure("cannot start the experts' readers");
 }
 
-prefill::Stager::Job BlobCopier::job(const Blob& b) {
+prefill::Stager::Job BlobCopier::job(const Blob& b, const uint8_t* ram) {
     const uint64_t bytes = layer_bytes_[(size_t) b.layer];
-    warm_.push_back(src_.warm_blob(b.layer, b.expert));
-    if (warm_.back() != nullptr) {
-        ++totals_.warm;
+    if (ram != nullptr) {
         prefill::Stager::Job j{};
-        j.src = warm_.back(), j.bytes = (size_t) bytes;
+        j.src = ram, j.bytes = (size_t) bytes;
         return j;
     }
     int fd = -1;
@@ -43,24 +41,30 @@ prefill::Stager::Job BlobCopier::job(const Blob& b) {
 void BlobCopier::start(const std::vector<Blob>& blobs) {
     stager_.finish();
     std::vector<prefill::Stager::Job> jobs;
-    jobs.reserve(blobs.size());
-    warm_.clear();
-    for (const Blob& b : blobs) jobs.push_back(job(b));
+    from_.clear();
+    for (const Blob& b : blobs) {
+        From& f = from_.emplace_back(From{src_.warm_blob(b.layer, b.expert)});
+        totals_.warm += f.ram != nullptr;
+        if (f.ram != nullptr && src_.pinned(b.layer, b.expert)) continue;
+        f.job = (int) jobs.size();
+        jobs.push_back(job(b, f.ram));
+    }
     reading_ = blobs;
     stager_.start(std::move(jobs));
 }
 
 void BlobCopier::copy(int i, uint64_t to, cudaStream_t stream) {
     const auto t0 = std::chrono::steady_clock::now();
-    const uint8_t* const from = stager_.wait(i);
     const Blob& b = reading_[(size_t) i];
-    if (const uint8_t* const warm = warm_[(size_t) i]; warm != nullptr && !src_.still_warm(b.layer, b.expert, warm))
-        if (!src_.copy_blob(b.layer, b.expert, const_cast<uint8_t*>(from))) throw Failure("an expert's bytes cannot be read again");
+    const From& f = from_[(size_t) i];
+    const uint8_t* const at = f.job < 0 ? f.ram : stager_.wait(f.job);
+    if (f.job >= 0 && f.ram != nullptr && !src_.still_warm(b.layer, b.expert, f.ram))
+        if (!src_.copy_blob(b.layer, b.expert, const_cast<uint8_t*>(at))) throw Failure("an expert's bytes cannot be read again");
     totals_.wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const uint64_t bytes = layer_bytes_[(size_t) b.layer];
     totals_.bytes += bytes;
-    check(cudaMemcpyAsync((void*) to, from, (size_t) bytes, cudaMemcpyHostToDevice, stream), "an expert's copy to the card");
-    stager_.issued_one(i, stream);
+    check(cudaMemcpyAsync((void*) to, at, (size_t) bytes, cudaMemcpyHostToDevice, stream), "an expert's copy to the card");
+    if (f.job >= 0) stager_.issued_one(f.job, stream);
 }
 
 }  // namespace basalt::next

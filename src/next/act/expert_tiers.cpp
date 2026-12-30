@@ -285,7 +285,10 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     std::string err;
     core::ResidentCopy& ram = src_.ram();
     if (follows()) ram.set_spares(following_.most * kMoreSwaps);
-    if (!ram.pin_cache_complement({tier_.slots, tier_.slot_of, true}, err, true, -1, headroom, budget, &ranking_)) {
+    const int64_t lent_from = tier_.slots * (100 - kLentPercent) / 100;   // RAM with room to spare keeps these slots' experts too
+    core::CardExperts held{tier_.slots, tier_.slot_of, true, {}};
+    for (int64_t s = 0; s < tier_.slots; ++s) held.at.push_back(base() + tier_.at[(size_t) s]);
+    if (!ram.pin_cache_complement(held, err, true, lent_from, headroom, budget, &ranking_)) {
         basalt::log::warn(m_.tag, "no RAM expert tier (%s): the rest are read from the pack", err.c_str());
         return false;
     }
