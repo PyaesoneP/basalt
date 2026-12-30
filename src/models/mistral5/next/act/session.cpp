@@ -63,6 +63,15 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     card_.upload(work_.state.bounds, bounds.data(), bounds.size() * 4);
     card_.upload(work_.state.blocks, blocks.data(), blocks.size() * 4);
 
+    open_caches();
+    experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, std::move(start));
+    fit(0, true);
+    open_reader(plan);
+    open_tier();
+}
+
+/// The caches' address ranges; fit() puts memory behind them.
+void Session::open_caches() {
     std::string err;
     std::vector<SdsaCache*> caches;
     for (SdsaCache& k : work_.state.caches) caches.push_back(&k);
@@ -79,9 +88,9 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
         caches[i]->idx = keys_.array(i);
         if (rows_.valid()) caches[i]->kv_host = rows_.array(i);
     }
+}
 
-    experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, std::move(start));
-    fit(0, true);
+void Session::open_reader(const MemoryPlan& plan) {
     if (plan.read != ReadPlace::None) {
         reader_ = std::make_unique<Reader>(card_, *experts_, *model_, plan);
         basalt::log::info(kTag, "prompts: chunks of %d rows (%.0f MiB%s), layer by layer in groups of up to %lld rows", set_.read_rows,
@@ -91,7 +100,10 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     } else if (set_.read_rows > 0) {
         basalt::log::warn(kTag, "no room on the card for prompt chunks and a layer of experts: prompts read in windows");
     }
-    // the VRAM tier in what is left; its last slots go to the indexer's keys as they grow
+}
+
+/// The VRAM tier in what is left of the card; its last slots go to the indexer's keys as they grow.
+void Session::open_tier() {
     card_.finish_all();
     const uint64_t free = next::Device::free_bytes();
     tier_room_ = free - std::min(free, set_.reserve);

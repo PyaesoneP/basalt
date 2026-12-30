@@ -46,6 +46,9 @@ public:
     void save_learned(const char* why) override { experts_->save_profile(why); }
 
 private:
+    void open_caches();
+    void open_reader(const MemoryPlan& plan);
+    void open_tier();
     /// `bytes` of the card in one piece for `work`, taken from the VRAM tier's experts for the time.
     void borrow(uint64_t bytes, const std::function<void(uint8_t* at)>& work);
     Card card() const { return {s_, model_->weights(), work_.state, tables_, experts_->use()}; }

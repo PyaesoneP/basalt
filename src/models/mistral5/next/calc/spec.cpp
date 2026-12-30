@@ -56,6 +56,78 @@ std::string check_layout(const std::string& text, const Spec& s) {
     return missing == seen.end() ? "" : "experts.layout lists no experts for layer " + std::to_string(missing - seen.begin());
 }
 
+/// The numbers of the pack's metadata under the model's name; the first one asked for that it lacks.
+struct Numbers {
+    const Json& kv;
+    std::string missing;
+
+    const Json* find(const std::string& key) {
+        const Json* j = kv.get("mistral5." + key);
+        if (j == nullptr && missing.empty()) missing = "mistral5." + key;
+        return j;
+    }
+    double at(const std::string& key) {
+        const Json* j = find(key);
+        return j && j->is_number() ? j->num() : 0.0;
+    }
+    bool has(const std::string& key) const { return kv.get("mistral5." + key) != nullptr; }
+};
+
+void read_sizes(Numbers& n, Spec& s) {
+    s.width = (int) n.at("embedding_length");
+    s.ff = (int) n.at("feed_forward_length");
+    s.vocab = (int) n.at("vocab_size");
+    s.context = (int64_t) n.at("context_length");
+    s.eps = (float) n.at("attention.layer_norm_rms_epsilon");
+    s.max_forget = (float) n.at("residual.max_forget");
+    s.heads = (int) n.at("attention.head_count");
+    s.head_dim = (int) n.at("attention.key_length");
+    s.idx_heads = (int) n.at("attention.indexer.head_count");
+    s.idx_dim = (int) n.at("attention.indexer.key_length");
+    s.top_k = (int) n.at("attention.indexer.top_k");
+    s.idx_eps = (float) n.at("attention.indexer.layer_norm_epsilon");
+    s.gdp.heads = (int) n.at("gdp.head_count");
+    s.gdp.n = (int) n.at("gdp.householder_count");
+    s.gdp.conv = (int) n.at("gdp.conv_kernel");
+    s.experts = (int) n.at("expert_count");
+    s.used = (int) n.at("expert_used_count");
+    s.expert_ff = (int) n.at("expert_feed_forward_length");
+    s.latent = (int) n.at("expert_latent_length");
+    s.route_scale = (float) n.at("expert_weights_scale");
+    s.clamp = (float) n.at("activation_clamp");
+    if (n.has("nextn_predict_layers")) s.mtp_layers = (int) n.at("nextn_predict_layers");
+    if (n.has("nextn_depth")) s.mtp_depth = (int) n.at("nextn_depth");
+}
+
+void read_tower(Numbers& n, Spec::Vision& v) {
+    v.layers = (int) n.at("vision.block_count");
+    v.width = (int) n.at("vision.embedding_length");
+    v.ff = (int) n.at("vision.feed_forward_length");
+    v.heads = (int) n.at("vision.head_count");
+    v.patch = (int) n.at("vision.patch_size");
+    v.image = (int) n.at("vision.image_size");
+    v.merge = (int) n.at("vision.spatial_merge_size");
+    v.theta = (float) n.at("vision.rope.freq_base");
+    v.row_token = (int) n.at("vision.image_token_id");
+    v.break_token = (int) n.at("vision.image_break_token_id");
+    v.end_token = (int) n.at("vision.image_end_token_id");
+}
+
+/// The tensors by name; why one has no place.
+std::string read_tensors(const Json& list, uint64_t tensors_at, std::map<std::string, Tensor>& to) {
+    for (const auto& [name, j] : list.members) {
+        const Json *type = j.get("type_id"), *shape = j.get("shape"), *bytes = j.get("bytes"), *offset = j.get("offset");
+        if (!offset) return "tensor " + name + " has no place in the file";
+        Tensor& t = to[name];
+        t.type = type ? (int) type->num() : 0;
+        t.bytes = bytes ? bytes->u64() : 0;
+        t.offset = tensors_at + offset->u64();
+        if (shape)
+            for (const Json& d : shape->items) t.shape.push_back(d.u64());
+    }
+    return {};
+}
+
 }  // namespace
 
 Pack read_pack(const Json& meta, uint64_t tensors_at, const std::string& layout) {
@@ -69,73 +141,21 @@ Pack read_pack(const Json& meta, uint64_t tensors_at, const std::string& layout)
     if (!arch || !arch->is_string() || arch->s != "mistral5") return fail("not a mistral5 pack");
     if (!kv || !kv->is_object() || !tensors || !tensors->is_object()) return fail("meta has no gguf_kv / tensors");
 
-    std::string missing;
-    const auto find = [&](const std::string& key) {
-        const Json* j = kv->get("mistral5." + key);
-        if (j == nullptr && missing.empty()) missing = "mistral5." + key;
-        return j;
-    };
-    const auto num = [&](const std::string& key) {
-        const Json* j = find(key);
-        return j && j->is_number() ? j->num() : 0.0;
-    };
-    const auto optional = [&](const std::string& key) { return kv->get("mistral5." + key) ? num(key) : 0.0; };
-    const Json* pattern = find("layer_pattern");
-    s.width = (int) num("embedding_length");
-    s.ff = (int) num("feed_forward_length");
-    s.vocab = (int) num("vocab_size");
-    s.context = (int64_t) num("context_length");
-    s.eps = (float) num("attention.layer_norm_rms_epsilon");
-    s.max_forget = (float) num("residual.max_forget");
-    s.heads = (int) num("attention.head_count");
-    s.head_dim = (int) num("attention.key_length");
-    s.idx_heads = (int) num("attention.indexer.head_count");
-    s.idx_dim = (int) num("attention.indexer.key_length");
-    s.top_k = (int) num("attention.indexer.top_k");
-    s.idx_eps = (float) num("attention.indexer.layer_norm_epsilon");
-    s.gdp.heads = (int) num("gdp.head_count");
-    s.gdp.n = (int) num("gdp.householder_count");
-    s.gdp.conv = (int) num("gdp.conv_kernel");
-    s.experts = (int) num("expert_count");
-    s.used = (int) num("expert_used_count");
-    s.expert_ff = (int) num("expert_feed_forward_length");
-    s.latent = (int) num("expert_latent_length");
-    s.route_scale = (float) num("expert_weights_scale");
-    s.clamp = (float) num("activation_clamp");
-    s.mtp_layers = (int) optional("nextn_predict_layers");
-    s.mtp_depth = (int) optional("nextn_depth");
-    const int streams = (int) num("residual.stream_count"), key = (int) num("gdp.key_length"), value = (int) num("gdp.value_length");
-    if (kv->get("mistral5.vision.block_count")) {
-        Spec::Vision& v = s.vision;
-        v.layers = (int) num("vision.block_count");
-        v.width = (int) num("vision.embedding_length");
-        v.ff = (int) num("vision.feed_forward_length");
-        v.heads = (int) num("vision.head_count");
-        v.patch = (int) num("vision.patch_size");
-        v.image = (int) num("vision.image_size");
-        v.merge = (int) num("vision.spatial_merge_size");
-        v.theta = (float) num("vision.rope.freq_base");
-        v.row_token = (int) num("vision.image_token_id");
-        v.break_token = (int) num("vision.image_break_token_id");
-        v.end_token = (int) num("vision.image_end_token_id");
+    Numbers n{*kv, {}};
+    const Json* const pattern = n.find("layer_pattern");
+    read_sizes(n, s);
+    const int streams = (int) n.at("residual.stream_count"), key = (int) n.at("gdp.key_length"), value = (int) n.at("gdp.value_length");
+    if (n.has("vision.block_count")) {
+        read_tower(n, s.vision);
+        const Spec::Vision& v = s.vision;
         if (v.layers <= 0 || v.width % 256 || v.heads <= 0 || v.width / v.heads != 128 || v.merge != 2)
             return fail("a vision tower this engine does not run");
     }
-    if (!missing.empty()) return fail("meta.gguf_kv lacks " + missing);
+    if (!n.missing.empty()) return fail("meta.gguf_kv lacks " + n.missing);
     if (const std::string why = read_pattern(pattern->s, s); !why.empty()) return fail(why);
     if (!runs(s, streams, key, value)) return fail("a Mistral 5 geometry this engine does not run");
     s.blob_bytes = mxfp4_bytes(s.expert_ff, s.latent) + mxfp4_bytes(s.latent, s.expert_ff);
-
-    for (const auto& [name, j] : tensors->members) {
-        const Json *type = j.get("type_id"), *shape = j.get("shape"), *bytes = j.get("bytes"), *offset = j.get("offset");
-        if (!offset) return fail("tensor " + name + " has no place in the file");
-        Tensor& t = p.tensors[name];
-        t.type = type ? (int) type->num() : 0;
-        t.bytes = bytes ? bytes->u64() : 0;
-        t.offset = tensors_at + offset->u64();
-        if (shape)
-            for (const Json& d : shape->items) t.shape.push_back(d.u64());
-    }
+    if (const std::string why = read_tensors(*tensors, tensors_at, p.tensors); !why.empty()) return fail(why);
     return fail(check_layout(layout, s));   // (empty: the pack is whole)
 }
 
