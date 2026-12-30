@@ -106,9 +106,22 @@ struct Reading {
         product(w.out, b.value16, b.update, at.rows);
     }
 
-    void keys_in(const float* k, const float* v, int64_t rows, int64_t pos, const KvCache& to) const {
-        main().launch<&pk::kv_append>(k, v, rows, pos, c.state.pages, attention_shapes(c.spec).page_size, to.k, to.v, to.k_codes, to.v_codes,
-                                      to.k_scales, to.v_scales, kHere, nullptr, nullptr);
+    void turn(float* heads, int64_t n, RowFmt kept) const {
+        if (rotated(kept)) main().launch<&bk::fwht256_cuda>(heads, heads, n);
+    }
+    /// Rows of keys and of values into a cache's, both of one format.
+    void append(const float* k, const float* v, int64_t rows, int64_t pos, const KvRows& keys, const KvRows& values) const {
+        const bk::QsaShapes a = attention_shapes(c.spec);
+        if (rotated(keys.fmt))
+            main().launch<&bk::kv_append_q4>(keys.at, values.at, c.state.pages, pos, rows, k, v, a, kHere, nullptr, nullptr, keys.fmt == RowFmt::Nvfp4);
+        else
+            main().launch<&pk::kv_append>(k, v, rows, pos, c.state.pages, a.page_size, halves(keys), halves(values), codes(keys), codes(values),
+                                          keys.scales, values.scales, kHere, nullptr, nullptr);
+    }
+    void keys_in(float* k, float* v, int64_t rows, int64_t pos, const KvCache& to) const {
+        turn(k, rows * kKvHeads, to.k.fmt), turn(v, rows * kKvHeads, to.v.fmt);
+        if (to.k.fmt == to.v.fmt) return append(k, v, rows, pos, to.k, to.v);
+        append(k, k, rows, pos, to.k, to.k), append(v, v, rows, pos, to.v, to.v);
     }
     void attention(const LayerWeights& layer, int index) const {
         const Spec& s = c.spec;
@@ -127,6 +140,7 @@ struct Reading {
         main().launch<&pk::split_q>(b.q_gate, b.q, T);
         main().launch<&pk::rms_rows>(b.q, w.q_norm, T * s.heads, kHeadDim, kHeadDim, kEps);
         main().launch<&pk::rope>(b.q, T, s.heads, kHeadDim, s.q_cols(), at.pos, c.rope);
+        turn(b.q, T * s.heads, cache.k.fmt);
         main().launch<&pk::rms_rows>(b.idx_q, w.idx_q_norm, T * kIdxHeads, kIdxDim, kIdxDim, kEps);
         main().launch<&pk::rope>(b.idx_q, T, kIdxHeads, kIdxDim, (int64_t) kIdxHeads * kIdxDim, at.pos, c.rope);
         const bk::QsaIndexerBuffers keys{cache.tail, cache.dead, cache.pooled, cache.block_pos};
@@ -138,6 +152,7 @@ struct Reading {
         select(cache, a);
         const int32_t* const step = b.step + at.row * bk::kStepCount;
         main().launch<&bk::qsa_prompt_attn_batch>(b.q, pools(c.state, cache), b.chosen, step, b.chosen_cells, a, b.attended, T);
+        turn(b.attended, T * s.heads, cache.v.fmt);
         main().launch<&pk::gate_attn>(b.attended, b.q_gate, b.gated, T);
         product(w.out, b.gated, b.update, T);
     }

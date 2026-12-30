@@ -1,8 +1,9 @@
 // src/models/qwen4exp/next/calc/state.cpp - see state.hpp.
 #include "models/qwen4exp/next/calc/state.hpp"
 
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
 #include "next/calc/memory.hpp"
 #include "next/calc/program.hpp"
@@ -59,16 +60,13 @@ next::Program state_program(const Spec& s, const State& st, uint8_t* host, bool 
 
 std::vector<next::CacheRows> rows_of(const Spec& s, const Settings& set, const State& st, int64_t pos) {
     const bk::QsaShapes a = attention_shapes(s);
-    next::CacheRows shape{(int) set.kv, (int64_t) next::round_up((uint64_t) pos, (uint64_t) a.page_size), a.page_size, a.n_head_kv, a.head_dim};
-    const auto values = (uint64_t) (shape.rows * a.n_head_kv * a.head_dim);
+    const next::CacheRows shape{0, (int64_t) next::round_up((uint64_t) pos, (uint64_t) a.page_size), a.page_size, a.n_head_kv, a.head_dim};
+    const auto heads = (uint64_t) (shape.rows * a.n_head_kv);
     const auto rows = [&](const KvCache& k) {
         next::CacheRows r = shape;
-        if (set.kv == KvFmt::Int8) {
-            r.keys = {(uint8_t*) k.k_codes, values}, r.values = {(uint8_t*) k.v_codes, values};
-            r.key_scales = {(uint8_t*) k.k_scales, values / bk::KV_Q8_GROUP * 2}, r.value_scales = {(uint8_t*) k.v_scales, values / bk::KV_Q8_GROUP * 2};
-        } else {
-            r.keys = {(uint8_t*) k.k, values * 2}, r.values = {(uint8_t*) k.v, values * 2};
-        }
+        r.format = (int) k.k.fmt << 4 | (int) k.v.fmt;
+        r.keys = {k.k.at, heads * row_bytes(k.k.fmt)}, r.values = {k.v.at, heads * row_bytes(k.v.fmt)};
+        r.key_scales = {(uint8_t*) k.k.scales, heads * scale_bytes(k.k.fmt)}, r.value_scales = {(uint8_t*) k.v.scales, heads * scale_bytes(k.v.fmt)};
         if (k.pooled == nullptr) return r;
         r.index_rows = pos / a.idx_block + 1, r.index_dim = kIdxDim;
         r.index = {(uint8_t*) k.pooled, (uint64_t) (r.index_rows * kIdxDim) * 4};
@@ -82,7 +80,7 @@ std::vector<next::CacheRows> rows_of(const Spec& s, const Settings& set, const S
 
 std::string state_form(const Settings& set) {
     const bk::RopeScaling& r = set.rope;
-    return std::format("kv {} drafts {} rope {} {} {} {} {} {} {} {} {}", (int) set.kv, set.drafts > 0, (int) r.type, r.freq_base, r.factor, r.freq_scale_in,
+    return std::format("kv {} drafts {} rope {} {} {} {} {} {} {} {} {}", kv_name(set.kv), set.drafts > 0, (int) r.type, r.freq_base, r.factor, r.freq_scale_in,
                        r.orig_ctx, r.ext_factor, r.attn_factor, r.beta_fast, r.beta_slow);
 }
 

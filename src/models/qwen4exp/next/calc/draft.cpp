@@ -106,15 +106,13 @@ void Draft::mixer_read() const {
 /// The rows' keys and values into the cache, beside what follows until join().
 void Draft::keys() const {
     const AttentionWeights& w = layer().attn;
-    const KvCache& k = c.state.draft_kv;
     fork();
     product(start(side()), w.k, s.blocks, s.k);
     product(then(side()), w.v, s.blocks, s.v);
     bk::QsaDecKvPost a;
     a.kcur = s.k, a.vcur = s.v, a.pos_k = pos(), a.pos_stride = c.spec.heads, a.k_norm = w.k_norm, a.steps = step();
-    a.k_q = k.k_codes, a.v_q = k.v_codes, a.k_scale = k.k_scales, a.v_scale = k.v_scales, a.k_pool = k.k, a.v_pool = k.v;
     a.page_table = c.state.pages, a.eps = kEps;
-    then(side()).launch<&bk::qsa_dec_kv_post>(a, rows, attention_shapes(c.spec), c.rope);
+    append(then(side()), a, c.state.draft_kv);
 }
 
 /// The row's query, whose input `blocks` holds, over the last positions of the cache.
@@ -124,12 +122,11 @@ void Draft::attention(const void* blocks) const {
     const KvCache& k = c.state.draft_kv;
     product(then(main()), w.q, blocks, s.q_gate);
     bk::QsaDecQPost q;
-    q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = pos(), q.q_norm = w.q_norm, q.eps = kEps;
+    q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = pos(), q.q_norm = w.q_norm, q.eps = kEps, q.rot = rotated(k.k.fmt);
     then(main()).launch<&bk::qsa_dec_q_post>(q, rows, a, c.rope);
     then(main()).launch<&bk::window_ids>(const_cast<int32_t*>(step()), rows, (int) s.chosen_cells, d.cells, s.chosen_cells);
     join();
-    start(main()).launch<&bk::qsa_dec_attn>(s.q, pools(c.state, k), d.cells, step(), s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
-                                            s.q_gate, s.gated, s.blocks, nullptr);
+    attend(start(main()), then(main()), k, d.cells, step(), s.blocks);
     product(then(main()), w.out, s.blocks, s.update);
 }
 

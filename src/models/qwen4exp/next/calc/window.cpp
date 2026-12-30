@@ -135,7 +135,6 @@ bk::QsaDecKvPost appended(const Card& c, const Scratch& s, const AttentionWeight
     const KvCache& k = c.state.kv[(size_t) index];
     bk::QsaDecKvPost a;
     a.kcur = s.k, a.vcur = s.v, a.pos_k = s.pos_k, a.k_norm = w.k_norm, a.steps = s.step;
-    a.k_q = k.k_codes, a.v_q = k.v_codes, a.k_scale = k.k_scales, a.v_scale = k.v_scales, a.k_pool = k.k, a.v_pool = k.v;
     a.page_table = c.state.pages;
     a.idx_raw = c.records.idx_keys + (int64_t) index * c.records.rows * kIdxDim, a.idx_k_norm = w.idx_k_norm;
     a.tail = k.tail, a.dead = k.dead, a.pooled = k.pooled, a.block_pos = k.block_pos;
@@ -147,7 +146,6 @@ bk::QsaDecKvPost appended(const Card& c, const Scratch& s, const AttentionWeight
 /// An attention's keys and values into its cache and its indexer's keys and queries, on streams beside its queries: the
 /// block scores wait for the indexer's keys, the attention for the cache.
 void Window::keys(const AttentionWeights& w, int index) const {
-    const bk::QsaShapes a = attention_shapes(c.spec);
     const On keys = on(p, kKeys), values = on(p, kValues), indexer = on(p, kIndex);
     const auto first = [](On o) { return o.starting(Start::OverlapInner); };
     bk::QsaDecKvPost rows_in = appended(c, s, w, index), index_in = rows_in;
@@ -157,12 +155,12 @@ void Window::keys(const AttentionWeights& w, int index) const {
     product(first(values), w.v, s.blocks, s.v);
     values.signal(kValuesOut);
     product(first(indexer), w.idx_k, s.blocks, const_cast<float*>(index_in.idx_raw));
-    indexer.launch<&bk::qsa_dec_kv_post>(index_in, rows, a, c.rope);
+    indexer.launch<&bk::qsa_dec_kv_post>(index_in, rows, attention_shapes(c.spec), c.rope);
     indexer.signal(kIndexed);
     product(first(values), w.idx_q, s.blocks, s.idx_q);
     product(first(keys), w.k, s.blocks, s.k);
     keys.wait(kValuesOut);
-    keys.launch<&bk::qsa_dec_kv_post>(rows_in, rows, a, c.rope);
+    append(keys, rows_in, c.state.kv[(size_t) index]);
     keys.signal(kKeysIn);
     values.signal(kIndexQueriesOut);
 }
@@ -173,13 +171,12 @@ void Window::attention(const AttentionWeights& w, int index) const {
     keys(w, index);
     product(overlapping(), w.q, s.blocks, s.q_gate);
     main().wait(kIndexQueriesOut);
-    main().launch<&bk::qsa_dec_q_post>(queries(w, s), rows, a, c.rope);
+    main().launch<&bk::qsa_dec_q_post>(queries(w, k, s), rows, a, c.rope);
     main().wait(kKeysIn);
     main().wait(kIndexed);
     overlapping().launch<&bk::qsa_block_scores>(k.pooled, k.dead, s.idx_q, s.step, rows, s.idx_blocks, a, s.scores, kHere, -1, true);
     overlapping().launch<&bk::qsa_block_topk>(s.scores, s.step, rows, s.idx_blocks, s.chosen_cells, a, s.chosen, kHere, -1);
-    overlapping().launch<&bk::qsa_dec_attn>(s.q, pools(c.state, k), s.chosen, s.step, s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
-                                            s.q_gate, s.gated, s.blocks, nullptr);
+    attend(overlapping(), overlapping(), k, s.chosen, s.step, s.blocks);
     product(overlapping(), w.out, s.blocks, s.update);
 }
 

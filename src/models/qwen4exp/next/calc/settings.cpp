@@ -11,6 +11,21 @@
 namespace basalt::qwen4exp {
 namespace {
 
+struct NamedForm {
+    std::string_view name;
+    KvForm form;
+};
+constexpr NamedForm kForms[] = {{"fp16", {}},
+                                {"int8", {RowFmt::Int8, RowFmt::Int8}},
+                                {"q4_0", {RowFmt::Q4_0, RowFmt::Q4_0}},
+                                {"nvfp4", {RowFmt::Nvfp4, RowFmt::Nvfp4}},
+                                {"k8v4", {RowFmt::Int8, RowFmt::Q4_0}},
+                                {"q4", {RowFmt::Q4_0, RowFmt::Q4_0}}};
+const NamedForm* form_named(std::string_view name) {
+    const auto* const f = std::ranges::find(kForms, name.empty() ? "fp16" : name, &NamedForm::name);
+    return f == std::end(kForms) ? nullptr : f;
+}
+
 struct ChunkRows {
     int rows = -2;   // as Settings::read_rows; -2: no such value
     int64_t most = kMostReadRows;
@@ -26,7 +41,7 @@ ChunkRows chunk_rows(const std::string& text) {
 }
 
 std::string refusal(const Flags& f) {
-    if (!f.kv.empty() && f.kv != "fp16" && f.kv != "int8") return "--kv " + f.kv + ": this model's caches are fp16 (the default) or int8";
+    if (form_named(f.kv) == nullptr) return "--kv " + f.kv + ": this model's caches are fp16 (the default), int8, k8v4, q4_0 or nvfp4";
     if (f.kv_resident != 0) return "--kv-resident: this model's caches stay whole on the card";
     if (f.read_ahead && f.direct_cache == 0) return "--read-ahead gpu reads into the application cache: it needs --direct-cache-gib";
     const ChunkRows chunk = chunk_rows(f.prefill);
@@ -67,7 +82,7 @@ std::string rope_refusal(const RopeFlags& f, const Spec& s, const bk::RopeScalin
 std::vector<next::Option> own_options() {
     using O = next::Options;
     return {
-        {"--kv", &O::kv, "fp16|int8", "how the attention rows are kept (default fp16)"},
+        {"--kv", &O::kv, "FORMAT", "how the attention rows are kept: fp16 (default), int8, k8v4 (8-bit keys, 4-bit values), q4_0 or nvfp4"},
         {"--rope-scaling", &O::rope_scaling, "none|linear|yarn", "extend the positions past the trained ones (default: as the pack says)"},
         {"--rope-scale", &O::rope_scale, "F", "by so much (default the pack's, else 1)", 0, 1e6},
         {"--rope-freq-base", &O::rope_freq_base, "N", "the frequency base (0 = the pack's)", 0, 1e12},
@@ -98,6 +113,8 @@ std::vector<next::Option> own_options() {
     };
 }
 
+std::string_view kv_name(KvForm form) { return std::ranges::find(kForms, form, &NamedForm::form)->name; }
+
 Settings read_flags(const Flags& f, const Spec& s) {
     constexpr int kLookedUp = 2;   // rows a repeat in the text may add to the drafter's: it costs no draft time
     Settings set;
@@ -105,7 +122,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     set.context = f.max_context;
     set.rope = rope_of(f.rope, s);
     if (set.refusal.empty()) set.refusal = rope_refusal(f.rope, s, set.rope);
-    set.kv = f.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp16;
+    if (const NamedForm* form = form_named(f.kv)) set.kv = form->form;
     if (f.spec >= 2) {
         const int rows = std::min(f.spec, bk::kVerifyMaxT), drafted = f.mtp_max_t > 0 ? std::min(f.mtp_max_t, rows) : rows;
         set.drafts = s.draft_experts > 0 ? drafted - 1 : 0;

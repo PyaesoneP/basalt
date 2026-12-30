@@ -4,7 +4,7 @@
 #include "basalt/kernels/blas.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "models/qwen4exp/next/data/spec.hpp"
+#include "models/qwen4exp/next/data/settings.hpp"
 
 #include <vector>
 
@@ -61,6 +61,13 @@ struct DraftScratch {
     float* chance = nullptr;
 };
 
+/// A cache's keys, or its values: [page][head][position in the page].
+struct KvRows {
+    RowFmt fmt = RowFmt::Fp16;
+    uint8_t* at = nullptr;
+    uint16_t* scales = nullptr;   ///< of the 8-bit codes
+};
+
 /// The scratch of a prompt's chunk of up to `rows` rows; a buffer is [rows][...] unless it says otherwise. Those from
 /// `normed` on lie in one region that the steps of a layer have in turn, so none outlives its step.
 struct ReadBuffers {
@@ -114,9 +121,7 @@ struct ReadExchange {
 
 /// An attention layer's cache. Positions lie in pages of bk::QsaShapes::page_size.
 struct KvCache {
-    int8_t *k_codes = nullptr, *v_codes = nullptr;                 ///< --kv int8
-    uint16_t *k_scales = nullptr, *v_scales = nullptr;
-    uint16_t *k = nullptr, *v = nullptr;                           ///< --kv fp16
+    KvRows k, v;
     /// the indexer's: a key for each whole block of positions, the last block's keys so far, and what stands for a missing one
     float *pooled = nullptr, *tail = nullptr, *dead = nullptr;
     int32_t* block_pos = nullptr;

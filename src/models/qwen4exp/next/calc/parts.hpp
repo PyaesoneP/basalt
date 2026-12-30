@@ -3,10 +3,14 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
 #include "next/calc/program.hpp"
@@ -27,8 +31,7 @@ inline bk::PleWeights ngram_weights(const NgramWeights& w) {
 /// A cache as the attention kernels take it.
 inline bk::QsaAttnPools pools(const State& st, const KvCache& k) {
     bk::QsaAttnPools a;
-    a.k_pool = k.k, a.v_pool = k.v, a.k_q = k.k_codes, a.v_q = k.v_codes;
-    a.k_scale = k.k_scales, a.v_scale = k.v_scales, a.page_table = st.pages;
+    name_rows(a, k.k, k.v), a.page_table = st.pages;
     return a;
 }
 
@@ -84,11 +87,45 @@ struct Parts {
         a.C = (int) c.spec.conv_cols(), a.n_embd = c.spec.width, a.h_k = kDeltaKeys, a.h_v = c.spec.delta_heads, a.eps = kEps;
         return a;
     }
-    /// An attention's queries and its indexer's, turned to the positions of `at`'s rows.
-    bk::QsaDecQPost queries(const AttentionWeights& w, const Scratch& at) const {
+    /// The rows' keys and values into `k`; `a` says all but where.
+    void append(next::On to, bk::QsaDecKvPost a, const KvCache& k) const {
+        const bk::QsaShapes q = attention_shapes(c.spec);
+        name_rows(a, k.k, k.v);
+        if (k.k.fmt == k.v.fmt) return to.launch<&bk::qsa_dec_kv_post>(a, rows, q, c.rope);
+        // 8-bit keys and 4-bit values: a step's kernel takes both of one format, so each is both of its own
+        const int64_t heads = (int64_t) rows * kKvHeads, row = c.spec.kv_cols();
+        to.launch<&bk::native_qsa_rms_norm_weighted>(a.kcur, a.k_norm, a.kcur, kHeadDim, (int) heads, a.eps);
+        to.launch<&bk::native_rope_apply>(a.kcur, a.kcur, (int) heads, kHeadDim, (int) q.n_rot, c.rope, a.pos_k);
+        to.launch<&bk::fwht256_cuda>(s.v, s.v, heads);
+        for (int r = 0; r < rows; ++r) {
+            const int32_t* const step = a.steps + r * bk::kStepCount;
+            to.launch<&bk::kv_append_q8_step>(a.k_q, a.k_q, a.k_scale, a.k_scale, a.page_table, step, s.k + r * row, s.k + r * row, q, next::kHere, nullptr);
+            to.launch<&bk::kv_append_q4_step>(a.v_q4, a.v_q4, a.page_table, step, s.v + r * row, s.v + r * row, q, next::kHere, nullptr, a.kv_fp4);
+        }
+    }
+    /// The rows' queries over the `chosen` cells of `k`, gated, and in 8-bit blocks into `blocks` unless that is null: the
+    /// first launch starts as `first` says, the blocks' as `last` does.
+    void attend(next::On first, next::On last, const KvCache& k, const int32_t* chosen, const int32_t* step, void* blocks) const {
+        const bk::QsaShapes a = attention_shapes(c.spec);
+        const bk::QsaAttnPools from = pools(c.state, k);
+        const int cells = s.chosen_cells;
+        if (!rotated(k.v.fmt))
+            return first.launch<&bk::qsa_dec_attn>(s.q, from, chosen, step, cells, a, s.attn_work, s.attended, rows, next::kHere, s.q_gate, s.gated, blocks, nullptr);
+        if (k.k.fmt == k.v.fmt)
+            first.launch<&bk::qsa_dec_attn>(s.q, from, chosen, step, cells, a, s.attn_work, s.attended, rows, next::kHere, nullptr, nullptr, nullptr, nullptr);
+        else first.launch<&bk::qsa_decode_attn_batch>(s.q, from, chosen, step, cells, a, s.attn_work, s.attended, rows);
+        const next::On after = first.starting(next::Start::After);
+        const int heads = rows * c.spec.heads;
+        after.launch<&bk::fwht256_cuda>(s.attended, s.attended, heads);
+        after.launch<&bk::native_qsa_gate_apply>(s.attended, s.q_gate, s.gated, heads, kHeadDim);
+        if (blocks != nullptr) last.launch<&bk::native_quantize_q8_1>(s.gated, blocks, (int) c.spec.q_cols(), rows);
+    }
+    /// An attention's queries of `k` and its indexer's, turned to the positions of `at`'s rows.
+    bk::QsaDecQPost queries(const AttentionWeights& w, const KvCache& k, const Scratch& at) const {
         bk::QsaDecQPost q;
         q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = at.pos, q.q_norm = w.q_norm;
         q.q_idx = s.idx_q, q.pos_i = at.pos_i, q.idx_q_norm = w.idx_q_norm, q.eps = kEps;
+        q.rot = rotated(k.k.fmt);
         return q;
     }
     void shared_expert(next::On to, const FfnWeights& w) const {

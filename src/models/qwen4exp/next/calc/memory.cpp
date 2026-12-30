@@ -4,9 +4,9 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "next/calc/memory.hpp"
 
 #include <algorithm>
@@ -224,17 +224,17 @@ uint64_t beside_tier(const Settings& set, uint64_t ram_copy) { return set.reserv
 
 GrowingArrays cache_arrays(const Spec& s, const Settings& set) {
     const bk::QsaShapes a = attention_shapes(s);
-    const uint64_t values = (uint64_t) (a.page_size * a.n_head_kv * a.head_dim), key = (uint64_t) kIdxDim * 4;
+    const uint64_t rows = (uint64_t) (a.page_size * a.n_head_kv), key = (uint64_t) kIdxDim * 4;
     GrowingArrays g;
-    const auto cache = [&](bool indexed) {
-        if (set.kv == KvFmt::Int8) g.page.insert(g.page.end(), {values, values, values / bk::KV_Q8_GROUP * 2, values / bk::KV_Q8_GROUP * 2});
-        else g.page.insert(g.page.end(), {values * 2, values * 2});
+    const auto cache = [&](KvForm f, bool indexed) {
+        for (const uint64_t row : {row_bytes(f.keys), row_bytes(f.values), scale_bytes(f.keys), scale_bytes(f.values)})
+            if (row > 0) g.page.push_back(rows * row);
         if (indexed) g.page.push_back((uint64_t) (a.page_size / a.idx_block) * key);
         g.past.resize(g.page.size(), 0);
         if (indexed) g.past.back() = 2 * key;   // the block being filled and the one a window may open after it
     };
-    for (int i = 0; i < s.attn_layers; ++i) cache(true);
-    if (set.drafts > 0) cache(false);
+    for (int i = 0; i < s.attn_layers; ++i) cache(set.kv, true);
+    if (set.drafts > 0) cache(draft_form(set.kv), false);
     const uint64_t table = (uint64_t) (a.page_size * (a.n_rot / 2)) * 4;
     g.page.insert(g.page.end(), {table, table});
     g.past.resize(g.page.size(), 0);
@@ -244,13 +244,15 @@ GrowingArrays cache_arrays(const Spec& s, const Settings& set) {
 State bind_caches(State st, const Settings& set, const std::vector<uint8_t*>& at) {
     size_t i = 0;
     const auto next = [&]<class T>(T*& p) { p = reinterpret_cast<T*>(at[i++]); };
-    const auto cache = [&](KvCache& k, bool indexed) {
-        if (set.kv == KvFmt::Int8) next(k.k_codes), next(k.v_codes), next(k.k_scales), next(k.v_scales);
-        else next(k.k), next(k.v);
+    const auto cache = [&](KvCache& k, KvForm f, bool indexed) {
+        k.k.fmt = f.keys, k.v.fmt = f.values;
+        next(k.k.at), next(k.v.at);
+        for (KvRows* r : {&k.k, &k.v})
+            if (scale_bytes(r->fmt) > 0) next(r->scales);
         if (indexed) next(k.pooled);
     };
-    for (KvCache& k : st.kv) cache(k, true);
-    if (set.drafts > 0) cache(st.draft_kv, false);
+    for (KvCache& k : st.kv) cache(k, set.kv, true);
+    if (set.drafts > 0) cache(st.draft_kv, draft_form(set.kv), false);
     next(st.cos), next(st.sin);
     return st;
 }

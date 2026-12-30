@@ -2,6 +2,7 @@
 // weights and buffers go, and the programs of a window.
 #include "models/qwen4exp/next/calc/ahead.hpp"
 #include "models/qwen4exp/next/calc/draft.hpp"
+#include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/calc/ngrams.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
@@ -136,7 +137,7 @@ void settings() {
         check(own.rows == 4 && own.drafts == 1, "the drafter's windows may be narrower than those of a repeat");
     }
     check(given(2, 3).rows == 4 && given(2, 3).drafts == 1 && given(8, 3).rows == 8, "a repeat in the text may add two rows, within the widest window");
-    check(given(2, 3).refusal.empty() && has(given(2, 3, "q4_0").refusal, "--kv q4_0"), "the caches' formats");
+    check(given(2, 3).refusal.empty() && has(given(2, 3, "fp8").refusal, "--kv fp8"), "the caches' formats");
 }
 
 /// Two layouts of the same buffers: what one measures, the other hands out.
@@ -160,7 +161,7 @@ void memory() {
     std::vector<uint8_t*> at;
     for (size_t i = 0; i < g.page.size(); ++i) at.push_back(reinterpret_cast<uint8_t*>((i + 1) << 30));
     const State st = bind_caches(w.state, set, at);
-    check((uint8_t*) st.kv[1].k_codes == at[5] && (uint8_t*) st.draft_kv.k_codes == at[60] && (uint8_t*) st.sin == at.back(), "the arrays go to their caches");
+    check(st.kv[1].k.at == at[5] && (uint8_t*) st.kv[1].v.scales == at[8] && st.draft_kv.k.at == at[60] && (uint8_t*) st.sin == at.back(), "the arrays go to their caches");
 }
 
 std::string steps(const next::Program& p, int stream) {
@@ -197,7 +198,7 @@ void window() {
     const Work o = lay_work(s, set, at);
     ExpertTables t = lay_tables(s, set, 100, 2, at);
     const Exchange x = lay_exchange(s, set, mapped);
-    const Card c{s, w, o.state, o.records, t, x, {}, 46, false};
+    const Card c{s, w, o.state, o.records, t, x, set.rope, 46, false};
     const next::Program staged = window_program(c, o.window, 2);
     check(ordered(staged), "every wait has its signal before it");
     const std::string main = steps(staged, kMain);
@@ -219,6 +220,39 @@ void window() {
           "a commit's steps");
     check(steps(late_commit_program(c), kCommit) == "gdn_commit_lazy ", "the late layers' on their own");
     check(reset_program(c).size() == 2 + 3 * 12, "a reset clears what positions carry on");
+}
+
+/// The rows' way into the caches and out of them, for each of their formats.
+void forms() {
+    const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
+    const Spec& s = pack.spec;
+    const auto program = [&](const char* kv, const auto& check_with) {
+        const Settings set = given(2, 0, kv);
+        next::Cursor at{1 << 20}, ram{1ull << 40}, mapped{1ull << 41};
+        const Weights w = place_weights(pack, true, at, ram).at;
+        const Work o = lay_work(s, set, at);
+        const GrowingArrays g = cache_arrays(s, set);
+        std::vector<uint8_t*> arrays;
+        for (size_t i = 0; i < g.page.size(); ++i) arrays.push_back(reinterpret_cast<uint8_t*>((i + 1) << 30));
+        const Card c{s, w, bind_caches(o.state, set, arrays), o.records, lay_tables(s, set, 100, 0, at), lay_exchange(s, set, mapped), set.rope, 46, false};
+        const next::Program p = window_program(c, o.window, 2);
+        check(ordered(p), "every wait has its signal before it");
+        check_with(g, steps(p, kMain), steps(p, kKeys));
+    };
+    program("fp16", [](const GrowingArrays& g, const std::string& main, const std::string&) {
+        check(g.page.size() == 12 * 3 + 2 + 2 && g.page[0] == 4 * 2 * 512 && count(main, "fwht256_cuda ") == 0, "halves: no scales, nothing turned");
+    });
+    for (const char* kv : {"q4_0", "nvfp4"})
+        program(kv, [](const GrowingArrays& g, const std::string& main, const std::string& keys) {
+            check(g.page[0] == 4 * 2 * 144 && count(main, "fwht256_cuda native_qsa_gate_apply native_quantize_q8_1 ") == 12, "4 bits: what they gave turns back before its gate");
+            check(count(keys, "qsa_dec_kv_post ") == 12 && count(keys, "fwht256_cuda ") == 0, "and the rows turn on their way in");
+        });
+    program("k8v4", [](const GrowingArrays& g, const std::string& main, const std::string& keys) {
+        check(g.page.size() == 12 * 4 + 4 + 2 && g.page[0] == 4 * 2 * 256 && g.page[1] == 4 * 2 * 144 && g.page[2] == 4 * 2 * 8, "8-bit keys, 4-bit values");
+        check(count(keys, "kv_append_q8_step kv_append_q4_step ") == 24 && count(main, "qsa_decode_attn_batch fwht256_cuda ") == 12, "each its own way");
+    });
+    check(!given(2, 0, "int4").refusal.empty() && kv_name(given(2, 0, "q4").kv) == "q4_0" && kv_name(given(2, 0, "").kv) == "fp16", "their names");
+    check(draft_form(given(2, 0, "k8v4").kv) == given(2, 0, "int8").kv, "the drafter keeps 8-bit rows beside mixed ones");
 }
 
 void ropes() {
@@ -254,7 +288,7 @@ void drafts() {
     const Work o = lay_work(s, set, at);
     const ExpertTables t = lay_tables(s, set, 100, 0, at);
     const Exchange x = lay_exchange(s, set, mapped);
-    const Card c{s, w, o.state, o.records, t, x, {}, 46, false};
+    const Card c{s, w, o.state, o.records, t, x, set.rope, 46, false};
     check(o.draft.s.chosen_cells == 32768 && o.draft.s.streams != o.window.streams && o.draft.s.logits != o.window.logits && o.draft.s.mixed == o.window.mixed,
           "the drafter works in the window's scratch but keeps its results");
     const next::Program caught = catch_up_program(c, o.draft, o.window.streams, 2), first = first_draft_program(c, o.draft, o.window.streams, 2, true),
@@ -386,6 +420,7 @@ int main() {
     settings();
     memory();
     window();
+    forms();
     ropes();
     drafts();
     inputs();

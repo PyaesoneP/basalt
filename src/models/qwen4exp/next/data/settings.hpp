@@ -9,8 +9,12 @@
 
 namespace basalt::qwen4exp {
 
-/// How the caches keep a position's keys and values.
-enum class KvFmt : uint8_t { Fp16, Int8 };
+/// How a cache keeps a position's keys or its values.
+enum class RowFmt : uint8_t { Fp16, Int8, Q4_0, Nvfp4 };
+struct KvForm {
+    RowFmt keys = RowFmt::Fp16, values = RowFmt::Fp16;
+    bool operator==(const KvForm&) const = default;
+};
 
 /// How the n-gram table's rows come from the drive.
 struct NgramReads {
@@ -54,7 +58,7 @@ struct Flags {
 
 struct Settings {
     int64_t context = 0;
-    KvFmt kv = KvFmt::Fp16;
+    KvForm kv;
     bk::RopeScaling rope;
     int drafts = 0;              ///< the drafter's steps at most (0: no drafter)
     int rows = 1;                ///< a window's at most: the last token and what the drafter or a repeat in the text adds

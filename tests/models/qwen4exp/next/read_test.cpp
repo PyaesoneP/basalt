@@ -138,7 +138,7 @@ void programs() {
     const Work o = lay_work(s, set, at);
     const ExpertTables t = lay_tables(s, set, 100, 0, at);
     const Exchange x = lay_exchange(s, set, mapped);
-    const Card c{s, w, o.state, o.records, t, x, {}, 46, false};
+    const Card c{s, w, o.state, o.records, t, x, set.rope, 46, false};
     check(read_refusal(s, w).empty(), "the pack's prompts are read in chunks: " + read_refusal(s, w));
     Weights other = w;
     other.layers[3].attn.q.type = 14;
