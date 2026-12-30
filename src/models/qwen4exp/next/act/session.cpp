@@ -34,6 +34,7 @@ using next::Failure;
 using next::on;
 using next::Program;
 using next::Region;
+using next::Way;
 
 namespace {
 constexpr const char* kTag = "basalt qwen4exp";
@@ -62,6 +63,7 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
       facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.rows, {set_.drafts, false, 1, true}, state_bytes(s_), set_.kv == KvFmt::Int8 ? "kv=int8" : "kv=fp16", {}},
       blocks_(card_blocks()), card_({kStreamCount, kEventCount, {kShared, kRing, kKeys, kValues, kIndex, kStage}, {}, true}),
       draws_(card_, (int) s_.vocab, set_.rows), ngrams_(model_->file()), caches_(kTag, set_.context, kCacheSteps) {
+    facts_.parked_as = state_form(set_), facts_.index_step = attention_shapes(s_).idx_block;
     // what the kernels keep for themselves on the card, before the rest of it is shared out
     bk::rope_scaling_set(set_.rope);
     bk::fused_gr_check();
@@ -291,6 +293,13 @@ void Session::read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t
     if (set_.drafts > 0) behind_ = {pos + n - 1, {}, 1};
     last_.clear();
     c_ = {pos + n, 0, true};
+}
+
+void Session::copy_rows(const std::vector<next::RowCopy>& list, bool out) {
+    Program p;
+    for (const next::RowCopy& c : list) out ? on(p).copy(c.ram, c.cache, c.bytes, Way::CardToHost) : on(p).copy(c.cache, c.ram, c.bytes, Way::HostToCard);
+    card_.run(p);
+    card_.finish(kMain);
 }
 
 // ---- pictures

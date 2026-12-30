@@ -1,10 +1,13 @@
 // src/models/qwen4exp/next/calc/state.cpp - see state.hpp.
 #include "models/qwen4exp/next/calc/state.hpp"
 
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
+#include "next/calc/memory.hpp"
 #include "next/calc/program.hpp"
 
+#include <format>
 #include <vector>
 
 namespace basalt::qwen4exp {
@@ -56,6 +59,35 @@ next::Program state_program(const Spec& s, const State& st, uint8_t* host, bool 
         host += p.bytes;
     }
     return out;
+}
+
+std::vector<next::CacheRows> rows_of(const Spec& s, const Settings& set, const State& st, int64_t pos) {
+    const bk::QsaShapes a = attention_shapes(s);
+    next::CacheRows shape{(int) set.kv, (int64_t) next::round_up((uint64_t) pos, (uint64_t) a.page_size), a.page_size, a.n_head_kv, a.head_dim};
+    const auto values = (uint64_t) (shape.rows * a.n_head_kv * a.head_dim);
+    const auto rows = [&](const KvCache& k) {
+        next::CacheRows r = shape;
+        if (set.kv == KvFmt::Int8) {
+            r.keys = {(uint8_t*) k.k_codes, values}, r.values = {(uint8_t*) k.v_codes, values};
+            r.key_scales = {(uint8_t*) k.k_scales, values / bk::KV_Q8_GROUP * 2}, r.value_scales = {(uint8_t*) k.v_scales, values / bk::KV_Q8_GROUP * 2};
+        } else {
+            r.keys = {(uint8_t*) k.k, values * 2}, r.values = {(uint8_t*) k.v, values * 2};
+        }
+        if (k.pooled == nullptr) return r;
+        r.index_rows = pos / a.idx_block + 1, r.index_dim = kIdxDim;
+        r.index = {(uint8_t*) k.pooled, (uint64_t) (r.index_rows * kIdxDim) * 4};
+        return r;
+    };
+    std::vector<next::CacheRows> out;
+    for (const KvCache& k : st.kv) out.push_back(rows(k));
+    if (set.drafts > 0) out.push_back(rows(st.draft_kv));
+    return out;
+}
+
+std::string state_form(const Settings& set) {
+    const bk::RopeScaling& r = set.rope;
+    return std::format("kv {} drafts {} rope {} {} {} {} {} {} {} {} {}", (int) set.kv, set.drafts > 0, (int) r.type, r.freq_base, r.factor, r.freq_scale_in,
+                       r.orig_ctx, r.ext_factor, r.attn_factor, r.beta_fast, r.beta_slow);
 }
 
 }  // namespace basalt::qwen4exp

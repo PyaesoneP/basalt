@@ -8,6 +8,7 @@
 #include "next/act/failure.hpp"
 #include "next/data/engine.hpp"
 #include "next/data/options.hpp"
+#include "next/data/parking.hpp"
 #include "next/data/picture.hpp"
 #include "next/data/traits.hpp"
 
@@ -55,6 +56,11 @@ public:
     virtual void save_state(int64_t pos, uint8_t* to) = 0;
     /// The conversation at `pos` with the state saved there; its caches still hold the rows below, or do again.
     virtual void load_state(int64_t pos, const uint8_t* from) = 0;
+
+    /// Where the rows of each cache below `pos` are, for a conversation that is parked.
+    virtual std::vector<CacheRows> cache_rows(int64_t /*pos*/) const { return {}; }
+    /// Copies them out, or in; done on return.
+    virtual void copy_rows(const std::vector<RowCopy>& /*list*/, bool /*out*/) { throw Failure("this model's conversations are not parked"); }
 
     /// The pictures of these image files, as the model reads them; refused by a model that was started without them.
     virtual std::vector<Picture> encode(const std::vector<ImageFile>& files) = 0;

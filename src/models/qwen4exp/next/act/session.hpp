@@ -15,6 +15,7 @@
 #include "models/qwen4exp/next/act/tower.hpp"
 #include "models/qwen4exp/next/calc/ahead.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/state.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
 #include "next/act/draws.hpp"
@@ -46,6 +47,8 @@ public:
 
     void save_state(int64_t pos, uint8_t* to) override;
     void load_state(int64_t pos, const uint8_t* from) override;
+    std::vector<next::CacheRows> cache_rows(int64_t pos) const override { return rows_of(s_, set_, work_.state, pos); }
+    void copy_rows(const std::vector<next::RowCopy>& list, bool out) override;
 
     std::vector<next::Picture> encode(const std::vector<next::ImageFile>& files) override;
     next::Film encode_video(const std::string& path, const vision::VideoOptions& ask) override;

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <utility>
 
 namespace basalt::next {
 namespace {
@@ -19,7 +20,7 @@ constexpr const char* kTag = "basalt serve";
 uint64_t own_bytes() { return (uint64_t) platform::process_memory().rss_mib << 20; }
 }  // namespace
 
-RamGuard::RamGuard(uint64_t floor) : free_then_(platform::available_memory()), own_then_(own_bytes()) {
+RamGuard::RamGuard(uint64_t floor, std::function<void()> give) : give_(std::move(give)), free_then_(platform::available_memory()), own_then_(own_bytes()) {
     platform::stop_memory_watchdog();   // the start's
     if (floor > 0) platform::start_ram_guard(floor);
 }
@@ -27,6 +28,7 @@ RamGuard::RamGuard(uint64_t floor) : free_then_(platform::available_memory()), o
 void RamGuard::shed() {
     if (platform::ram_guard_level() == RamLevel::Ok || platform::ram_guard_drops() == drops_) return;
     drops_ = platform::ram_guard_drops();
+    give_();
     const uint64_t before = platform::available_memory();
     platform::release_free_heap();
     const uint64_t after = platform::available_memory();

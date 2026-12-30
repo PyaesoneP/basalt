@@ -27,6 +27,8 @@ struct EngineFacts {
     size_t state_bytes = 0;    ///< the running state a checkpoint holds
     std::string info;          ///< what a client is told of it: key=value words
     std::string chosen;        ///< what the start chose for options left out: "name value, name value"
+    std::string parked_as{};   ///< what the bytes of its caches and states depend on beside the pack (empty: they are not parked)
+    int64_t index_step = 1;    ///< positions a row of a cache's index stands for
 };
 
 /// The routed experts since the start, by where they ran, and what they were read from.

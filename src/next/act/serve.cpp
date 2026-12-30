@@ -12,10 +12,12 @@
 #include "basalt/protocol.hpp"
 #include "next/act/checkpoints.hpp"
 #include "next/act/drafting.hpp"
+#include "next/act/parking.hpp"
 #include "next/act/pipe.hpp"
 #include "next/act/ram.hpp"
 #include "next/act/watchdog.hpp"
 #include "next/calc/options.hpp"
+#include "next/calc/parking.hpp"
 #include "next/calc/picture.hpp"
 #include "next/calc/prompt.hpp"
 #include "next/calc/reply.hpp"
@@ -38,6 +40,7 @@ using protocol::emit_text;
 
 constexpr const char* kTag = "basalt serve";
 constexpr size_t kHeldPrompts = 64;
+constexpr std::chrono::milliseconds kIdle{1000};
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -85,10 +88,13 @@ class Server {
 public:
     Server(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts)
         : engine_(engine), f_(engine.facts()), o_(o), ids_(ids), texts_(texts), checkpoints_(f_.state_bytes, checkpoints_kept(o, f_.state_bytes)),
-          drafting_(f_.drafts, f_.max_window, (int) o.suffix_draft, f_.context), pipe_(texts, kHeldPrompts), ram_(platform::ram_reserve()) {}
+          parking_(engine, parking_rules(o, platform::ram_reserve()), o.model), drafting_(f_.drafts, f_.max_window, (int) o.suffix_draft, f_.context),
+          pipe_(texts, kHeldPrompts), ram_(platform::ram_reserve(), [this] { parking_.shed(); }) {}
 
     /// Answers the next command; false when there is none, or it was QUIT.
     bool answer();
+    /// The conversations outlive the process where the options say so.
+    void close() { parking_.close(live_.get(), checkpoints_); }
 
 private:
     bool command(const Command& c);
@@ -103,7 +109,8 @@ private:
     void begin_score(Job& j);
     void respell(Job& j);
 
-    void go_back(const Text& prompt, const Resume& to);
+    bool next(Command& c);
+    int64_t go_back(const Text& prompt, const Resume& held);
     int64_t read(const Job& j, int64_t from, Clock::time_point t0);
     Text write(Job& j, Report& r);
     int hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead);
@@ -124,6 +131,7 @@ private:
     Texts& texts_;
     Checkpoints checkpoints_;
     std::unique_ptr<Text> live_;   // what the engine's caches hold up to its position; none while a request changes it
+    Parking parking_;
     Drafting drafting_;
     program::serve::ConsoleStats console_;
     Pipe pipe_;
@@ -132,9 +140,19 @@ private:
 
 // ---- commands
 
+/// Waits for the next command. What the end of the process would lose goes to disk once none has come for a while: a client's
+/// next turn usually comes sooner.
+bool Server::next(Command& c) {
+    if (live_ && parking_.on_disk() && pipe_.quiet(kIdle)) {
+        const Busy busy("parking");
+        parking_.write_out(live_.get(), checkpoints_);
+    }
+    return pipe_.next(c);
+}
+
 bool Server::answer() {
     Command c;
-    if (!pipe_.next(c)) return log::info(kTag, "input pipe closed"), false;
+    if (!next(c)) return log::info(kTag, "input pipe closed"), false;
     try {
         return command(c);
     } catch (const Failure& e) {
@@ -310,11 +328,10 @@ void Server::request(const Command& c) {
     Report r;
     r.prompt = (int64_t) job.prompt.ids.size();
     if (console_.on) console_.start(0), tell_console(true);
-    const Resume resume = resume_point(live_.get(), checkpoints_.held(), job.prompt);
-    const bool goes_on = resume.checkpoint < 0 && resume.at > 0;
-    if (ram_.wait(platform::ram_continues_live(goes_on, r.prompt - resume.at), [&] { return pipe_.stopped(); })) {
-        r.reused = resume.at;
-        go_back(job.prompt, resume);
+    const Resume held = resume_point(live_.get(), checkpoints_.held(), job.prompt);
+    const bool goes_on = held.checkpoint < 0 && held.at > 0 && held.at >= parking_.find(job.prompt).tokens;
+    if (ram_.wait(platform::ram_continues_live(goes_on, r.prompt - held.at), [&] { return pipe_.stopped(); })) {
+        r.reused = go_back(job.prompt, held);
         emit_text("RESUME " + std::to_string(r.reused) + "\n");
         core::progress_at("reading the prompt, from token", r.reused);
         r.read = read(job, r.reused, t0);
@@ -341,11 +358,25 @@ void Server::request(const Command& c) {
     emit_text(done_line(r));
 }
 
-void Server::go_back(const Text& prompt, const Resume& to) {
+/// Brings the engine to the longest start of `prompt` there is: `held` of the live conversation, or a parked one, which it
+/// then changes places with. The tokens of it.
+int64_t Server::go_back(const Text& prompt, const Resume& held) {
+    const Parking::Found parked = parking_.find(prompt);
+    const std::unique_ptr<core::SavedConversation> comes = parked.tokens > held.at ? parking_.take(prompt, parked) : nullptr;
+    const bool goes_on = !comes && held.checkpoint < 0 && held.at > 0;
+    if (live_ && !goes_on) parking_.park(*live_, checkpoints_, comes ? 0 : held.at, comes ? comes->bytes() : 0);
     live_.reset();
+    Resume to = held;
+    if (comes) {
+        Text text;
+        const bool back = parking_.put_back(*comes, text, checkpoints_) > 0;
+        if (!back) checkpoints_.clear();
+        to = resume_point(back ? &text : nullptr, checkpoints_.held(), prompt);
+    }
     const uint8_t* const state = to.checkpoint >= 0 ? checkpoints_.use(to.checkpoint) : nullptr;
     checkpoints_.keep_below(prompt, to.at);   // the prompt's rows go over what the others point to
     if (state != nullptr) engine_.load_state(to.at, state);
+    return to.at;
 }
 
 /// Reads the prompt but for its last token, which starts the first window, and keeps a checkpoint at each of its stops. The
@@ -507,6 +538,7 @@ int serve(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts, c
     emit_text(start_lines(engine.facts(), o, ids.eos, texts.no_text.empty(), BASALT_VERSION, commit, platform::cpu_l3_groups()) + "READY " +
               std::to_string(engine.facts().context) + " stop\n");
     while (server.answer()) {}
+    server.close();
     return 0;
 }
 

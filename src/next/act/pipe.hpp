@@ -9,6 +9,7 @@
 #include "next/data/prompt.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -38,6 +39,8 @@ public:
 
     /// Waits for the next command; false when the input has ended.
     bool next(Command& out);
+    /// Waits for one at most `wait`; whether none came, with the input still open.
+    bool quiet(std::chrono::milliseconds wait);
     /// Whether a STOP came, or the input ended, since the last forget_stop.
     bool stopped() const { return stop_ || lost_; }
     void forget_stop() { stop_ = false; }

@@ -1,12 +1,14 @@
-// The server's decisions: request lines, what of a prompt is held, where its read stops, a reply window by window, pictures
-// and the lines that go out.
+// The server's decisions: request lines, what of a prompt is held, where its read stops, a reply window by window, pictures,
+// the lines that go out, and which conversations are parked.
 #include "basalt/kernels/logprobs.hpp"
 #include "next/calc/conversation.hpp"
+#include "next/calc/parking.hpp"
 #include "next/calc/picture.hpp"
 #include "next/calc/prompt.hpp"
 #include "next/calc/reply.hpp"
 #include "next/calc/report.hpp"
 #include "next/calc/request.hpp"
+#include "next/data/memory.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -234,6 +236,26 @@ static void moves() {
     CHECK(cells_for(995, 1000, steps) == 1000 && cells_for(0, 200, steps) == 200);   // the context at most
 }
 
+static void parking() {
+    ParkingRules ram, disk;
+    ram.ram = kGiB, ram.most = 4, disk.disk = kGiB;
+    CHECK(shelf_for({100, 0, 0, 0}, {}) == Shelf::None && shelf_for({100, 0, 0, 0}, ram) == Shelf::Ram && shelf_for({0, 0, 0, 0}, ram) == Shelf::None);
+    ram.least = 200;
+    CHECK(shelf_for({100, 0, 0, 0}, ram) == Shelf::None && shelf_for({200, 0, 0, 0}, ram) == Shelf::Ram);
+    CHECK(shelf_for({8191, 0, 0, 0}, disk) == Shelf::None && shelf_for({8192, 0, 0, 0}, disk) == Shelf::Disk);
+    CHECK(shelf_for({20000, 19000, 19000, 0}, disk) == Shelf::None && shelf_for({20000, 19000, 2000, 0}, disk) == Shelf::Disk);   // its next turn; a branch
+    CHECK(!worth_disk({20000, 19000, 0, 15000}, disk) && worth_disk({20000, 19000, 0, 14000}, disk) && !worth_disk({20000, 19000, 0, 0}, ram));
+    CacheRows r;
+    r.keys.bytes = 100, r.index.bytes = 11;
+    CHECK(parked_bytes({r, r}, 10, 1000, 3) == 222 + 3 * 1040);
+    Options o;
+    o.conversation_cache_mib = 100, o.conversation_cache_disk_mib = 200, o.conversation_cache_min_free_mib = 10;
+    const ParkingRules both = parking_rules(o, kGiB);
+    CHECK(both.ram == 100 * kMiB && both.disk == 200 * kMiB && both.left_free == 2 * kGiB && both.most == 4);
+    o.prompt_cache = 0;
+    CHECK(parking_rules(o, kGiB).ram == 0 && parking_rules(o, kGiB).disk == 0);
+}
+
 int main() {
     moves();
     request_lines();
@@ -245,6 +267,7 @@ int main() {
     windows();
     pictures();
     lines();
+    parking();
     std::printf(g_failed ? "%d failures\n" : "serving_test: ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

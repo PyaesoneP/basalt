@@ -30,7 +30,9 @@ public:
     const uint8_t* use(int index);
     /// Only those whose tokens `prompt` starts with, up to `at` of them.
     void keep_below(const Text& prompt, int64_t at);
+    void clear() { while (!kept_.empty()) drop(0); }
     size_t size() const { return kept_.size(); }
+    const uint8_t* state(size_t index) const { return kept_[index].state; }
 
 private:
     struct Kept {

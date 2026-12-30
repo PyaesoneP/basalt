@@ -4,7 +4,12 @@
 
 #include "models/qwen4exp/next/calc/ngrams.hpp"
 #include "models/qwen4exp/next/data/buffers.hpp"
+#include "models/qwen4exp/next/data/settings.hpp"
+#include "next/data/parking.hpp"
 #include "next/data/program.hpp"
+
+#include <string>
+#include <vector>
 
 namespace basalt::qwen4exp {
 
@@ -12,6 +17,11 @@ namespace basalt::qwen4exp {
 size_t state_bytes(const Spec& s);
 /// The state copied into `host` (save) or back from it, but for those tokens; `layer`: only what that layer leaves (-1: all).
 next::Program state_program(const Spec& s, const State& st, uint8_t* host, bool save, int layer = -1);
+
+/// The caches' rows below `pos`: each attention layer's, then the drafter's.
+std::vector<next::CacheRows> rows_of(const Spec& s, const Settings& set, const State& st, int64_t pos);
+/// What the bytes of the state and of the rows depend on beside the pack.
+std::string state_form(const Settings& set);
 
 /// Where a saved state has them.
 inline Past* past_in(const Spec& s, uint8_t* host) { return reinterpret_cast<Past*>(host + state_bytes(s) - sizeof(Past)); }

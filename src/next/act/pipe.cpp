@@ -113,6 +113,11 @@ bool Pipe::next(Command& out) {
     return true;
 }
 
+bool Pipe::quiet(std::chrono::milliseconds wait) {
+    std::unique_lock lock(mu_);
+    return !came_.wait_for(lock, wait, [&] { return !commands_.empty() || lost_; });
+}
+
 bool Pipe::held(uint64_t handle, std::vector<int32_t>& ids) {
     const std::lock_guard lock(mu_);
     const auto it = held_.find(handle);
