@@ -38,6 +38,7 @@ const std::vector<Option> kTable = {
     {"--expert-profile", &O::expert_profile, "FILE", "the experts' ranking the start places from"},
     {"--expert-profile-save", &O::expert_profile_save, "FILE", "save what the run learned as a ranking here; a start with the file present\n"
                                                                "places from it"},
+    {"--expert-profile-save-every", &O::expert_profile_save_every, "MIN", "and do so every MIN minutes between requests (default 10, 0 = at the end only)", 0, 1e6},
     {"--vram-reserve-mib", &O::vram_reserve_mib, "N", "VRAM left free (default 700)", 0, kMibMost},
     {"--resident-budget-gib", &O::resident_budget_gib, "F", "experts copied into page-locked RAM, the hottest VRAM does not hold (default 0, or what fits\n"
                                                             "beside 8 GiB for a model whose windows also compute them on the card)", 0, 1e6},

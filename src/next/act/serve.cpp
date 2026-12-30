@@ -109,6 +109,7 @@ private:
     void begin_score(Job& j);
     void respell(Job& j);
 
+    void save_now_and_then();
     bool next(Command& c);
     int64_t go_back(const Text& prompt, const Resume& held);
     int64_t read(const Job& j, int64_t from, Clock::time_point t0);
@@ -136,6 +137,7 @@ private:
     program::serve::ConsoleStats console_;
     Pipe pipe_;
     RamGuard ram_;
+    Clock::time_point saved_ = Clock::now();   // what the engine learned of its experts
 };
 
 // ---- commands
@@ -163,12 +165,19 @@ bool Server::answer() {
     return true;
 }
 
+void Server::save_now_and_then() {
+    if (o_.expert_profile_save_every <= 0 || ms_since(saved_) < 60e3 * (double) o_.expert_profile_save_every) return;
+    engine_.save_learned("between requests");
+    saved_ = Clock::now();
+}
+
 bool Server::command(const Command& c) {
     refuse_if(c.error);
     const std::vector<std::string> words = words_of(c.line);
     const std::string name = words.empty() ? "" : words[0];
     const uint64_t handle = words.size() > 1 ? std::strtoull(words[1].c_str(), nullptr, 10) : 0;
     if (name == "QUIT") return engine_.save_learned("QUIT"), false;
+    save_now_and_then();
     if (name == "STATS") return console_.on = true, tell_console(true), true;
     if (name == "PFREE") return pipe_.release(handle), true;
     if (name == "ENC") return encode(words), true;

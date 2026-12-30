@@ -24,6 +24,7 @@ struct Options {
     int64_t kv_resident = 0, vram_reserve_mib = 700, ram_reserve_mib = 2048;
     int64_t expert_cache = 0;           ///< -1 and 0: what fits
     std::string expert_profile, expert_profile_save;
+    int64_t expert_profile_save_every = 10;
     double resident_budget_gib = 0, direct_cache_gib = 0;
     int64_t adapt_every = 1, adapt_swaps = 96;
     double adapt_decay = 0.85;
