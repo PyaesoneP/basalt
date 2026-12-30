@@ -19,105 +19,96 @@ def checked_return_progress(req: dict) -> bool:
     return bool(value) and bool(req.get("stream"))
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None):
-    cid, created = live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
-    model = svc.model
+class ChatChunks:
+    """A chat reply's chunks, from what the service says of it."""
 
-    want_lp = req.get(LOGPROBS_KEY) is not None
-    # tokens' logprobs not yet sent with a chunk: the answer's (OpenAI's `content`), and Basalt's own
-    # `reasoning_content` and `tool_calls` (per call index), each riding the next chunk
-    lps: list[dict] = []
-    lps_reasoning: list[dict] = []
-    lps_tools: dict[int, list[dict]] = {}
+    def __init__(self, cid: str, created: int, model: str, want_lp: bool):
+        self.head = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model}
+        self.want_lp = want_lp
+        # tokens' logprobs not yet sent with a chunk: the answer's (OpenAI's `content`), and Basalt's own
+        # `reasoning_content` and `tool_calls` (per call index), each riding the next chunk
+        self.lps: tuple[list, list, dict] = ([], [], {})
+        self.calls = 0
+        self.streamed: dict[str, int] = {}      # tool call id -> index, for calls sent piece by piece
+        self.finished: set[str] = set()         # ... and the ones whose final tool_call came
+        self.progress = None                    # the last prompt_progress sent
 
-    def chunk(delta, finish=None):
+    def chunk(self, delta: dict, finish: str | None = None) -> dict:
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
-        if want_lp and (lps or lps_reasoning or lps_tools or delta.get("content") or finish):
-            choice["logprobs"] = logprobs_part(lps, lps_reasoning, lps_tools)
-            lps.clear()
-            lps_reasoning.clear()
-            lps_tools.clear()
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [choice]}
+        if self.want_lp and (any(self.lps) or delta.get("content") or finish):
+            choice["logprobs"] = logprobs_part(*self.lps)
+            self.lps = ([], [], {})
+        return {**self.head, "choices": [choice]}
 
-    progress = checked_return_progress(req)
-    sent = None                                    # the last prompt_progress sent
-
-    def progress_chunk(final=False):
-        """llama.cpp's way: a chunk with an empty assistant delta that carries `prompt_progress`; None when it says
+    def progressed(self, p: dict | None, final: bool = False) -> list[dict]:
+        """llama.cpp's way: a chunk with an empty assistant delta that carries `prompt_progress`; none when it says
         nothing new.  `final`: the read is over, so processed is the whole prompt."""
-        nonlocal sent
-        p = svc.prompt_progress(None if ids is None else len(ids))
-        if p is None or (final and p["processed"] == p["total"] and sent == p):
-            return None
-        if final:
+        if p is not None and final:
             p = {**p, "processed": p["total"]}
-        if p == sent:
-            return None
-        sent = p
-        c = chunk({"role": "assistant", "content": None})
-        c["prompt_progress"] = p
-        return c
+        if p is None or p == self.progress:
+            return []
+        self.progress = p
+        return [{**self.chunk({"role": "assistant", "content": None}), "prompt_progress": p}]
 
-    yield chunk({"role": "assistant", "content": ""})
-    reading = progress                             # the prompt is still being read
-    calls = 0
-    streamed = {}                                  # tool call id -> index, for calls sent piece by piece
-    finished = set()                               # ... and the ones whose final tool_call came
+    def logprobs(self, channel: str, entry: dict, index: int | None) -> None:
+        content, reasoning, tools = self.lps
+        (content if channel == "content" else reasoning if channel == "reasoning" else tools.setdefault(index, [])).append(entry)
+
+    def _call(self, index: int, function: dict, call_id: str | None = None) -> dict:
+        named = {"id": call_id, "type": "function"} if call_id else {}
+        return self.chunk({"tool_calls": [{"index": index, **named, "function": function}]})
+
+    def event(self, ev: Event) -> list[dict]:
+        if ev.kind in ("reasoning", "content"):
+            return [self.chunk({"reasoning_content" if ev.kind == "reasoning" else "content": ev.text})] if ev.text else []
+        if ev.kind == "tool_args":
+            return [self._call(self.streamed[ev.call.id], {"arguments": ev.text})]
+        if ev.kind == "tool_call" and ev.call.id in self.streamed:
+            self.finished.add(ev.call.id)
+            return []
+        index, self.calls = self.calls, self.calls + 1
+        if ev.kind == "tool_start":
+            self.streamed[ev.call.id] = index
+            return [self._call(index, {"name": ev.call.name, "arguments": ""}, ev.call.id)]
+        return [self._call(index, {"name": ev.call.name, "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}, ev.call.id)]
+
+    def done(self, x: dict, prompt_tokens: int) -> list[dict]:
+        rest = [self.chunk({})] if any(self.lps) else []   # tokens whose text a stop string or the end held back
+        # a call whose final tool_call never came was cut off: not "tool_calls"
+        whole = self.calls and self.streamed.keys() <= self.finished
+        finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+        last = self.chunk({}, finish)
+        last["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": x["completion_tokens"],
+                         "total_tokens": prompt_tokens + x["completion_tokens"],
+                         # prompt tokens served from the conversation cache
+                         "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, prompt_tokens)}}
+        if x.get("timings"):
+            last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+        return [*rest, last]
+
+
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None):
+    """The chunks as they come, and None as a heartbeat."""
+    chunks = ChatChunks(live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time()), svc.model,
+                        req.get(LOGPROBS_KEY) is not None)
+    reading = checked_return_progress(req)         # the prompt is still being read, and the client asked how far
+
+    def progress(final=False):
+        return chunks.progressed(svc.prompt_progress(None if ids is None else len(ids)), final) if reading else []
+
+    yield chunks.chunk({"role": "assistant", "content": ""})
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
                            stream_tools=bool(req.get("stream"))):
-        if reading and kind != "ping":
-            reading = False                        # the first answer: the read is over
-            c = progress_chunk(final=True)
-            if c is not None:
-                yield c
         if kind == "ping":
-            c = progress_chunk() if reading else None
-            if c is not None:
-                yield c
+            yield from progress()
             yield None
-        elif kind == "logprobs":
-            channel, entry, index = x
-            if channel == "content":
-                lps.append(entry)
-            elif channel == "reasoning":
-                lps_reasoning.append(entry)
-            else:
-                lps_tools.setdefault(index, []).append(entry)
-        elif kind == "event":
-            ev: Event = x
-            if ev.kind == "reasoning" and ev.text:
-                yield chunk({"reasoning_content": ev.text})
-            elif ev.kind == "content" and ev.text:
-                yield chunk({"content": ev.text})
-            elif ev.kind == "tool_start":
-                streamed[ev.call.id] = calls
-                calls += 1
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
-            elif ev.kind == "tool_args":
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
-            elif ev.kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
-            elif ev.kind == "tool_call":
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
-                calls += 1
+            continue
+        yield from progress(final=True)            # the first answer: the read is over
+        reading = False
+        if kind == "logprobs":
+            chunks.logprobs(*x)
         else:
-            # a call whose final tool_call never came was cut off: not "tool_calls"
-            if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
-                yield chunk({})
-            whole = calls and streamed.keys() <= finished
-            finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
-            last = chunk({}, finish)
-            last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
-                             "total_tokens": len(ids) + x["completion_tokens"],
-                             # prompt tokens served from the conversation cache
-                             "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))}}
-            if x.get("timings"):
-                last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
-            yield last
+            yield from chunks.event(x) if kind == "event" else chunks.done(x, len(ids))
 
 
 def _is_json(text: str) -> bool:
