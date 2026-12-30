@@ -171,7 +171,7 @@ void Reader::run_layer(const Pass& g, int layer, size_t chunk) {
     card_.run(mixer_program(g.c, b_, io_, at, layer, normed_));
     if (chunk + 1 == g.g.chunks.size()) card_.run(cache_rows_program(g.c, b_, layer, g.g.pos, g.g.pos + g.g.rows, false));
     run_experts(g, layer, at, chunk + 1 == g.g.chunks.size());
-    normed_ = waits == nullptr && norms_next(s_, layer);
+    normed_ = waits == nullptr && norms_next(model_.weights(), layer);
     card_.run(update_program(g.c, b_, at, layer, normed_));
     if (last_layer && g.job.last != nullptr) run_drafter(g, at);
     else if (!last_layer && waits != nullptr) card_.run(rows_out_program(s_, b_, at, waits));

@@ -161,7 +161,7 @@ void programs() {
         check(cut.size() == p.size() + 2 * saved + (delta ? 4 : 2), "at a save only what carries the state from row to row stops");
         check(launches_of(cut, delta ? "gdn_recurrence" : "native_qsa_indexer_append_batch") == 3 && launches_of(cut, "row_product") == launches_of(p, "row_product"),
               "and the products take all rows at once");
-        check(norms_next(s, l) == (l + 1 < (int) s.layers.size() && !s.layers[(size_t) l + 1].ngram), "the n-gram rows come before the next norm");
+        check(norms_next(c.w, l) == (l + 1 < (int) s.layers.size() && !s.layers[(size_t) l + 1].ngram), "the n-gram rows come before the next norm");
         check(update_program(c, b, here, l, false).size() == 2, "the experts' sum, and its way into the streams");
     }
     Settings split = set;

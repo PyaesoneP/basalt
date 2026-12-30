@@ -9,6 +9,7 @@
 #include "models/qwen4exp/next/calc/spec.hpp"
 #include "models/qwen4exp/next/calc/staging.hpp"
 #include "models/qwen4exp/next/calc/state.hpp"
+#include "models/qwen4exp/next/calc/steering.hpp"
 #include "models/qwen4exp/next/calc/warm.hpp"
 #include "models/qwen4exp/next/calc/weights.hpp"
 #include "models/qwen4exp/next/calc/window.hpp"
@@ -283,6 +284,41 @@ void ropes() {
     check(rope().type == Type::None && read_flags(f, s).refusal.empty(), "but for the flag that turns it off");
 }
 
+void steering() {
+    const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
+    Spec s = pack.spec;
+    s.width = 2;
+    next::Options o;
+    o.control_vectors = {"a"}, o.control_vectors_scaled = {"dir:b:0.5,c:2"}, o.control_vector_layers = {"2", "5"}, o.cvec_mode = "project";
+    SteeringFlags f = steering_flags(o);
+    check(f.error.empty() && f.files.size() == 3 && f.files[1] == std::pair<std::string, float>("dir:b", 0.5f) && f.first == 2 && f.last == 5 && f.project, "the flags");
+    const VectorFile one{"one", "", {{0, {9, 9}}, {3, {3, 0}}, {4, {0, 0}}, {900, {1, 1}}}, 1}, two{"two", "", {{3, {0, 8}}, {7, {1, 1}}}, 0.5f};
+    Steering v = steering_of({one, two}, f, s);
+    check(v.error.empty() && v.strengths[3] == 5 && v.directions[6] == 0.6f && v.directions[7] == 0.8f && v.name == "project:2-5", "files scaled and summed, to length 1");
+    check(v.strengths[0] == 0 && v.strengths[4] == 0 && v.strengths[7] == 0, "neither the first layer, one of no length, nor one out of the range");
+    f.single = 3;
+    v = steering_of({one, two}, f, s);
+    check(v.strengths[2] == 5 && v.strengths[5] == 5 && v.directions[10] == 0.6f && v.name == "project:2-5:single3", "one layer's for all");
+    f = steering_flags({});
+    v = steering_of({one, two}, f, s);
+    check(v.strengths[3] == 1 && v.directions[6] == 3 && v.directions[7] == 4 && v.strengths[7] == 1 && v.last == (int) s.layers.size() - 1, "added as they are");
+    const VectorFile none{"none", "", {{0, {1, 1}}}, 1}, narrow{"narrow", "", {{1, {1}}}, 1};
+    check(!steering_of({none}, f, s).error.empty() && !steering_of({narrow}, f, s).error.empty(), "no direction, or of another width");
+    o.control_vectors_scaled = {"b"};
+    check(!steering_flags(o).error.empty(), "a scale is missing");
+
+    const Settings set = given(2, 0);
+    next::Cursor at{1 << 20}, ram{1ull << 40}, mapped{1ull << 41};
+    Weights w = place_weights(pack, true, at, ram).at;
+    const Work work = lay_work(pack.spec, set, at);
+    const ExpertTables t = lay_tables(pack.spec, set, 100, 0, at);
+    const Exchange x = lay_exchange(pack.spec, set, mapped);
+    w.layers[3].steered = w.layers.back().steered = true;
+    const Card c{pack.spec, w, work.state, work.records, t, x, set.rope, 46, false};
+    const std::string main = steps(window_program(c, work.window, 2), kMain);
+    check(count(main, "dec_moe_combine cvec_apply ") == 2 && count(main, "cvec_apply") == 2, "a steered layer's update goes in before the vector, not with the next read");
+}
+
 void drafts() {
     const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
     const Spec& s = pack.spec;
@@ -428,6 +464,7 @@ int main() {
     window();
     forms();
     ropes();
+    steering();
     drafts();
     inputs();
     ngrams();

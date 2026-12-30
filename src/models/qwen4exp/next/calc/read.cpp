@@ -4,6 +4,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -319,13 +320,17 @@ Program batch_program(const Card& c, const ReadBuffers& b, int layer, const std:
     return p;
 }
 
-bool norms_next(const Spec& s, int layer) { return layer + 1 < (int) s.layers.size() && !s.layers[(size_t) layer + 1].ngram; }
+bool norms_next(const Weights& w, int layer) {
+    return layer + 1 < (int) w.layers.size() && !w.layers[(size_t) layer + 1].layer.ngram && !w.layers[(size_t) layer].steered;
+}
 
 Program update_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int layer, bool norm_next) {
     Program p;
     const Reading r{c, b, at, p};
     r.main().launch<&pk::moe_combine>(b.pairs, b.pair_at, b.share, b.shared, b.shared_weight, b.update, at.rows);
     r.write(norm_next ? &c.w.layers[(size_t) layer + 1].mixer_read : nullptr);
+    if (c.w.layers[(size_t) layer].steered)
+        r.main().launch<&bk::cvec_apply>(r.streams(), (int64_t) layer, at.rows, c.spec.hyper(), nullptr, 0, nullptr, 0, false);
     return p;
 }
 

@@ -21,14 +21,18 @@ public:
     const Settings& settings() const { return settings_; }
     const Weights& weights() const { return plan_.at; }
     const core::ModelFile& file() const { return file_; }
+    /// What a client is told of the control vector; empty: there is none.
+    const std::string& steering() const { return steering_; }
 
 private:
     void load();
+    void steer(const SteeringFlags& flags);
 
     core::ModelFile file_;
     Pack pack_;
     Settings settings_;
     WeightPlan plan_;
+    std::string steering_;
     next::Region card_, ram_;
 };
 

@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/rope_scaling.hpp"
 #include "models/qwen4exp/next/data/spec.hpp"
+#include "models/qwen4exp/next/data/steering.hpp"
 #include "next/data/vram_tier.hpp"
 
 #include <string>
@@ -52,6 +53,7 @@ struct Flags {
     int64_t short_read = 0;            ///< --short-read
     int64_t prompt_cache_every = 0;    ///< --prompt-cache-every
     NgramReads ngrams;                 ///< --ple-*
+    SteeringFlags steering;            ///< --control-vector*, --cvec-*
     bool vision = false;               ///< --vision
     bool vision_external = false;      ///< --vision-external
 };

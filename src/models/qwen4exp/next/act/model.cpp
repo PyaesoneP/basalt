@@ -3,10 +3,13 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/platform/file.hpp"
+#include "models/qwen4exp/next/act/vector_file.hpp"
 #include "models/qwen4exp/next/calc/draft.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/calc/spec.hpp"
+#include "models/qwen4exp/next/calc/steering.hpp"
 #include "models/qwen4exp/next/calc/weights.hpp"
 #include "models/qwen4exp/next/calc/window.hpp"
 #include "models/qwen4exp/shape_meta.hpp"
@@ -87,6 +90,7 @@ Model::Model(const std::string& path, const Flags& flags) : pack_(open_pack(file
     on_card.at = card_.at(), in_ram.at = ram_.at();
     plan_ = place_weights(pack_, drafts, on_card, in_ram);
     load();
+    if (!flags.steering.files.empty()) steer(flags.steering);
     basalt::log::info("basalt qwen4exp", "weights: %.2f GiB on the card, the embedding's %.2f GiB in RAM, read in %.1f s",
                       (double) card_.bytes() / (double) next::kGiB, (double) ram_.bytes() / (double) next::kGiB,
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -108,6 +112,25 @@ void Model::load() {
         widen(v.tensor->widen, v.type, reinterpret_cast<const uint16_t*>(values.data() + v.in), v.n, out.data());
         next::check(cudaMemcpy(v.tensor->to, out.data(), out.size() * sizeof(float), cudaMemcpyHostToDevice), "a weight's copy to the card");
     }
+}
+
+/// The control vector's directions onto the card.
+void Model::steer(const SteeringFlags& flags) {
+    const Spec& s = pack_.spec;
+    std::vector<VectorFile> files;
+    for (const auto& [path, scale] : flags.files) {
+        files.push_back(read_vector(path, scale));
+        if (const std::string& hint = files.back().made_for; !hint.empty() && hint != s.arch)
+            basalt::log::warn("basalt qwen4exp", "%s was made for '%s', not %s", path.c_str(), hint.c_str(), s.arch.c_str());
+    }
+    const Steering v = steering_of(files, flags, s);
+    if (!v.error.empty()) throw Failure(v.error, true);
+    std::string err;
+    if (!bk::cvec_upload(v.directions, v.strengths, v.project ? 0 : 1, v.first, v.last, s.width, kStreams, err)) throw Failure(err);
+    int steered = 0;
+    for (size_t l = 0; l < v.strengths.size(); ++l) steered += plan_.at.layers[l].steered = v.strengths[l] != 0;
+    steering_ = v.name;
+    basalt::log::info("basalt qwen4exp", "control vector %s: %d layers steered", v.name.c_str(), steered);
 }
 
 }  // namespace basalt::qwen4exp

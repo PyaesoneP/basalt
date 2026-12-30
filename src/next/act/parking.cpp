@@ -31,8 +31,8 @@ std::vector<core::ConversationImageKey> keys_of(const std::vector<Image>& images
     for (const Image& i : images) keys.push_back({i.start, i.key});
     return keys;
 }
-Text text_of(const ConversationCheckpoint& c) {
-    Text t{c.ids, {}};
+Text text_of(const ConversationCheckpoint& c, bool steered) {
+    Text t{c.ids, {}, steered};
     for (const core::ConversationImageKey& i : c.imgs) t.images.push_back({i.start, i.hash});
     return t;
 }
@@ -45,7 +45,7 @@ int64_t deepest_of(const SavedConversation& c) {
 /// The conversation without its bytes: what it holds, and what each of its checkpoints does.
 SavedConversation named(const Text& live, const Checkpoints& checkpoints) {
     SavedConversation out;
-    out.live.ids = live.ids, out.live.imgs = keys_of(live.images);
+    out.live.ids = live.ids, out.live.imgs = keys_of(live.images), out.cvec = live.steered;
     for (const Text* const held : checkpoints.held()) {
         ConversationCheckpoint c;
         c.source = out.checkpoints.empty() ? ConversationCheckpoint::kRoot : ConversationCheckpoint::kTurnEnd;
@@ -124,18 +124,18 @@ Parking::Parking(Engine& engine, const ParkingRules& rules, const std::string& p
 Parking::Found Parking::find(const Text& prompt) const {
     if (rules_.ram == 0 && rules_.disk == 0) return {};
     const std::vector<core::ConversationImageKey> images = keys_of(prompt.images);
-    const int64_t ram = ram_.best(prompt.ids, images, true).tokens;
-    const int64_t disk = disk_.enabled() ? disk_.best(prompt.ids.data(), prompt.ids.size(), images, true).tokens : 0;
+    const int64_t ram = ram_.best(prompt.ids, images, prompt.steered).tokens;
+    const int64_t disk = disk_.enabled() ? disk_.best(prompt.ids.data(), prompt.ids.size(), images, prompt.steered).tokens : 0;
     return {std::max(ram, disk), disk > ram};
 }
 
 std::unique_ptr<SavedConversation> Parking::take(const Text& prompt, const Found& found) {
     const std::vector<core::ConversationImageKey> images = keys_of(prompt.images);
     if (!found.on_disk) {
-        const core::ConversationCache::Match m = ram_.best(prompt.ids, images, true);
+        const core::ConversationCache::Match m = ram_.best(prompt.ids, images, prompt.steered);
         return m.tokens > 0 ? std::make_unique<SavedConversation>(ram_.take(m.index)) : nullptr;
     }
-    const core::ConversationStore::Match m = disk_.best(prompt.ids.data(), prompt.ids.size(), images, true);
+    const core::ConversationStore::Match m = disk_.best(prompt.ids.data(), prompt.ids.size(), images, prompt.steered);
     const Clock::time_point t0 = Clock::now();
     if (m.tokens == 0 || !admitted(disk_.load_bytes(m), m.tokens)) return nullptr;
     auto out = std::make_unique<SavedConversation>();
@@ -165,13 +165,13 @@ int64_t Parking::put_back(SavedConversation& in, Text& live, Checkpoints& checkp
     for (size_t i = 0; i < rows.size(); ++i) copies(rows[i], in.kv[i], list);
     engine_.copy_rows(list, false);
     engine_.load_state(pos, in.live.state_a.data());
-    live = text_of(in.live);
+    live = text_of(in.live, in.cvec);
     checkpoints.clear();
     for (const ConversationCheckpoint& c : in.checkpoints) {
         if (c.state_a.size() != state) continue;
         uint8_t* const block = checkpoints.take();
         std::memcpy(block, c.state_a.data(), state);
-        checkpoints.keep(text_of(c), block);
+        checkpoints.keep(text_of(c, in.cvec), block);
     }
     const double ms = ms_since(t0);
     basalt::log::info(kTag, "conversation cache: restored %lld tokens in %.1f ms", (long long) pos, ms);

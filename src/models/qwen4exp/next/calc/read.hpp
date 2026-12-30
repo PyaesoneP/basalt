@@ -53,7 +53,7 @@ next::Program batch_program(const Card& c, const ReadBuffers& b, int layer, cons
 /// The layer's update into the streams; `norm_next`: with the norm of the next layer's first read.
 next::Program update_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int layer, bool norm_next);
 /// Whether the next layer's norm can go with this one's update: nothing touches the streams between them.
-bool norms_next(const Spec& s, int layer);
+bool norms_next(const Weights& w, int layer);
 
 /// A chunk's streams between the card and RAM, beside the work on the other set of streams.
 next::Program rows_in_program(const Spec& s, const ReadBuffers& b, const ChunkAt& at, const float* from);

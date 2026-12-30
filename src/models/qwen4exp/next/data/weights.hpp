@@ -43,6 +43,7 @@ struct FfnWeights {
 };
 struct LayerWeights {
     Layer layer;
+    bool steered = false;   ///< a control vector follows its update
     Read mixer_read, ffn_read;
     DeltaNetWeights delta;
     AttentionWeights attn;

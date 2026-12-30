@@ -26,7 +26,8 @@ struct EngineFacts {
     DraftRule drafts;
     size_t state_bytes = 0;    ///< the running state a checkpoint holds
     std::string info;          ///< what a client is told of it: key=value words
-    std::string chosen;        ///< what the start chose for options left out: "name value, name value"
+    std::string steering{};    ///< the control vector it was started with (empty: none)
+    std::string chosen{};      ///< what the start chose for options left out: "name value, name value"
     std::string parked_as{};   ///< what the bytes of its caches and states depend on beside the pack (empty: they are not parked)
     int64_t keep_every = 0;    ///< rows of a prompt after which its state is kept, besides at its turns (0: there alone)
     int64_t index_step = 1;    ///< positions a row of a cache's index stands for

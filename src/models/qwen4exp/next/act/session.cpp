@@ -5,6 +5,7 @@
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -66,6 +67,7 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
       blocks_(card_blocks()), card_({kStreamCount, kEventCount, {kShared, kRing, kKeys, kValues, kIndex, kStage}, {}, true}),
       draws_(card_, (int) s_.vocab, set_.rows), ngrams_(model_->file(), set_.ngrams), caches_(kTag, set_.context, kCacheSteps) {
     facts_.parked_as = state_form(set_), facts_.index_step = attention_shapes(s_).idx_block, facts_.keep_every = set_.keep_every;
+    facts_.steering = model_->steering();
     // what the kernels keep for themselves on the card, before the rest of it is shared out
     bk::rope_scaling_set(set_.rope);
     bk::fused_gr_check();
@@ -421,6 +423,13 @@ void Session::load_state(int64_t pos, const uint8_t* from) {
 next::ExpertUse Session::expert_use() const {
     const next::ExpertCounts n = experts_->counts();
     return {n.card, n.card + n.staged + n.cpu};
+}
+
+void Session::steer(bool on) {
+    if (model_->steering().empty() || on == bk::cvec_enabled()) return;
+    finish_commit();
+    card_.finish_all();
+    bk::cvec_set_enabled(on);
 }
 
 void Session::leave_free(uint64_t bytes) {

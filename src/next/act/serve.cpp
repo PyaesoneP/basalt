@@ -342,6 +342,7 @@ Job Server::read_job(const Command& c) {
     begin_grammar(j);
     begin_score(j);
     place(j);
+    j.prompt.steered = f_.steering.empty() || j.ask.steering != 0;
     std::string refusal;
     const int64_t n = (int64_t) j.prompt.ids.size();
     j.want = room_to_write(n, j.ask.max_new, c.text && j.ask.clip != 0, f_.context, refusal);
@@ -422,6 +423,7 @@ int64_t Server::go_back(const Text& prompt, const Resume& held) {
     const uint8_t* const state = to.checkpoint >= 0 ? checkpoints_.use(to.checkpoint) : nullptr;
     checkpoints_.keep_below(prompt, to.at);   // the prompt's rows go over what the others point to
     if (state != nullptr) engine_.load_state(to.at, state);
+    engine_.steer(prompt.steered);
     return to.at;
 }
 
@@ -448,7 +450,7 @@ int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
                 checkpoints_.give_back(stops.to[i]);
                 continue;
             }
-            Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + stops.at[i]}, {}};
+            Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + stops.at[i]}, {}, j.prompt.steered};
             for (const Image& image : j.prompt.images)
                 if (image.start < stops.at[i]) held.images.push_back(image);
             checkpoints_.keep(std::move(held), stops.to[i]);
@@ -538,7 +540,7 @@ Text Server::write(Job& j, Report& out) {
     }
     out.made = r.sent, out.windows = r.windows, out.offered = r.offered, out.accepted = r.accepted, out.finish = r.finish;
     if (const std::string line = width_text(widths); !line.empty()) log::info(kTag, "%s", line.c_str());
-    return {std::move(r.held), j.prompt.images};
+    return {std::move(r.held), j.prompt.images, j.prompt.steered};
 }
 
 /// Scores the tokens after the prompt, given ones, in place of a reply.
@@ -565,10 +567,10 @@ Text Server::score(const Job& j, Report& out) {
         ++out.windows;
         emit_text(lines);
         core::progress_beat();
-        if (halted()) return out.finish = "cancel", Text{std::move(held), {}};
+        if (halted()) return out.finish = "cancel", Text{std::move(held), {}, j.prompt.steered};
     }
     if (!gate.finish(err)) throw Failure(err);
-    return {std::move(held), {}};
+    return {std::move(held), {}, j.prompt.steered};
 }
 
 /// What is left on the card once everything has its memory.

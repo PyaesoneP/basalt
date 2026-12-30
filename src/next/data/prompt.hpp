@@ -13,10 +13,11 @@ struct Image {
     bool operator==(const Image&) const = default;
 };
 
-/// Tokens with the pictures among them.
+/// Tokens with the pictures among them, and whether the control vector applied, where there is one.
 struct Text {
     std::vector<int32_t> ids;
     std::vector<Image> images;
+    bool steered = true;
 };
 
 /// A pack's control tokens. -1: it has none.

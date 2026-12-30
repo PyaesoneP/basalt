@@ -42,6 +42,7 @@ ChunkRows chunk_rows(const std::string& text) {
 
 std::string refusal(const Flags& f) {
     if (form_named(f.kv) == nullptr) return "--kv " + f.kv + ": this model's caches are fp16 (the default), int8, k8v4, q4_0 or nvfp4";
+    if (!f.steering.error.empty()) return f.steering.error;
     if (f.kv_resident < 0) return "--kv-resident must be >= 0";
     if (f.read_ahead && f.direct_cache == 0) return "--read-ahead gpu reads into the application cache: it needs --direct-cache-gib";
     const ChunkRows chunk = chunk_rows(f.prefill);
@@ -93,6 +94,11 @@ std::vector<next::Option> own_options() {
         {"--yarn-beta-fast", &O::yarn_beta_fast, "F", "where that mix starts (default 32)", 1e-6, 1e6},
         {"--yarn-beta-slow", &O::yarn_beta_slow, "F", "and where it ends (default 1)", 1e-6, 1e6},
         {"--mtp-window", &O::mtp_window, "N", "the positions before its own a draft attends to (default 32768, 0 = all)", 0, 1ull << 40},
+        {"--control-vector", &O::control_vectors, "FILE", "a control vector (GGUF) on the streams after each layer; may be given again"},
+        {"--control-vector-scaled", &O::control_vectors_scaled, "FILE:SCALE,...", "the same, each times its scale"},
+        {"--control-vector-layer-range", &O::control_vector_layers, "FIRST LAST", "the layers it applies to (default: all but the first)"},
+        {"--cvec-mode", &O::cvec_mode, "add|project", "add the direction, or take it out of the streams (default add)"},
+        {"--cvec-dir", &O::cvec_dir, "per-layer|single:L", "with project: each layer's own direction, or layer L's for all"},
         {"--mtp-max-t", &O::mtp_max_t, "N", "windows of the drafter's own have at most N tokens, those of a repeat in the text up to --spec\n"
                                             "(default 0: --spec for the drafter, two more for a repeat)", 0, 64},
         {"--prefill", &O::prefill, "CHUNK", "the rows of a prompt chunk (0: prompts are read in windows); auto: as many as fit; auto:N: at most N\n"

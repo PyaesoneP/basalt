@@ -4,6 +4,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -110,7 +111,7 @@ void Window::mixer(int l) const {
     const LayerWeights& w = layer(l);
     if (w.layer.ngram) ngram_join(c.w.ngram);
     bk::HcFusedArgs h = read(w.mixer_read, w.ffn_read.norm);
-    h.apply = l > 0 && !w.layer.ngram;
+    h.apply = l > 0 && !w.layer.ngram && !layer(l - 1).steered;
     h.bo_prev = s.update, h.inj_prev = s.ffn_inject, h.inject_out = s.mixer_inject;
     h.xq = s.blocks, h.next_early = true;
     main().starting(h.apply ? Start::Overlap : Start::OverlapInner).launch<&bk::hc_fused_read>(h);
@@ -270,11 +271,16 @@ void Window::experts(int l) const {
     main().wait(kRingJoin);
     main().launch<&bk::dec_moe_combine>(s.pairs, c.io.results, m, s.share, s.shared, s.update, c.spec.width, c.spec.used, rows, ring,
                                         kHere, c.io.done, t.cpu_seen, nullptr, c.looks_ahead);
+    // (the first layer has no direction: the n-gram rows join its update)
+    if (layer(l).steered)
+        main().launch<&bk::cvec_apply>(s.streams, (int64_t) l, rows, c.spec.hyper(), s.update, c.spec.width, s.ffn_inject, kStreams, true);
 }
 
 void Window::head() const {
     if (commits_beside(layers() - 2) && !commits_late(layer(layers() - 1).layer)) main().wait(kLazyJoin);
-    main().launch<&bk::hc_fused_read>(head_read(c.w.head_read));
+    bk::HcFusedArgs h = head_read(c.w.head_read);
+    h.apply = !layer(layers() - 1).steered;
+    main().launch<&bk::hc_fused_read>(h);
     product(main(), c.w.head.m, s.blocks, s.logits);
 }
 

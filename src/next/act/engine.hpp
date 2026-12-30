@@ -39,6 +39,8 @@ public:
 
     /// Runs rows [pos, pos + rows) and draws each: `rows` picks, valid until the next window.
     virtual const int32_t* window(const int32_t* tokens, int rows, int64_t pos, const Drawing& d) = 0;
+    /// Whether the control vector applies from here on. The conversation goes on only as it began.
+    virtual void steer(bool /*on*/) {}
     /// Added to the logits of the windows that follow, [vocab]; null: nothing.
     virtual void set_bias(const float* bias) = 0;
     /// Row `row` of the last window drawn again, with `bias` in place of the windows' (null: with theirs).

@@ -63,6 +63,7 @@ static void held() {
     CHECK(!continues({{1, 2, 3, 9, 9, 4, 5}, {{3, 77}}}, prompt));   // the last token always starts the first window
     CHECK(!continues({{1, 2, 4}, {}}, prompt) && !continues({{}, {}}, prompt));
     CHECK(!continues({{1, 2, 3, 9, 9}, {{3, 78}}}, prompt) && !continues({{1, 2, 3, 9}, {}}, prompt));   // another picture
+    CHECK(!continues({{1, 2, 3}, {}, false}, prompt));   // read without the control vector
 
     const Text live{{1, 2}, {}}, shorter{{1}, {}}, longer{{1, 2, 3}, {}}, other{{7}, {}};
     Resume r = resume_point(&live, {&shorter, &other}, prompt);

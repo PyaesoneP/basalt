@@ -14,7 +14,7 @@ constexpr int64_t kKeptFree = 8;   // positions of the context no request may us
 
 bool continues(const Text& held, const Text& prompt) {
     const size_t n = held.ids.size();
-    if (n < 1 || n + 1 > prompt.ids.size() || !std::equal(held.ids.begin(), held.ids.end(), prompt.ids.begin())) return false;
+    if (held.steered != prompt.steered || n < 1 || n + 1 > prompt.ids.size() || !std::equal(held.ids.begin(), held.ids.end(), prompt.ids.begin())) return false;
     const auto below = std::partition_point(prompt.images.begin(), prompt.images.end(), [&](const Image& i) { return i.start < (int64_t) n; });
     return std::equal(held.images.begin(), held.images.end(), prompt.images.begin(), below);
 }
@@ -32,7 +32,7 @@ Respelled respelled(const Text& held, const Text& prompt, int64_t want, int64_t 
                     const std::function<std::string_view(int32_t)>& bytes) {
     using namespace program::serve;
     Respelled out;
-    if (!held.images.empty() || !prompt.images.empty()) return out;
+    if (!held.images.empty() || !prompt.images.empty() || held.steered != prompt.steered) return out;
     const int64_t n = (int64_t) prompt.ids.size();
     const HeldMeet meet = meet_held(prompt.ids.data(), n, held.ids.data(), (int64_t) held.ids.size(), true, bytes);
     if (!meet.respelled() || !respell_fits(meet.held + n - meet.resume, n, want, context)) return out;

@@ -3,6 +3,7 @@
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/next/act/session.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
+#include "models/qwen4exp/next/calc/steering.hpp"
 
 namespace basalt::qwen4exp {
 namespace {
@@ -31,6 +32,7 @@ Flags flags_of(const next::Options& o) {
     f.prompt_cache_every = o.prompt_cache_every, f.ngrams = {o.ple_io == "ram", o.ple_row_cache, (int) o.ple_inflight};
     f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
     f.vision = o.vision, f.vision_external = o.vision_external;
+    f.steering = steering_flags(o);
     return f;
 }
 
