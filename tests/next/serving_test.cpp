@@ -225,12 +225,18 @@ static void lines() {
     f.vocab = 9, f.context = 64, f.max_window = 4, f.drafts.most = 3, f.info = "kv=fp8";
     Options o;
     o.spec = 4;
-    CHECK(start_lines(f, o, {2, 3}, true, "1.0", "abc", {{0, 1, 2, 5}, {7}}) ==
-          "INFO logit_bias=9 context=64 spec=4 mtp_max=3 lookup=0 engine=1.0\nINFO eos_ids=2,3\nINFO text_prompt=1\n"
+    const ExpertMemory m{100, 200, 300ull << 20, 600ull << 20, 5ull << 30};
+    CHECK(memory_line(m, 700, 1ull << 30) ==
+          "VRAM reserve_mib=700 expert_slots=100 expert_slots_full=200 expert_cache_mib=300 expert_cache_full_mib=600 vram_free_mib=1024\n");
+    CHECK(read_reserve({"VRAM"}, 700) == 700 && read_reserve({"VRAM", "4096"}, 700) == 4096);
+    CHECK(read_reserve({"VRAM", "-1"}, 700) == -1 && read_reserve({"VRAM", "4x"}, 700) == -1 && read_reserve({"VRAM", "1", "2"}, 700) == -1);
+    CHECK(start_lines(f, m, 1ull << 30, o, {2, 3}, true, "1.0", "abc", {{0, 1, 2, 5}, {7}}) ==
+          "INFO logit_bias=9 context=64 spec=4 mtp_max=3 lookup=0 engine=1.0\n"
+          "INFO expert_slots=100 expert_cache_mib=300 ram_experts_mib=5120 vram_free_mib=1024 vram_elastic=1\nINFO eos_ids=2,3\nINFO text_prompt=1\n"
           "INFO commit=abc cpu_l3=0-2,5;7\nINFO kv=fp8\n");
     CHECK(chosen_text(-1, "", 0).empty() && chosen_text(1.16, "auto", 15) == "resident 1.2 GB, pool-affinity auto, pool-workers 15");
     f.chosen = chosen_text(-1, "auto", 0);
-    CHECK(start_lines(f, o, {}, false, "1.0", "abc", {}).starts_with("auto flags: pool-affinity auto\nINFO logit_bias=9"));
+    CHECK(start_lines(f, m, 0, o, {}, false, "1.0", "abc", {}).starts_with("auto flags: pool-affinity auto\nINFO logit_bias=9"));
 }
 
 static void moves() {

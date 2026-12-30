@@ -107,6 +107,7 @@ void Session::open_tier() {
         reader_.reset();
         basalt::log::warn(kTag, "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
+    if (reader_) least_tier_ = experts_->tiers().tier().at[(size_t) s_.experts] + next::kMiB;   // (and what the products load past it)
 }
 
 Session::~Session() {
@@ -209,7 +210,7 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
     if (n < 1) return;
     if (pos + n > set_.context) throw Failure("mistral5: the prompt runs past the context", true);
     fit(pos + std::max(n, total), true);
-    if (reader_ != nullptr && n >= kLayersFrom) {
+    if (reader_ != nullptr && n >= kLayersFrom && experts_->tiers().slots() >= s_.experts) {
         const std::vector<ReadGroup> groups = reader_->prepare(pos, n, stops.at);
         settle_at(pos);
         c_.known = false;
@@ -268,6 +269,16 @@ std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>& f
 next::ExpertUse Session::expert_use() const {
     const next::ExpertCounts n = experts_->counts();
     return {n.card, n.card + n.staged + n.cpu};
+}
+
+void Session::leave_free(uint64_t bytes) {
+    card_.finish_all();
+    caches_.leave_free(bytes, least_tier_);
+}
+
+void Session::sleep() {
+    card_.finish_all();
+    caches_.sleep();
 }
 
 std::string Session::work_line() {

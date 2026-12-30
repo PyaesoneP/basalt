@@ -30,6 +30,10 @@ int64_t rows_within(const Spec& s, const Settings& set, uint64_t room, int64_t t
 
 }  // namespace
 
+uint64_t least_tier(const Spec& s, const Settings& set) {
+    return (kPassing * s.max_blob + buffers(s, set, kGrid, kGrid, false)) / kLentPercent * 100 + 100;
+}
+
 ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier) {
     const uint64_t room = tier / 100 * kLentPercent, passing = kPassing * s.max_blob;
     const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;   // (a blob's room is lost where the ring turns)

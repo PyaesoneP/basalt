@@ -20,6 +20,8 @@ constexpr int kMostReadRows = 32768;
 /// From here on a group reads its layers' experts whole and ahead of their routing: nearly all of them are routed.
 constexpr int64_t kWholeLayers = 2048;
 
+/// The least tier that a chunk can borrow from.
+uint64_t least_tier(const Spec& s, const Settings& set);
 /// `n` rows with a tier of `tier` bytes to borrow from: in one chunk where it fits, for an expert is widened once for each
 /// chunk; else in groups of chunks that each find a layer's experts in the ring.
 ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier);

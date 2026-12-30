@@ -86,6 +86,7 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
                                       pool.workers > 0 ? 0 : experts_->workers());
     // the more of the experts the CPU reads from RAM, the more a row costs
     facts_.drafts.caution = core::draft_cum_scale((float) ((double) experts_->tiers().ram_bytes() / (double) (s_.layers.size() * (size_t) s_.experts) / 1e6));
+    if (reader_) least_tier_ = least_tier(s_, set_);
     ngrams_.stay_awake();
 }
 
@@ -418,6 +419,18 @@ void Session::load_state(int64_t pos, const uint8_t* from) {
 next::ExpertUse Session::expert_use() const {
     const next::ExpertCounts n = experts_->counts();
     return {n.card, n.card + n.staged + n.cpu};
+}
+
+void Session::leave_free(uint64_t bytes) {
+    finish_commit();
+    card_.finish_all();
+    caches_.leave_free(bytes, least_tier_);
+}
+
+void Session::sleep() {
+    finish_commit();
+    card_.finish_all();
+    caches_.sleep();
 }
 
 std::string Session::work_line() {

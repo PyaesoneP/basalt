@@ -68,6 +68,13 @@ public:
     virtual Film encode_video(const std::string& path, const vision::VideoOptions& ask);
 
     virtual ExpertUse expert_use() const = 0;
+    virtual ExpertMemory expert_memory() const = 0;
+    /// Between requests: the experts' slots leave `bytes` of the card free from now on, or as much as they can, and take back
+    /// what is free beyond that.
+    virtual void leave_free(uint64_t bytes) = 0;
+    /// The process is about to be suspended, with as little on the card as it can: nothing else until it wakes.
+    virtual void sleep() = 0;
+    virtual void wake() = 0;
     /// A line for the log on the experts' work since the last one; empty when windows did none.
     virtual std::string work_line() = 0;
     /// What the run learned is written where the options say.

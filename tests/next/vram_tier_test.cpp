@@ -157,6 +157,10 @@ void swaps() {
 }  // namespace
 
 int main() {
+    // the tier has 40, 10 are free, the caches 5 of at most 60 shared
+    check(room_leaving(20, 10, 40, 5, 8, 60) == 35 && room_leaving(48, 10, 40, 5, 8, 60) == 13 && room_leaving(~0ull, 10, 40, 5, 0, 60) == 5,
+          "as much is left free as asked, down to the least a tier is worth");
+    check(room_leaving(5, 40, 10, 5, 8, 60) == 50 && room_leaving(0, 90, 40, 5, 8, 60) == 60, "what is free comes back, up to the start's share");
     swaps();
     ranked();
     sized();

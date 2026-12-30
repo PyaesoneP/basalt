@@ -167,4 +167,13 @@ TextHeader read_text_header(const std::string& line) {
     return h;
 }
 
+int64_t read_reserve(const std::vector<std::string>& words, int64_t at_start) {
+    if (words.size() < 2) return at_start;
+    const std::string& text = words[1];
+    int64_t mib = -1;
+    const auto r = std::from_chars(text.data(), text.data() + text.size(), mib);
+    const bool whole = r.ec == std::errc() && r.ptr == text.data() + text.size() && words.size() == 2;
+    return whole && mib >= 0 && mib <= (int64_t) 1 << 40 ? mib : -1;
+}
+
 }  // namespace basalt::next

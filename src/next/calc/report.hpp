@@ -10,8 +10,10 @@ namespace basalt::next {
 /// What a start chose for the options left out: GiB of experts in RAM (-1: given), the pool's cores ("": given) and its
 /// workers (0: given).
 std::string chosen_text(double ram_gib, const std::string& cores, int workers);
-/// The INFO lines of a start. `drafts`: the most a window has; `l3`: the processors that share each last-level cache.
-std::string start_lines(const EngineFacts& f, const Options& o, const std::vector<int32_t>& ends, bool takes_text,
+/// The answer to VRAM, SLEEP and WAKE: `reserve` MiB asked to be free, `free` bytes are.
+std::string memory_line(const ExpertMemory& m, int64_t reserve, uint64_t free);
+/// The INFO lines of a start. `free`: bytes of the card; `l3`: the processors that share each last-level cache.
+std::string start_lines(const EngineFacts& f, const ExpertMemory& m, uint64_t free, const Options& o, const std::vector<int32_t>& ends, bool takes_text,
                         const std::string& version, const std::string& commit, const std::vector<std::vector<int>>& l3);
 /// `PP <at> <prompt> <ms> <tokens a second>`: the prompt is read as far as `at`, from `from`.
 std::string progress_line(int64_t at, int64_t from, int64_t prompt, double ms);

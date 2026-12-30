@@ -40,6 +40,10 @@ public:
 
     next::ExpertUse expert_use() const override;
     std::string work_line() override;
+    next::ExpertMemory expert_memory() const override { return experts_->tiers().memory(); }
+    void leave_free(uint64_t bytes) override;
+    void sleep() override;
+    void wake() override { caches_.wake(set_.reserve, least_tier_); }
     void save_learned(const char* why) override { experts_->save_profile(why); }
 
 private:
@@ -55,6 +59,7 @@ private:
     const Spec& s_;
     const Settings& set_;
     next::EngineFacts facts_;
+    uint64_t least_tier_ = 0;   // bytes of the VRAM tier a prompt chunk borrows at least
     next::Device card_;
     next::Draws draws_;
     next::Region region_, mapped_, results_;

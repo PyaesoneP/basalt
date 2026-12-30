@@ -227,8 +227,8 @@ void ExpertTiers::open(std::vector<uint64_t> at, uint64_t always) {
     const int64_t least = slots_within(at, usable(always));
     const auto pages = [&](int64_t slots) { return (int64_t) (round_up(at[(size_t) slots] + m_.read_past, granule_) / granule_); };
     std::string err;
-    if (!slots_.open({granule_}, pages((int64_t) at.size() - 1), 1, err) || !slots_.map(least > 0 ? pages(least) : 0, err)) throw Failure(err);
-    slots_.set_extent_cells(1);
+    if (!slots_.open({granule_}, pages((int64_t) at.size() - 1), 1, err)) throw Failure(err);
+    slots_.set_extent_cells(1);   // each page a mapping of its own, for only whole ones are given back
     if (!slots_.map(slots_.max_cells(), err)) throw Failure(err);
     TierChange c = open_tier(m_.layers, m_.experts, m_.live, std::move(at), ranking_);
     const std::vector<InSlot> first = c.fill;
@@ -299,6 +299,25 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     ram_at_.assign(tier_.slot_of.size(), 0);
     places_ = ~0ull;   // read before the first window
     return true;
+}
+
+ExpertMemory ExpertTiers::memory() const {
+    const int64_t most = std::max<int64_t>((int64_t) tier_.at.size() - 1, 0);
+    return {tier_.slots, most, slots_.mapped_bytes(), most > 0 ? round_up(tier_.at.back() + m_.read_past, granule_) : 0, ram_bytes()};
+}
+
+void ExpertTiers::unlock_ram() {
+    std::string err;
+    if (src_.ram().complement_ready() && !src_.ram().unpin_complement(err)) basalt::log::info(m_.tag, "the RAM copy stays page-locked (%s)", err.c_str());
+}
+
+void ExpertTiers::lock_ram() {
+    constexpr int kLockers = 4;
+    if (!src_.ram().complement_unpinned()) return;
+    std::string err;
+    src_.ram().repin_start(kLockers);
+    if (!src_.ram().repin_finish(err)) throw Failure("the RAM copy cannot be page-locked again: " + err);
+    places_ = ~0ull;   // read before the next window
 }
 
 void ExpertTiers::rerank_ram() {

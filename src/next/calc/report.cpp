@@ -1,6 +1,8 @@
 // src/next/calc/report.cpp - see report.hpp.
 #include "next/calc/report.hpp"
 
+#include "next/data/memory.hpp"
+
 #include <algorithm>
 #include <format>
 
@@ -30,13 +32,20 @@ std::string chosen_text(double ram_gib, const std::string& cores, int workers) {
     return out;
 }
 
-std::string start_lines(const EngineFacts& f, const Options& o, const std::vector<int32_t>& ends, bool takes_text,
+std::string memory_line(const ExpertMemory& m, int64_t reserve, uint64_t free) {
+    return std::format("VRAM reserve_mib={} expert_slots={} expert_slots_full={} expert_cache_mib={} expert_cache_full_mib={} vram_free_mib={}\n",
+                       reserve, m.slots, m.slots_most, m.card / kMiB, m.card_most / kMiB, free / kMiB);
+}
+
+std::string start_lines(const EngineFacts& f, const ExpertMemory& m, uint64_t free, const Options& o, const std::vector<int32_t>& ends, bool takes_text,
                         const std::string& version, const std::string& commit, const std::vector<std::vector<int>>& l3) {
     std::string ids, caches;
     for (const int32_t id : ends) ids += (ids.empty() ? "" : ",") + std::to_string(id);
     for (const std::vector<int>& g : l3) caches += (caches.empty() ? "" : ";") + ranges(g);
     return (f.chosen.empty() ? "" : "auto flags: " + f.chosen + "\n") + "INFO logit_bias=" + std::to_string(f.vocab) + " context=" + std::to_string(f.context) + " spec=" + std::to_string(o.spec) +
            " mtp_max=" + std::to_string(f.drafts.most) + " lookup=" + std::to_string(f.drafts.repeats ? o.suffix_draft : 0) + " engine=" + version + "\n" +
+           std::format("INFO expert_slots={} expert_cache_mib={} ram_experts_mib={} vram_free_mib={} vram_elastic=1\n", m.slots, m.card / kMiB, m.ram / kMiB,
+                       free / kMiB) +
            "INFO eos_ids=" + ids + "\n" + (takes_text ? "INFO text_prompt=1\n" : "") +
            "INFO commit=" + commit + (caches.empty() ? "" : " cpu_l3=" + caches) + "\n" +
            (f.info.empty() ? "" : "INFO " + f.info + "\n");

@@ -40,6 +40,13 @@ struct ExpertUse {
     double file_mb = 0;
 };
 
+/// What the experts hold of the card and the RAM.
+struct ExpertMemory {
+    int64_t slots = 0, slots_most = 0;    ///< experts the card has room for, and at the start
+    uint64_t card = 0, card_most = 0;     ///< the bytes of those
+    uint64_t ram = 0;                     ///< the RAM copy's
+};
+
 /// How a window's rows are drawn. `how.counter`: the draw index of its first row; `history`: the tokens the penalties count,
 /// how.penalty_last_n a row.
 struct Drawing {

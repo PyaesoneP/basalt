@@ -23,6 +23,7 @@
 #include "next/calc/reply.hpp"
 #include "next/calc/report.hpp"
 #include "next/calc/request.hpp"
+#include "next/data/memory.hpp"
 #include "program/serve/console_stats.hpp"
 
 #include <algorithm>
@@ -109,7 +110,11 @@ private:
     void begin_score(Job& j);
     void respell(Job& j);
 
+    void leave_free(const std::vector<std::string>& words);
+    void sleep(bool now);
+    void tell_memory(int64_t reserve);
     void save_now_and_then();
+    void write_out();
     bool next(Command& c);
     int64_t go_back(const Text& prompt, const Resume& held);
     int64_t read(const Job& j, int64_t from, Clock::time_point t0);
@@ -137,18 +142,21 @@ private:
     program::serve::ConsoleStats console_;
     Pipe pipe_;
     RamGuard ram_;
+    bool asleep_ = false;
     Clock::time_point saved_ = Clock::now();   // what the engine learned of its experts
 };
 
 // ---- commands
 
+void Server::write_out() {
+    const Busy busy("parking");
+    parking_.write_out(live_.get(), checkpoints_);
+}
+
 /// Waits for the next command. What the end of the process would lose goes to disk once none has come for a while: a client's
 /// next turn usually comes sooner.
 bool Server::next(Command& c) {
-    if (live_ && parking_.on_disk() && pipe_.quiet(kIdle)) {
-        const Busy busy("parking");
-        parking_.write_out(live_.get(), checkpoints_);
-    }
+    if (!asleep_ && live_ && parking_.on_disk() && pipe_.quiet(kIdle)) write_out();
     return pipe_.next(c);
 }
 
@@ -165,6 +173,32 @@ bool Server::answer() {
     return true;
 }
 
+/// VRAM [MIB]: the experts' slots leave so much of the card free, without a number what the start did.
+void Server::leave_free(const std::vector<std::string>& words) {
+    const int64_t mib = read_reserve(words, o_.vram_reserve_mib);
+    if (mib < 0) throw Failure("expected: VRAM [reserve_mib]", true);
+    const Busy busy("vram");
+    sleep(false);
+    engine_.leave_free((uint64_t) mib * kMiB);
+    tell_memory(mib);
+}
+
+/// Before the server has the driver suspend this process, and after it is back.
+void Server::sleep(bool now) {
+    if (now == asleep_) return;
+    if (now && live_ && parking_.on_disk()) write_out();
+    const Busy busy(now ? "sleep" : "wake");
+    if (now) engine_.sleep();
+    else engine_.wake();
+    asleep_ = now;
+    platform::ram_guard_pause(now);   // asleep, the driver keeps the card's memory in RAM
+}
+
+void Server::tell_memory(int64_t reserve) {
+    emit_text(memory_line(engine_.expert_memory(), reserve, Device::free_bytes()));
+    tell_console(true);
+}
+
 void Server::save_now_and_then() {
     if (o_.expert_profile_save_every <= 0 || ms_since(saved_) < 60e3 * (double) o_.expert_profile_save_every) return;
     engine_.save_learned("between requests");
@@ -178,8 +212,11 @@ bool Server::command(const Command& c) {
     const uint64_t handle = words.size() > 1 ? std::strtoull(words[1].c_str(), nullptr, 10) : 0;
     if (name == "QUIT") return engine_.save_learned("QUIT"), false;
     save_now_and_then();
+    if (name == "VRAM") return leave_free(words), true;
+    if (name == "SLEEP" || name == "WAKE") return sleep(name == "SLEEP"), tell_memory(o_.vram_reserve_mib), true;
     if (name == "STATS") return console_.on = true, tell_console(true), true;
     if (name == "PFREE") return pipe_.release(handle), true;
+    if (asleep_) sleep(false);   // the server woke the process for a request
     if (name == "ENC") return encode(words), true;
     if (name == "ENCV") return encode_video(c.line), true;
     if (name == "BSTOP" || name == "BYIELD") return true;   // for a slot whose request has ended
@@ -548,7 +585,7 @@ int serve(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts, c
     Server server(engine, o, ids, texts);
     report_free_memory();
     start_watchdog();
-    emit_text(start_lines(engine.facts(), o, ids.eos, texts.no_text.empty(), BASALT_VERSION, commit, platform::cpu_l3_groups()) + "READY " +
+    emit_text(start_lines(engine.facts(), engine.expert_memory(), Device::free_bytes(), o, ids.eos, texts.no_text.empty(), BASALT_VERSION, commit, platform::cpu_l3_groups()) + "READY " +
               std::to_string(engine.facts().context) + " stop\n");
     while (server.answer()) {}
     server.close();

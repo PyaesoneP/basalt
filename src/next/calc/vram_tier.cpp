@@ -147,4 +147,9 @@ std::vector<uint8_t> holds(const VramTier& t) {
     return in;
 }
 
+uint64_t room_leaving(uint64_t leave, uint64_t free, uint64_t tier, uint64_t caches, uint64_t least, uint64_t most) {
+    const uint64_t left = tier + free > leave ? tier + free - leave : 0;
+    return std::min(std::max(left, least) + caches, most);
+}
+
 }  // namespace basalt::next

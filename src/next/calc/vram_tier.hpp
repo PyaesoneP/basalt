@@ -46,4 +46,8 @@ bool some_off(const VramTier& t);
 /// [layer * experts + expert] whether the expert has a slot, lent and unbacked ones included.
 std::vector<uint8_t> holds(const VramTier& t);
 
+/// The bytes the tier shares with a conversation's caches, which have `caches` of them, when `leave` of the card are to be free:
+/// now `free` are, the tier takes `tier` and is worth nothing below `least`; at most `most`.
+uint64_t room_leaving(uint64_t leave, uint64_t free, uint64_t tier, uint64_t caches, uint64_t least, uint64_t most);
+
 }  // namespace basalt::next

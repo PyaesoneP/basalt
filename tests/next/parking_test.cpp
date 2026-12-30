@@ -64,6 +64,10 @@ public:
     Drafts draft_end(const std::function<bool(const float*, int, int)>&) override { return {}; }
     std::vector<Picture> encode(const std::vector<ImageFile>&) override { return {}; }
     ExpertUse expert_use() const override { return {}; }
+    ExpertMemory expert_memory() const override { return {}; }
+    void leave_free(uint64_t) override {}
+    void sleep() override {}
+    void wake() override {}
     std::string work_line() override { return {}; }
     void save_learned(const char*) override {}
 

@@ -38,6 +38,12 @@ public:
     /// `work` with `bytes` of the card free for what it allocates: what lacks comes out of the tier's last slots for the time.
     void with_free(uint64_t bytes, const std::function<void()>& work);
 
+    /// The tier leaves `bytes` of the card free from now on, down to `least` bytes of its own, up to its share.
+    void leave_free(uint64_t bytes, uint64_t least);
+    /// The tier gives up its slots, and its RAM copy the driver's lock; wake() ends that, with `reserve` left free.
+    void sleep();
+    void wake(uint64_t reserve, uint64_t least);
+
 private:
     void back(int64_t cells, bool grow);
     uint64_t tier_room(int64_t cells) const;
@@ -49,6 +55,7 @@ private:
     int64_t ram_from_ = 0, cells_ = 0;
     ExpertTiers* tiers_ = nullptr;
     uint64_t room_ = 0, taken_ = 0;   // the shared bytes, and those the caches had before
+    uint64_t share_ = 0;              // the shared bytes at the start
 };
 
 }  // namespace basalt::next

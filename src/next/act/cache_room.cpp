@@ -3,6 +3,7 @@
 
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "next/calc/vram_tier.hpp"
 #include "next/data/memory.hpp"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ void CacheRoom::open_in_ram(const std::vector<uint64_t>& page_bytes, int64_t fro
 CacheRoom::Share CacheRoom::share_with(ExpertTiers& tiers, uint64_t reserve) {
     const uint64_t free = Device::free_bytes();
     tiers_ = &tiers;
-    room_ = free - std::min(free, reserve);
+    room_ = share_ = free - std::min(free, reserve);
     taken_ = card_.mapped_bytes();
     return {room_, std::min(room_, card_.grow_bytes(context_))};
 }
@@ -74,6 +75,27 @@ void CacheRoom::fit(int64_t pos, bool shrink) {
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                           (double) card_.mapped_bytes() / (double) kMiB, (double) ram_.mapped_bytes() / (double) kGiB,
                           (long long) (tiers_ != nullptr ? tiers_->slots() : 0));
+}
+
+void CacheRoom::leave_free(uint64_t bytes, uint64_t least) {
+    if (tiers_ == nullptr) throw Failure("this start keeps no experts on the card", true);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t had = tiers_->slots();
+    room_ = room_leaving(bytes, Device::free_bytes(), tiers_->memory().card, room_ - tier_room(cells_), least, share_);
+    tiers_->resize(tier_room(cells_));
+    basalt::log::info(tag_, "%lld expert slots, %lld before, in %.0f ms: %llu MiB of the card are free", (long long) tiers_->slots(), (long long) had,
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                      (unsigned long long) (Device::free_bytes() / kMiB));
+}
+
+void CacheRoom::sleep() {
+    leave_free(~0ull, 0);
+    tiers_->unlock_ram();
+}
+
+void CacheRoom::wake(uint64_t reserve, uint64_t least) {
+    tiers_->lock_ram();
+    leave_free(reserve, least);
 }
 
 void CacheRoom::with_free(uint64_t bytes, const std::function<void()>& work) {

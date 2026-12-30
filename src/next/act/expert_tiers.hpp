@@ -12,6 +12,7 @@
 #include "next/act/device.hpp"
 #include "next/calc/swaps.hpp"
 #include "next/calc/vram_tier.hpp"
+#include "next/data/engine.hpp"
 
 #include <functional>
 #include <string>
@@ -40,8 +41,8 @@ public:
 
     /// The bytes slots can take of `room`.
     uint64_t usable(uint64_t room) const;
-    /// The VRAM tier with the slots of `at`, its first experts copied in; those in the first `always` bytes of its room
-    /// share one mapping.
+    /// The VRAM tier with the slots of `at`, its first experts copied in; the caches never ask for the first `always` bytes of
+    /// its room.
     void open(std::vector<uint64_t> at, uint64_t always);
     /// The slots within `room` bytes have memory from now on, the others none.
     void resize(uint64_t room);
@@ -54,6 +55,10 @@ public:
     bool open_ram(uint64_t budget, uint64_t headroom);
     /// The most a budget can be now with `headroom` bytes left free.
     uint64_t ram_room(uint64_t headroom) const;
+    ExpertMemory memory() const;
+    /// Around a suspension of the process: the RAM copy is no longer page-locked for the card, and is again.
+    void unlock_ram();
+    void lock_ram();
     uint64_t ram_bytes() const { return src_.ram().complement_ready() ? src_.ram().resident_bytes() : 0; }
     /// Before a request: the experts lately routed most (counted) that the source has in RAM anyway take the places of the
     /// least used ones in the RAM copy.
