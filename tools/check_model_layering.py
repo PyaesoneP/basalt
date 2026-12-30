@@ -81,6 +81,8 @@ WIDTHS = re.compile(r"\b(2560|10240|1382400|1,382,400)\b|\bFF = 640\b|\b48 ?[x*]
 WIDTH_OK = {
     "include/basalt/program/options.hpp": "2560 MiB, a RAM floor",
     "src/program/cli/help.cpp": "2560 MiB, a RAM floor",
+    "src/next/data/options.hpp": "2560 MiB, a RAM floor",
+    "src/next/calc/options.cpp": "2560 MiB, a RAM floor",
     "src/kernels/cuda/gu2.cuh": "a shared kernel's instance for this width; other widths take the other path",
     "src/kernels/cuda/gdn_window.cu": "the block widths the GDN window kernel is instantiated for; others are refused",
     "src/prefill/moe_fp4.cu": "the row widths the FP4 quantizer is instantiated for; others are refused",
