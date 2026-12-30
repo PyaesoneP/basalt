@@ -2,6 +2,8 @@
 #include "next/act/device.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/system.hpp"
+#include "next/data/memory.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -152,5 +154,7 @@ uint64_t Device::free_bytes() {
     check(cudaMemGetInfo(&free, &total), "the card's free memory");
     return free;
 }
+
+uint64_t Device::least_free() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
 
 }  // namespace basalt::next

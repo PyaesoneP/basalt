@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <exception>
 
 namespace basalt::next {
 
@@ -122,7 +123,8 @@ std::vector<unsigned long long> ExpertTiers::lend(int n) {
 }
 
 uint64_t ExpertTiers::lend_bytes(uint64_t bytes) {
-    if (slot_bytes() < bytes) throw Failure("the VRAM tier is smaller than what a prompt's chunk takes", true);
+    if (slot_bytes() < bytes)
+        throw Failure("this needs " + std::to_string(bytes / kMiB) + " MiB of the card, the VRAM expert tier has " + std::to_string(slot_bytes() / kMiB), true);
     return lend((int) slots_from_end(tier_, bytes)).front();
 }
 
@@ -132,6 +134,20 @@ void ExpertTiers::take_back() {
     const size_t n = tier_.lent.size();
     change(next::take_back(std::move(tier_)));
     basalt::log::info(m_.tag, "borrowed slots: %zu experts read back in %.0f ms", n, ms_since(t0));
+}
+
+void ExpertTiers::lend_to(uint64_t bytes, const std::function<void(uint8_t*)>& work) {
+    auto* const at = (uint8_t*) lend_bytes(bytes);
+    std::exception_ptr failed;
+    try {
+        card_.finish_all();
+        work(at);
+    } catch (...) {
+        failed = std::current_exception();
+        card_.finish_all();   // nothing writes the slots once they are the experts' again
+    }
+    take_back();
+    if (failed) std::rethrow_exception(failed);
 }
 
 // ---- the slots' memory

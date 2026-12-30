@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/picture.hpp"
 #include "next/calc/read_plan.hpp"
 
 #include <algorithm>
@@ -247,24 +248,6 @@ void Session::load_state(int64_t pos, const uint8_t* from) {
     c_ = {pos, 0, true};
 }
 
-void Session::borrow(uint64_t bytes, const std::function<void(uint8_t*)>& work) {
-    const std::vector<unsigned long long> slots = experts_->lend();
-    std::exception_ptr failed;
-    const uint64_t lent = slots.size() * next::round_up(s_.blob_bytes, next::kAlign);
-    try {
-        if (bytes > lent)
-            throw Failure("a picture's encode needs " + std::to_string(bytes / next::kMiB) + " MiB of the card, the expert tier lends " +
-                          std::to_string(lent / next::kMiB), true);
-        card_.finish(kMain);
-        work((uint8_t*) slots.front());
-    } catch (...) {
-        failed = std::current_exception();
-        card_.finish_all();   // nothing writes the slots once they are the experts' again
-    }
-    experts_->take_back();
-    if (failed) std::rethrow_exception(failed);
-}
-
 std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>& files) {
     if (!tower_) throw Failure("this engine was started without --vision", true);
     std::vector<vision::Image> pictures;
@@ -274,7 +257,8 @@ std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>& f
         room = std::max(room, tower_->room(pictures.back()));
     }
     std::vector<next::Picture> out;
-    borrow(room, [&](uint8_t* memory) {
+    experts_->check();
+    experts_->tiers().lend_to(room, [&](uint8_t* memory) {
         for (const vision::Image& p : pictures) out.push_back(tower_->encode(p, memory));
     });
     return out;

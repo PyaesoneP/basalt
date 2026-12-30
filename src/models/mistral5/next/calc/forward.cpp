@@ -243,15 +243,6 @@ void Forward::final_norm() const {
     main().launch<&read_norm>(s.streams, c.w.readout, c.w.final_norm, c.spec.eps, rows, c.spec.width, s.final);
 }
 
-std::vector<Overlay> overlays_in(const std::vector<Overlay>& all, int64_t pos, int rows, int width) {
-    std::vector<Overlay> in;
-    for (const Overlay& o : all) {
-        const int64_t a = std::max(o.pos, pos), b = std::min(o.pos + o.rows, pos + rows);
-        if (a < b) in.push_back({a - pos, (int) (b - a), o.from + (a - o.pos) * width});
-    }
-    return in;
-}
-
 Program window_program(const Card& c, const Scratch& s, int rows, int heads, int64_t keys, const std::vector<Overlay>& pictures) {
     Program p;
     const Forward f{c, s, p, rows};

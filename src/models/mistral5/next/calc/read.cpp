@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/expert_plan.hpp"
 #include "models/mistral5/next/calc/experts_product.hpp"
+#include "next/calc/picture.hpp"
 
 #include <algorithm>
 

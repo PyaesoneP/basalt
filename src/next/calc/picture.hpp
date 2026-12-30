@@ -20,4 +20,7 @@ struct Placed {
 };
 Placed place_pictures(const std::vector<int32_t>& ids, const std::vector<int64_t>& pads, const Pictures& pictures);
 
+/// The parts of `all` inside [pos, pos + rows), with positions from `pos` on.
+std::vector<Overlay> overlays_in(const std::vector<Overlay>& all, int64_t pos, int64_t rows, int width);
+
 }  // namespace basalt::next

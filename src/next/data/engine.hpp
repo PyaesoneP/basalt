@@ -55,6 +55,7 @@ struct Overlay {
     int64_t pos = 0;
     int rows = 0;
     const float* from = nullptr;
+    int line = 1;   ///< rows of a line of the picture
 };
 
 /// The rows a read passes on the way whose running state is kept: positions inside it, each with state_bytes of RAM.

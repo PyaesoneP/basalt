@@ -2,6 +2,7 @@
 #pragma once
 
 #include "next/data/options.hpp"
+#include "next/data/picture.hpp"
 #include "next/data/report.hpp"
 
 namespace basalt::next {
@@ -15,6 +16,8 @@ std::string start_lines(const EngineFacts& f, const Options& o, const std::vecto
 /// `PP <at> <prompt> <ms> <tokens a second>`: the prompt is read as far as `at`, from `from`.
 std::string progress_line(int64_t at, int64_t from, int64_t prompt, double ms);
 std::string done_line(const Report& r);
+/// The line for a picture's rows, or a video's groups (`count` of them), of the grid `p`; without its end.
+std::string encoded_line(int count, const Picture& p, double ms);
 
 /// For the log: the request, its share of experts found in VRAM (empty without any), its windows by width.
 std::string request_text(const Report& r);

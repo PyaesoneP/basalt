@@ -45,8 +45,6 @@ private:
     void open_caches();
     void open_reader(const MemoryPlan& plan);
     void open_tier();
-    /// `bytes` of the card in one piece for `work`, taken from the VRAM tier's experts for the time.
-    void borrow(uint64_t bytes, const std::function<void(uint8_t* at)>& work);
     Card card() const { return {s_, model_->weights(), work_.state, tables_, experts_->use()}; }
     void settle_at(int64_t pos);
     void forward(const int32_t* tokens, int rows, int64_t pos, int heads, const std::vector<Overlay>& pictures);

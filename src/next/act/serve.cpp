@@ -177,8 +177,7 @@ void Server::encode(const std::vector<std::string>& words) {
     for (size_t i = 0; i < pictures.size(); ++i) {
         const Picture& p = pictures[i];
         write_file(words[2 * i + 2], picture_record(p, f_.width));
-        lines += "ENC OK " + std::to_string(p.nx * p.ny) + " " + std::to_string(p.nx) + " " + std::to_string(p.ny) + " " +
-                 std::to_string((int64_t) (p.ms + 0.5)) + "\n";
+        lines += encoded_line(p.nx * p.ny, p, p.ms) + "\n";
     }
     emit_text(lines);
 }
@@ -473,11 +472,10 @@ Text Server::score(const Job& j, Report& out) {
     return {std::move(held), {}};
 }
 
-/// What is left on the card once everything has its memory: one filled to the brim may page, and a page-in under a window
-/// that waits for the host stalls it.
+/// What is left on the card once everything has its memory.
 void report_free_memory() {
-    const uint64_t free = Device::free_bytes() >> 20, least = platform::gpu_memory_pages() ? 256 : 128;
-    if (free >= least) log::info(kTag, "%llu MiB of VRAM free with everything loaded", (unsigned long long) free);
+    const uint64_t free = Device::free_bytes() >> 20;
+    if (free >= Device::least_free() >> 20) log::info(kTag, "%llu MiB of VRAM free with everything loaded", (unsigned long long) free);
     else log::warn(kTag, "only %llu MiB of VRAM free, requests may stall; close other programs that use the GPU", (unsigned long long) free);
 }
 

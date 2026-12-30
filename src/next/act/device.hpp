@@ -83,6 +83,9 @@ public:
     /// Makes this card the calling thread's.
     void use_here() const;
     static uint64_t free_bytes();
+    /// What has to stay free for what the driver and the libraries take after the start. A card filled to the brim may page,
+    /// and a page-in under a window that waits for the host stalls it.
+    static uint64_t least_free();
 
 private:
     int card_ = 0;

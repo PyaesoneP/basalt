@@ -46,6 +46,10 @@ std::string progress_line(int64_t at, int64_t from, int64_t prompt, double ms) {
     return std::format("PP {} {} {:.0f} {:.1f}\n", at, prompt, ms, a_second(at - from, ms));
 }
 
+std::string encoded_line(int count, const Picture& p, double ms) {
+    return std::format("ENC OK {} {} {} {:.0f}", count, p.nx, p.ny, ms);
+}
+
 std::string done_line(const Report& r) {
     const ExpertUse& e = r.experts;
     return std::format("DONE {} {} {:.1f} {:.1f} {} {} {} {} {} {} {} {} {:.1f} {} {} {}\n", r.made, r.prompt, r.prompt_ms, r.decode_ms,

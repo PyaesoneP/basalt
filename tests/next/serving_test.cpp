@@ -178,11 +178,18 @@ static void pictures() {
     file.pop_back();
     CHECK(read_records(file, 3).error == "short embeddings file");
 
-    const Placed at = place_pictures({5, 9, 9, 6, 9, 9}, {9}, all);
+    const Placed at = place_pictures({5, 9, 9, 6, 9, 9, 6}, {9}, all);
     CHECK(at.error.empty() && at.images.size() == 2 && at.images[0].start == 1 && at.images[1].start == 4);
-    CHECK(at.images[0].key != at.images[1].key && at.overlays[1].from == all.all[1].rows.data() && at.overlays[1].rows == 2);
-    CHECK(place_pictures({5, 9, 9, 6, 9, 9}, {9}, all).images == at.images);
-    CHECK(!place_pictures({5, 9, 9}, {9}, all).error.empty());
+    CHECK(at.images[0].key != at.images[1].key && at.overlays[1].from == all.all[1].rows.data() && at.overlays[1].rows == 2 &&
+          at.overlays[1].line == 2);
+    CHECK(place_pictures({5, 9, 9, 6, 9, 9, 6}, {9}, all).images == at.images);
+    CHECK(!place_pictures({5, 9, 9, 6}, {9}, all).error.empty());
+    CHECK(place_pictures({5, 9, 9, 6, 9, 9}, {9}, all).error == "the prompt cannot end in an image");
+
+    const float* const px = (const float*) 4096;
+    const std::vector<Overlay> parts = overlays_in({{10, 6, px}, {30, 4, px}}, 12, 20, 2);   // a picture's rows inside a read
+    CHECK(parts.size() == 2 && parts[0].pos == 0 && parts[0].rows == 4 && parts[0].from == px + 4 && parts[1].pos == 18 && parts[1].rows == 2);
+    CHECK(encoded_line(6, {3, 2, {}, 0}, 12.6) == "ENC OK 6 3 2 13");
 }
 
 static void lines() {

@@ -12,6 +12,7 @@
 #include "next/act/device.hpp"
 #include "next/calc/vram_tier.hpp"
 
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -71,6 +72,8 @@ public:
     /// The bytes all of the slots make.
     uint64_t slot_bytes() const { return tier_.slots > 0 ? tier_.at[(size_t) tier_.slots] : 0; }
     void take_back();
+    /// `work` in `bytes` of the last slots, which are the experts' again on every way out. No window runs meanwhile.
+    void lend_to(uint64_t bytes, const std::function<void(uint8_t* at)>& work);
 
     /// [layer][expert] as on the card; ram_at is empty where nothing is staged.
     const std::vector<unsigned long long>& card_at() const { return card_at_; }

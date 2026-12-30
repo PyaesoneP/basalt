@@ -28,8 +28,6 @@ struct Card {
 };
 
 using next::Overlay;
-/// The parts of `all` inside [pos, pos + rows).
-std::vector<Overlay> overlays_in(const std::vector<Overlay>& all, int64_t pos, int rows, int width);
 
 /// The forward under construction: each function appends one part of it to `p`, over the first `rows` rows of `s`.
 struct Forward {
@@ -68,7 +66,7 @@ private:
 
 /// A window of `rows` rows whose tokens and positions are in s.tokens and s.pos: every row's final state into
 /// state.finals, the head over the last `heads` rows into state.logits. `keys`: keys_bound of its last row; `pictures`:
-/// overlays_in of the window.
+/// next::overlays_in of the window.
 next::Program window_program(const Card& c, const Scratch& s, int rows, int heads, int64_t keys,
                              const std::vector<Overlay>& pictures = {});
 

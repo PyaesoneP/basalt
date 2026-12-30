@@ -167,10 +167,6 @@ void reads() {
     const ReadGroup g = next::plan_read(7, 5, {}, 4, 8).front();
     check(group_inputs(tokens.data(), g, 4) == std::vector<int32_t>{10, 11, 12, 13, 6, 7, 8, 9, 10, 14, 0, 0, 0, 10, 11, 0, 0, 0},
           "a chunk's tokens, the position before it, its positions");
-    const float* px = (const float*) 4096;
-    const std::vector<Overlay> parts = overlays_in({{10, 6, px}, {30, 4, px}}, 12, 20, 2);
-    check(parts.size() == 2 && parts[0].pos == 0 && parts[0].rows == 4 && parts[0].from == px + 4 && parts[1].pos == 18 && parts[1].rows == 2,
-          "a picture's rows inside a call");
 }
 
 std::string kernels(const next::Program& p, int stream = -1) {

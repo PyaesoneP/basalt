@@ -3,6 +3,7 @@
 
 #include "basalt/vision/mrope_positions.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace basalt::next {
@@ -52,13 +53,24 @@ Placed place_pictures(const std::vector<int32_t>& ids, const std::vector<int64_t
     const std::vector<int64_t> wide(ids.begin(), ids.end());
     std::vector<int64_t> starts;
     out.error = vision::media_runs(wide.data(), (int64_t) wide.size(), pads, grids, starts);
+    if (out.error.empty() && !ids.empty() && std::find(pads.begin(), pads.end(), wide.back()) != pads.end())
+        out.error = "the prompt cannot end in an image";
     for (size_t i = 0; i < pictures.all.size() && out.error.empty(); ++i) {
         const Picture& p = pictures.all[i];
         const int64_t grid[4] = {wide[(size_t) starts[i]], grids[i].rows, p.nx, p.ny};
         out.images.push_back({starts[i], fnv1a(p.rows.data(), p.rows.size() * 4, fnv1a(grid, sizeof grid))});
-        out.overlays.push_back({starts[i], (int) grids[i].rows, p.rows.data()});
+        out.overlays.push_back({starts[i], (int) grids[i].rows, p.rows.data(), p.nx});
     }
     return out;
+}
+
+std::vector<Overlay> overlays_in(const std::vector<Overlay>& all, int64_t pos, int64_t rows, int width) {
+    std::vector<Overlay> in;
+    for (const Overlay& o : all) {
+        const int64_t a = std::max(o.pos, pos), b = std::min(o.pos + o.rows, pos + rows);
+        if (a < b) in.push_back({a - pos, (int) (b - a), o.from + (a - o.pos) * width, o.line});
+    }
+    return in;
 }
 
 }  // namespace basalt::next
