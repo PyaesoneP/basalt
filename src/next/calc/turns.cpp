@@ -11,8 +11,8 @@
 namespace basalt::next {
 namespace {
 
-constexpr double kLeast = 250;      // ms: a client sees its reply move a few times a second
-constexpr double kOfTurn = 0.05;    // of a turn goes to the change at most
+constexpr double kLeast = 250, kMost = 1000;   // ms: a client sees its reply move
+constexpr double kOfTurn = 0.05;               // of a turn goes to the change, within these
 
 /// The number at `from`, which moves past it; -1 when there is none.
 int64_t number_at(const std::string& line, size_t& from) {
@@ -45,7 +45,7 @@ int slot_named(const std::string& line) {
     return (int) std::min<int64_t>(number_at(line, at), 1 << 20);
 }
 
-bool turn_is_over(double ran, double change) { return ran >= std::max(kLeast, change / kOfTurn); }
+bool turn_is_over(double ran, double change) { return ran >= std::clamp(change / kOfTurn, kLeast, kMost); }
 
 std::string slot_lines(int slot, const int32_t* picks, const Sent& s, const float* logprobs, int top) {
     if (s.count == 0) return {};

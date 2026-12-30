@@ -128,7 +128,7 @@ private:
     JobReader jobs_;
     RamGuard ram_;
     std::deque<Running> running_;   // the first one is on the card, or the next to be
-    double ran_ = 0, change_ = 0;   // ms: its turn so far; what the last change took
+    double ran_ = 0, change_ = 0;   // ms: its turn so far; what a change takes
     bool asleep_ = false;
     Clock::time_point saved_ = Clock::now();   // what the engine learned of its experts
 };
@@ -382,11 +382,12 @@ void Server::turn() {
     if (running_.size() < 2 || !turn_is_over(ran_, change_)) return;
     ran_ = 0;
     const Clock::time_point t1 = Clock::now();
-    if (!set_aside()) return;   // it goes on until another one ends
+    const bool first = !now.copy;   // which takes the whole conversation, once
+    if (!set_aside()) return;       // it goes on until another one ends
     running_.push_back(std::move(running_.front()));
     running_.pop_front();
     take_card(running_.front());
-    change_ = ms_since(t1);
+    if (!first) change_ = ms_since(t1);
 }
 
 void Server::end_slot() {

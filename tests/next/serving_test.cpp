@@ -315,7 +315,8 @@ static void turns() {
     for (const char* bad : {"BGEN 2 5 1,2", "BGEN 0 0 1,2", "BGEN -1 5 1", "BGEN x", "BGEN ", "BGENI 9 4 f 1"}) CHECK(!slot_request(bad, 2).error.empty());
     CHECK(slot_named("BSTOP 3") == 3 && slot_named("BSTOP") == -1 && slot_named("BSTOP x") == -1);
     CHECK(!turn_is_over(100, 1) && turn_is_over(260, 1));          // a client sees its reply move
-    CHECK(!turn_is_over(900, 50) && turn_is_over(1000, 50));       // a dear change is made less often
+    CHECK(!turn_is_over(700, 40) && turn_is_over(800, 40));        // a dear change is made less often
+    CHECK(!turn_is_over(900, 500) && turn_is_over(1000, 500));     // but the others do not wait for long
     const int32_t picks[] = {4, 6, 9};
     CHECK(slot_lines(3, picks, {1, 2}, nullptr, 0) == "BT 3 6 9\n" && slot_lines(3, picks, {1, 0}, nullptr, 0).empty());
     std::vector<float> rows((size_t) kernels::kLogprobStride * 2, -9999.f);
