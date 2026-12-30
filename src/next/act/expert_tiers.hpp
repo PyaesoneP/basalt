@@ -133,7 +133,7 @@ private:
         uint64_t place = 0;   // in the RAM copy
     };
     std::vector<Leaves> leaving_;   // a round's first step: still read from their slots
-    std::vector<Swap> coming_;      // its second: into these
+    std::vector<Leaves> coming_;    // its second: into these
     std::vector<int32_t> places_in_ranking_;
     int64_t windows_ = 0, swapped_ = 0;
     bool more_swaps_ = false;

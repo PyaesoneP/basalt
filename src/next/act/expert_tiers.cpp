@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <utility>
 
 namespace basalt::next {
 
@@ -70,7 +71,8 @@ void ExpertTiers::land() {
     card_.reach(m_.filled);
     tier_ = landed(std::move(tier_));
     publish();
-    for (const Swap& s : coming_) (void) src_.ram().spare_release(s.in.layer, s.in.expert);
+    for (const Leaves& l : coming_)   // (one that needed no place leaves the other its copy, for when its slot is lent)
+        if (l.to_ram) (void) src_.ram().spare_release(l.swap.in.layer, l.swap.in.expert);
     coming_.clear();
 }
 
@@ -91,12 +93,13 @@ void ExpertTiers::stand_still() {
 void ExpertTiers::swap_on() {
     if (!leaving_.empty()) {
         card_.reach(m_.filled);
+        std::vector<Swap> swaps;
         for (const Leaves& l : leaving_) {
             if (l.to_ram && !src_.ram().spare_land(l.swap.out.layer, l.swap.out.expert, l.place)) throw Failure("an expert that left the card has no place in RAM");
-            coming_.push_back(l.swap);
+            swaps.push_back(l.swap);
         }
-        leaving_.clear();
-        TierChange c = next::swap(std::move(tier_), coming_);
+        coming_ = std::exchange(leaving_, {});
+        TierChange c = next::swap(std::move(tier_), swaps);
         tier_ = std::move(c.tier);
         publish();
         swapped_ += (int64_t) coming_.size();
