@@ -8,3 +8,6 @@ basalt_test(mistral5_stage_split_parity gpu
             SOURCES tests/models/mistral5/kernels/stage_split_parity.cpp
             LIBS mistral5_kernels next_calc ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories} SKIP77 TIMEOUT 120)
+# the layered engine's calculations on a small pack
+basalt_test(mistral5_calc_test cpu SOURCES tests/models/mistral5/next/calc_test.cpp INCLUDES tests/models/mistral5/next
+            LIBS mistral5_calc)

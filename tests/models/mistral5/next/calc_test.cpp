@@ -1,0 +1,267 @@
+// tests/models/mistral5/next/calc_test.cpp - Mistral 5's calculations on a small pack: its metadata, where its weights and
+// buffers go, the memory a start plans, a prompt cut into chunks, and the order of the card's work.
+#include "models/mistral5/next/calc/forward.hpp"
+#include "models/mistral5/next/calc/memory.hpp"
+#include "models/mistral5/next/calc/read.hpp"
+#include "next/calc/memory.hpp"
+#include "tiny.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+using namespace basalt::mistral5;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok && ++failures <= 30) std::printf("FAIL %s\n", what.c_str());
+}
+bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+void packs() {
+    const Pack p = tiny::read(tiny::keys(), tiny::layout(3, tiny::blob()));
+    check(p.error.empty(), "a whole pack is read: " + p.error);
+    const Spec& s = p.spec;
+    check(s.blocks.size() == 4 && s.gdp_layers == 2 && s.attn_layers == 1 && s.moe_layers == 2, "the pattern's layers");
+    check(s.blocks[0].name == 0 && s.blocks[0].moe == 0 && s.blocks[1].name == 2 && s.blocks[1].moe == -1 && s.blocks[2].name == 3 &&
+              s.blocks[2].moe == 1 && s.blocks[2].mixer == Mixer::Attention && s.blocks[3].mixer == Mixer::None,
+          "a block's name is its place in the pattern");
+    check(s.expert_layers() == 3 && s.blob_bytes == tiny::blob() && s.mtp_depth == 3, "the experts and the drafter");
+    const auto refuses = [](const char* key, const char* value, const char* why) {
+        auto kv = tiny::keys();
+        if (value) kv[key] = value;
+        else kv.erase(key);
+        const Pack q = tiny::read(kv, tiny::layout(3, tiny::blob()));
+        check(has(q.error, why), std::string(key) + " refused with '" + why + "', not '" + q.error + "'");
+    };
+    refuses("vocab_size", nullptr, "lacks mistral5.vocab_size");
+    refuses("layer_pattern", "\"ME?\"", "sublayer 2 is '?'");
+    refuses("layer_pattern", "\"EM\"", "sublayer 0 is 'E'");
+    refuses("embedding_length", "500", "does not run");
+    refuses("expert_used_count", "17", "does not run");
+    refuses("residual.stream_count", "1", "does not run");
+    check(has(tiny::read(tiny::keys(), tiny::layout(2, tiny::blob())).error, "no experts for layer 2"), "a missing expert layer");
+    check(has(tiny::read(tiny::keys(), tiny::layout(3, 100)).error, "bad line"), "a blob of another size");
+    check(has(tiny::read(tiny::keys(), tiny::layout(3, tiny::blob(), 30)).error, "bad line"), "experts in another format");
+}
+
+void weights() {
+    const Pack p = tiny::whole();
+    next::Cursor card{1 << 20}, ram{256};
+    const WeightPlan plan = place_weights(p, true, card, ram);
+    check(missing_weight(p, plan.tensors).empty(), "nothing missing: " + missing_weight(p, plan.tensors));
+    uint64_t at = 1 << 20;
+    std::set<std::string> names;
+    for (const Placed& t : plan.tensors) {
+        check(names.insert(t.name).second, t.name + " is placed once");
+        if (t.in_ram) continue;
+        check((uint64_t) t.to == at, t.name + " follows the one before");
+        at += next::round_up(p.tensors.at(t.name).bytes, next::kAlign);
+    }
+    check(at == card.at, "the cursor ends past the last tensor");
+    check(plan.tensors.front().in_ram && plan.at.embedding == (const uint16_t*) 256, "the embedding is in RAM");
+    check(plan.at.blocks.size() == 4 && plan.at.blocks[0].moe.shared_up.rows == 256 && plan.at.blocks[1].moe.layer == -1 &&
+              plan.at.draft.moe.layer == 2, "the blocks' experts");
+    next::Cursor none, none2;
+    const WeightPlan alone = place_weights(p, false, none, none2);
+    check(alone.tensors.size() < plan.tensors.size() && !alone.at.draft.in.w, "no drafter, no tensors of it");
+
+    const core::LoadPlan reads = weight_reads(p, plan.tensors, 3, 0);
+    uint64_t bytes = 0, want = 0;
+    for (const core::LoadItem& i : reads.items()) bytes += i.bytes;
+    for (const Placed& t : plan.tensors) want += p.tensors.at(t.name).bytes;
+    check(bytes == want && reads.files().size() == 1, "every tensor is read once");
+
+    Pack q = p;
+    q.tensors.erase("blk.2.gdp_conv");
+    check(missing_weight(q, plan.tensors) == "blk.2.gdp_conv is missing", "a missing tensor is named");
+    q = p;
+    q.tensors["output"].type = 0;
+    check(has(missing_weight(q, plan.tensors), "output is not type 30"), "a tensor in another format is named");
+}
+
+Settings settings() {
+    Settings set;
+    set.context = 200000, set.kv_on_card = 200000, set.drafts = 3, set.read_rows = 512, set.read_group = 4096;
+    return set;
+}
+
+void memory() {
+    const Pack p = tiny::whole();
+    const Spec& s = p.spec;
+    next::Cursor card, ram;
+    const Weights w = place_weights(p, true, card, ram).at;
+    Settings set = settings();
+    const uint64_t work = next::measure([&](next::Cursor& c) { (void) lay_work(s, w, set, c); });
+    next::Cursor c{1ull << 32};
+    const Work o = lay_work(s, w, set, c);
+    check(c.at - (1ull << 32) == work, "a layout takes what it measures");
+    check(o.window.pos == o.window.tokens + kRows + 1 && o.state.caches.size() == 1 && o.draft.s.rows == 1, "a window's inputs");
+    set.kv_on_card = 1000;
+    check(next::measure([&](next::Cursor& k) { (void) lay_work(s, w, set, k); }) < work && splits_kv(set), "rows kept in RAM take no VRAM");
+    set = settings();
+
+    const uint64_t huge = 1ull << 40;
+    const MemoryPlan m = plan_memory(s, w, set, true, huge);
+    check(m.refusal.empty() && m.work_bytes == work && m.read == ReadPlace::Own && m.staging_slots == 0, "all of it fits");
+    check(has(plan_memory(s, w, set, true, work).refusal, "--max-context 200000"), "a context that does not fit is refused");
+    const uint64_t tight = work + index_row_bytes(s, set) * 200000 + 128 * next::kMiB + (uint64_t) s.experts * slot_stride(s);
+    check(plan_memory(s, w, set, true, tight).read == ReadPlace::None, "a head too small for the read's buffers: none");
+    Weights big = w;
+    big.head.rows = 1 << 24;
+    check(plan_memory(s, big, set, true, tight).read == ReadPlace::InHead, "the head's memory holds the read's buffers");
+    set.read_rows = 0;
+    check(plan_memory(s, w, set, true, huge).read == ReadPlace::None, "no prompt path asked for");
+    set = settings(), set.ram_budget = 1ull << 30;
+    check(plan_memory(s, w, set, true, huge).staging_slots > 0 && plan_memory(s, w, set, false, huge).staging_slots == 0,
+          "experts are staged from the copy the profile fills");
+
+    const uint64_t g = 2 * next::kMiB, stride = (uint64_t) slot_stride(s);
+    for (uint64_t room : {0ull, 1ull, 2ull << 20, 5ull << 20, 9ull << 20}) {
+        const int64_t n = slots_in(s, room, g);
+        check(n == 0 || (uint64_t) n * stride + kReadPast <= room / g * g, "the slots and the bytes read past them fit");
+        check((uint64_t) (n + 1) * stride + kReadPast > room / g * g, "one slot more does not");
+        const TierPlan t = plan_tier(s, set, room, 3ull << 20, g);
+        check(t.least <= t.slots && t.slots <= 3 * s.experts, "a tier's bounds");
+    }
+    set.expert_slots = 7;
+    check(plan_tier(s, set, huge, 0, g).slots == 7 && plan_tier(s, set, huge, 0, g).least == 7, "--expert-cache bounds the tier");
+}
+
+void positions() {
+    for (int64_t context : {1000ll, 65536ll, 200000ll})
+        for (int64_t pos = 0; pos < context; pos += 97) {
+            const int64_t cells = cells_for(pos, context), room = room_from(pos, context);
+            check(cells <= context && (cells == context || cells >= pos + 1024), "the backing is ahead of the position");
+            check(room >= 1 && (room == INT_MAX || (cells_for(pos + room - 1, context) == cells && cells_for(pos + room, context) > cells)),
+                  "room_from ends where the backing grows");
+            check(keys_bound(pos, context) > pos && keys_bound(pos, context) <= context, "keys_bound covers the row's own");
+        }
+}
+
+void reads() {
+    std::mt19937 rng(3);
+    for (int round = 0; round < 400; ++round) {
+        const int64_t pos = rng() % 5000, n = 1 + rng() % 9000;
+        const int rows = 1 << (4 + rng() % 6), chunks = 1 + (int) (rng() % 9);
+        std::set<int64_t> cuts;
+        for (int i = 0, k = (int) (rng() % 5); i < k; ++i) cuts.insert(pos + 1 + rng() % n);
+        const std::vector<int64_t> stops(cuts.begin(), cuts.end());
+        int64_t at = pos;
+        size_t met = 0;
+        const std::vector<ReadGroup> groups = plan_read(pos, n, stops, rows, chunks);
+        for (const ReadGroup& g : groups) {
+            check(g.pos == at && !g.chunks.empty() && (int) g.chunks.size() <= chunks, "a group follows the one before");
+            for (const Chunk& c : g.chunks) {
+                check(g.pos + c.row == at && c.rows >= 1 && c.rows <= rows, "a chunk follows the one before");
+                at += c.rows;
+                if (c.stop >= 0) check(c.stop == (int) met && stops[met++] == at, "a chunk ends at its stop");
+                else check(!cuts.count(at), "no stop is missed");
+            }
+            check(g.pos + g.rows == at, "a group's rows");
+        }
+        check(at == pos + n && met == stops.size(), "the whole prompt, every stop");
+    }
+    const std::vector<int32_t> tokens{10, 11, 12, 13, 14};
+    const ReadGroup g = plan_read(7, 5, {}, 4, 8).front();
+    check(group_inputs(tokens.data(), g, 4) == std::vector<int32_t>{10, 11, 12, 13, 6, 7, 8, 9, 10, 14, 0, 0, 0, 10, 11, 0, 0, 0},
+          "a chunk's tokens, the position before it, its positions");
+    const float* px = (const float*) 4096;
+    const std::vector<Overlay> parts = overlays_in({{10, 6, px}, {30, 4, px}}, 12, 20, 2);
+    check(parts.size() == 2 && parts[0].pos == 0 && parts[0].rows == 4 && parts[0].from == px + 4 && parts[1].pos == 18 && parts[1].rows == 2,
+          "a picture's rows inside a call");
+}
+
+std::string kernels(const next::Program& p, int stream = -1) {
+    std::string names;
+    for (const next::Step& s : p)
+        if (stream < 0 || s.stream == stream) {
+            if (s.op == next::Op::Launch) names += std::string(s.name) + " ";
+            if (s.op == next::Op::Wait) names += "wait" + std::to_string(s.event) + " ";
+            if (s.op == next::Op::Signal) names += "signal" + std::to_string(s.event) + " ";
+        }
+    return names;
+}
+
+void programs() {
+    const Pack p = tiny::whole();
+    const Spec& s = p.spec;
+    next::Cursor card, ram, mem{1 << 20};
+    const Weights w = place_weights(p, true, card, ram).at;
+    const Settings set = settings();
+    const Work o = lay_work(s, w, set, mem);
+    const ExpertTables t = lay_tables(s, 8, mem);
+    Weights one = w;
+    one.blocks = {w.blocks[0]};   // a DeltaProduct with experts
+    Card c{s, one, o.state, t, {false, true, false}, kStageFork, kStageJoin};
+    const std::string experts_in = "read_norm round_bf16 router_bf16 bf16_gemv_fp32_mmvf_multi moe_ring ";
+    const std::string mixer = "read_norm round_bf16 bf16_gemv_fp32_mmvf_multi bf16_gemv_fp32_mmvf_multi gdp_conv gdp_prep gdp_scan "
+                              "gdp_gate_norm round_bf16 bf16_gemv_fp32_mmvf_multi write_streams ";
+    const std::string shared = "read_norm quantize_tokens run relu2_dense quantize_tokens run ";
+    const std::string end = "latent_combine round_bf16 bf16_gemv_fp32_mmvf_multi add write_streams ";
+    const std::string head = "read_norm round_bf16 bf16_gemv_fp32_mmvf_multi ";
+    check(kernels(window_program(c, o.window, 2, 1, 1024)) == "embed_streams " + experts_in + mixer + shared + "moe_merge " + end + head,
+          "the experts start before the mixer and are joined after the shared one: " + kernels(window_program(c, o.window, 2, 1, 1024)));
+    c.use = {true, false, false};
+    check(!has(kernels(window_program(c, o.window, 2, 1, 1024)), "moe_ring") && has(kernels(window_program(c, o.window, 2, 1, 1024)), "mask_off_card"),
+          "every expert in VRAM: the CPU is not called");
+    c.use = {true, true, true};
+    const next::Program staged = window_program(c, o.window, 3, 3, 1024);
+    check(kernels(staged, kStage) == "wait0 moe_stage_copy signal1 ", "the staged copy waits for the routing");
+    check(has(kernels(staged, kMain), "signal0 moe_stage_plan moe_ring ") && has(kernels(staged, kMain), "wait1 mask_staged "),
+          "the staged experts are computed once their copy is in");
+    check(kernels(window_program(c, o.window, 1, 1, 1024), kStage) == "signal1 ", "one row stages nothing");
+
+    check(!has(kernels(settle_program(c, o.window, {}, 4, 4, true)), "gdp_scan"), "all rows kept: the states are copied");
+    check(kernels(settle_program(c, o.window, {}, 4, 2, true)) == "gdp_scan gdp_scan gdp_conv_commit ", "some kept: scanned again");
+    const std::string keys = "embed_rows mtp_concat ";
+    const auto count = [&](const std::string& text) {
+        int n = 0;
+        for (size_t at = 0; (at = text.find(keys, at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    check(count(kernels(settle_program(c, o.window, o.draft.s, 4, 3, true))) == 2 && count(kernels(settle_program(c, o.window, o.draft.s, 4, 1, true))) == 1 &&
+              count(kernels(settle_program(c, o.window, o.draft.s, 4, 1, false))) == 0, "the drafter's rows whose next token is known");
+
+    next::Cursor r;
+    ReadBuffers b = lay_read(s, w, set, r);
+    b.s.blas = (void*) 1;
+    const Card all{s, w, o.state, t, {false, true, false}, kStageFork, kStageJoin};
+    const ReadPlan plan{b, o.draft.s, set, nullptr, {(uint8_t*) 256}};
+    const ReadGroup g = plan_read(0, 1030, {512}, 512, 8).front();
+    check(has(kernels(first_inputs_program(all, plan, g, {})), "router_select"), "the first block's routing comes first");
+    for (size_t at = 0; at < w.blocks.size(); ++at) {
+        const next::Program pass = pass_program(all, plan, g, at, {});
+        std::multiset<int> signaled;
+        for (const next::Step& step : pass)
+            if (step.op == next::Op::Signal) signaled.insert(step.event);
+        check(signaled.count(kRowsOut0) == 2 && signaled.count(kRowsOut1) == 1, "every chunk's rows go back to RAM");
+        check(has(kernels(pass), "clip_bounds") == (w.blocks[at].moe.layer >= 0), "a run's experts in a block that has them");
+        check((signaled.count(kPassDone) == 1) == (w.blocks[at].moe.layer >= 0), "a pass with experts marks its end");
+    }
+    check(next_expert_layer(w, 0) == 0 && next_expert_layer(w, 1) == 1 && next_expert_layer(w, 3) == -1, "the layer a pass reads next");
+
+    std::vector<int32_t> bounds, blocks;
+    dense_bounds(300, bounds, blocks);
+    check(bounds.size() == 602 && bounds[2 * 129 + 1] == 129 && blocks[2 * 128 + 1] == 1 && blocks[2 * 129 + 1] == 2, "a dense product's bounds");
+}
+
+}  // namespace
+
+int main() {
+    packs();
+    weights();
+    memory();
+    positions();
+    reads();
+    programs();
+    std::printf(failures ? "%d failures\n" : "mistral5_calc_test: ok\n", failures);
+    return failures ? 1 : 0;
+}
