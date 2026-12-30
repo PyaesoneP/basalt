@@ -1,6 +1,7 @@
 // The server's decisions: request lines, what of a prompt is held, where its read stops, a reply window by window, pictures
 // and the lines that go out.
 #include "basalt/kernels/logprobs.hpp"
+#include "next/calc/conversation.hpp"
 #include "next/calc/picture.hpp"
 #include "next/calc/prompt.hpp"
 #include "next/calc/reply.hpp"
@@ -208,7 +209,20 @@ static void lines() {
           "INFO commit=abc cpu_l3=0-2,5;7\nINFO kv=fp8\n");
 }
 
+static void moves() {
+    Conversation c;
+    c.pos = 10, c.rows = 4;
+    CHECK(settle(c, 0).what == Settling::Reset);
+    CHECK(settle(c, 12).what == Settling::Keep && settle(c, 12).kept == 2 && settle(c, 14).kept == 4);
+    CHECK(settle(c, 10).what == Settling::Refused && settle(c, 15).what == Settling::Refused);   // a window keeps a row at least
+    const Conversation d = settled(c, 12);
+    CHECK(d.pos == 12 && d.rows == 0 && settle(d, 12).what == Settling::Nothing && settle(d, 11).what == Settling::Refused);
+    c.known = false;
+    CHECK(settle(c, 12).what == Settling::Refused && settle(c, 0).what == Settling::Reset);   // after a failed call: only from the start
+}
+
 int main() {
+    moves();
     request_lines();
     text_headers();
     held();

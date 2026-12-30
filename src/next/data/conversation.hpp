@@ -1,10 +1,10 @@
-// src/models/mistral5/next/data/conversation.hpp - where a conversation stands on the card.
+// src/next/data/conversation.hpp - where a conversation stands on the card.
 #pragma once
 
 #include <cstdint>
 #include <string>
 
-namespace basalt::mistral5 {
+namespace basalt::next {
 
 /// Rows [0, pos) are kept: they are in the caches and the running state. The last window's `rows` rows from `pos` on are in
 /// the caches; the next call's position says how many of them are kept.
@@ -22,4 +22,4 @@ struct Settling {
     std::string why;       ///< Refused
 };
 
-}  // namespace basalt::mistral5
+}  // namespace basalt::next

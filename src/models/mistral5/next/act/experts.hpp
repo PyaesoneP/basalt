@@ -11,6 +11,7 @@
 #include "models/mistral5/next/data/plan.hpp"
 #include "next/act/bell.hpp"
 #include "next/act/cpu_experts.hpp"
+#include "next/act/expert_start.hpp"
 #include "next/act/expert_tiers.hpp"
 
 #include <memory>
@@ -22,10 +23,7 @@ namespace basalt::mistral5 {
 struct ExpertsStart {
     core::FileRange blobs;
     std::string layout;                 ///< experts.layout's text
-    next::Ranked ranking;               ///< a profile's, empty without one
-    std::string save_to;                ///< --expert-profile-save, empty: nothing is saved
-    uint64_t direct_cache = 0;          ///< --direct-cache-gib
-    next::PoolStart pool;
+    next::ExpertStart options;
 };
 
 class Experts {

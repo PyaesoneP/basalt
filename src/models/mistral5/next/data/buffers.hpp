@@ -8,7 +8,6 @@
 namespace basalt::mistral5 {
 
 constexpr int kMaxDrafts = 3;        ///< tokens the drafter writes after an anchor at most
-constexpr int kSharedTokens = 64;    ///< room for a window's picks and the ones drawn again
 
 /// A call's inputs for `rows` rows: the tokens, the position before the first, the positions.
 constexpr int64_t io_stride(int64_t rows) { return 2 * rows + 1; }
@@ -57,9 +56,6 @@ struct State {
     float* finals = nullptr;                     ///< [kRows][width]
     float* logits = nullptr;                     ///< [kRows][vocab]
     int32_t *bounds = nullptr, *blocks = nullptr;   ///< [r][2]: a dense product's rows {0, r} and their 128-row blocks
-    int32_t* picks = nullptr;                    ///< [kSharedTokens]
-    float *logprobs = nullptr, *logprob_scratch = nullptr;
-    float *bias = nullptr, *redraw_bias = nullptr;   ///< [vocab]
 };
 
 /// The drafter's chain, one row a step.

@@ -1,14 +1,9 @@
 // src/models/mistral5/next/act/entry.cpp - Mistral 5 as the program starts it.
-#include "basalt/core/expert_cache.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
 #include "models/mistral5/next/act/session.hpp"
 #include "pretok_cased.hpp"
 
 namespace basalt::mistral5 {
 namespace {
-
-constexpr const char* kTag = "basalt mistral5";
 
 next::ModelTraits traits() {
     next::ModelTraits t;
@@ -34,26 +29,6 @@ Flags flags_of(const next::Options& o) {
     return f;
 }
 
-/// The ranking a start places from, what an earlier run learned before the one given; and where this run's goes.
-void read_ranking(const next::Options& o, const Spec& s, ExpertsStart& start) {
-    int64_t slots = 0;
-    uint64_t bytes = 0;
-    std::string err;
-    const auto read = [&](const std::string& path) {
-        if (!core::read_expert_profile(core::FileRange(path), s.expert_layers(), s.experts, start.ranking, slots, err)) return false;
-        basalt::log::info(kTag, "expert profile %s: %zu ranked pairs", path.c_str(), start.ranking.size());
-        return true;
-    };
-    start.save_to = o.expert_profile_save;
-    if (!start.save_to.empty() && platform::file_size(start.save_to, bytes) && bytes > 0) {
-        if (read(start.save_to)) return;
-        basalt::log::warn(kTag, "%s not used and not written over (%s): give this model its own --expert-profile-save",
-                          start.save_to.c_str(), err.c_str());
-        start.save_to.clear(), start.ranking.clear();
-    }
-    if (!o.expert_profile.empty() && !read(o.expert_profile)) throw next::Failure(err);
-}
-
 std::unique_ptr<next::Engine> open(const next::Options& o) {
     auto model = std::make_unique<Model>(o.model, flags_of(o));
     ExpertsStart start;
@@ -61,11 +36,7 @@ std::unique_ptr<next::Engine> open(const next::Options& o) {
     std::string err;
     if (!model->file().read("experts.layout", layout, err)) throw next::Failure(err);
     start.blobs = model->file().range("experts"), start.layout.assign(layout.begin(), layout.end());
-    read_ranking(o, model->spec(), start);
-    start.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB);
-    start.pool.workers = (int) o.pool_workers, start.pool.affinity_given = o.has("--pool-affinity");
-    if (o.pool_affinity == "p-cores") start.pool.affinity = kernels::cpu::PoolAffinity::PCores;
-    if (o.pool_affinity == "all") start.pool.affinity = kernels::cpu::PoolAffinity::All;
+    start.options = next::expert_start(o, "basalt mistral5", model->spec().expert_layers(), model->spec().experts);
     return std::make_unique<Session>(std::move(model), std::move(start));
 }
 

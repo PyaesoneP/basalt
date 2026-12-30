@@ -18,7 +18,7 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer mistral5_kernels tie
 # the layered engine's Mistral 5: its calculations, then what carries them out
 add_library(mistral5_calc STATIC src/models/mistral5/next/calc/spec.cpp src/models/mistral5/next/calc/weights.cpp
   src/models/mistral5/next/calc/memory.cpp src/models/mistral5/next/calc/forward.cpp src/models/mistral5/next/calc/read.cpp
-  src/models/mistral5/next/calc/settings.cpp src/models/mistral5/next/calc/conversation.cpp
+  src/models/mistral5/next/calc/settings.cpp
   src/models/mistral5/next/calc/vision.cpp)
 target_link_libraries(mistral5_calc PUBLIC next_calc mistral5_kernels kernels kernels_blas prefill_mxfp8 core)
 add_library(mistral5_act STATIC src/models/mistral5/next/act/experts.cpp src/models/mistral5/next/act/model.cpp

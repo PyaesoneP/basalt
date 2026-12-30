@@ -2,6 +2,7 @@
 #include "models/mistral5/next/act/session.hpp"
 
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/log.hpp"
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
@@ -34,9 +35,9 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
       facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.drafts + 1, running_layout(s_, set_.drafts > 0).bytes(),
              set_.kv == KvFmt::Fp8 ? "kv=fp8" : "kv=int8"},
-      card_({kStreamCount, kPart0 + expert_parts(s_), {kStage}}) {
+      card_({kStreamCount, kPart0 + expert_parts(s_), {kStage}}), draws_(card_, (int) s_.vocab, kRows) {
     if (set_.vision) tower_ = std::make_unique<Tower>(card_, *model_);   // before the plan: cuBLAS takes some of the card
-    const bool ranked = !start.ranking.empty();
+    const bool ranked = !start.options.ranking.empty();
     const MemoryPlan plan = plan_memory(s_, model_->weights(), set_, ranked, next::Device::free_bytes());
     if (!plan.refusal.empty()) throw Failure(plan.refusal, true);
 
@@ -52,8 +53,8 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     std::memset(mapped_.as(), 0, mapped_.bytes());
     next::Cursor m{mapped_.at()};
     lay_exchange(s_, tables_, m);
-    results_ = Region::on_host(3 * 4096, next::Host::Pinned, "cannot page-lock the picks");
-    picks_ = results_.as<int32_t>(), drafted_ = picks_ + 1024, drafted_lp_ = results_.as<float>() + 2048;
+    results_ = Region::on_host(2 * 4096, next::Host::Pinned, "cannot page-lock the drafts");
+    drafted_ = results_.as<int32_t>(), drafted_lp_ = results_.as<float>() + 1024;
 
     // a key the indexer scores is always written before it is read; the zeros keep a stray read finite
     Program zero;
@@ -174,11 +175,11 @@ void Session::fit(int64_t pos, bool shrink) {
 // ---- windows
 
 void Session::settle_at(int64_t pos) {
-    const Settling s = settle(c_, pos);
-    if (s.what == Settling::Refused) throw Failure("mistral5: " + s.why);
-    if (s.what == Settling::Reset) card_.run(reset_program(card()));
-    if (s.what == Settling::Keep) card_.run(settle_program(card(), work_.window, work_.draft.s, c_.rows, s.kept, c_.pos > 0));
-    c_ = settled(c_, pos);
+    const next::Settling s = next::settle(c_, pos);
+    if (s.what == next::Settling::Refused) throw Failure("mistral5: " + s.why);
+    if (s.what == next::Settling::Reset) card_.run(reset_program(card()));
+    if (s.what == next::Settling::Keep) card_.run(settle_program(card(), work_.window, work_.draft.s, c_.rows, s.kept, c_.pos > 0));
+    c_ = next::settled(c_, pos);
 }
 
 void Session::forward(const int32_t* tokens, int rows, int64_t pos, int heads, const std::vector<Overlay>& pictures) {
@@ -195,27 +196,9 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos, int heads, c
     if (seen.empty()) card_.play(window_key(rows, heads, keys, experts_->use().off_card), build);
     else card_.run(build());
     experts_->end_window(rows, logged_);
-    logged_ = 0, heads_ = heads;
+    logged_ = 0;
+    draws_.clear();
     c_ = {pos, rows, true, c_.cells};
-}
-
-const int32_t* Session::draw(int rows, const next::Drawing& d) {
-    how_ = d.how;
-    how_.logit_bias = biased_ ? work_.state.bias : nullptr;
-    const int past = d.history != nullptr ? how_.penalty_last_n : 0;
-    if (past == 0) how_.penalty_last_n = 0;
-    const size_t bytes = (size_t) rows * (size_t) past * 4;
-    if (history_.bytes() < bytes) {
-        card_.finish(kMain);
-        history_ = Region::on_card((uint64_t) kRows * (uint64_t) past * 4, "out of device memory for the sampling history");
-    }
-    if (bytes > 0) card_.upload(history_.as(), d.history, bytes);
-    Program p;
-    on(p).launch<&bk::sample_tokens>(work_.state.logits, rows, s_.vocab, past > 0 ? history_.as<int32_t>() : nullptr, past, how_,
-                                     work_.state.picks);
-    on(p).copy(picks_, work_.state.picks, (size_t) rows * 4, Way::CardToHost);
-    card_.run(p);
-    return picks_;
 }
 
 const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
@@ -223,62 +206,10 @@ const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, con
     if (pos + rows > set_.context) throw Failure("mistral5: the window runs past the context", true);
     fit(pos, false);
     forward(tokens, rows, pos, rows, {});
-    const int32_t* const picks = draw(rows, d);
+    const int32_t* const picks = draws_.draw(work_.state.logits, rows, d);
     card_.finish(kMain);
     experts_->check();
     return picks;
-}
-
-void Session::set_bias(const float* bias) {
-    biased_ = bias != nullptr;
-    if (biased_) card_.upload(work_.state.bias, bias, (size_t) s_.vocab * 4);
-}
-
-void Session::require_head(int row, int n) const {
-    if (row < 0 || n < 1 || row + n > heads_) throw Failure("mistral5: the last window has no such row");
-}
-
-int32_t Session::draw_again(int row, const float* bias) {
-    require_head(row, 1);
-    bk::SamplerParams how = how_;
-    if (bias != nullptr) {
-        card_.upload(work_.state.redraw_bias, bias, (size_t) s_.vocab * 4);
-        how.logit_bias = work_.state.redraw_bias;
-    }
-    how.counter += (uint64_t) row;
-    const int past = how.penalty_last_n;
-    Program p;
-    on(p).launch<&bk::sample_tokens>(work_.state.logits + (int64_t) row * s_.vocab, 1, s_.vocab,
-                                     past > 0 ? history_.as<int32_t>() + (int64_t) row * past : nullptr, past, how,
-                                     work_.state.picks + kRows);
-    on(p).copy(picks_ + kRows, work_.state.picks + kRows, 4, Way::CardToHost);
-    card_.run(p);
-    card_.finish(kMain);
-    return picks_[kRows];
-}
-
-std::vector<float> Session::logprobs(int row, const std::vector<int32_t>& picks, int top) {
-    const int n = (int) picks.size();
-    require_head(row, n);
-    std::vector<float> out((size_t) n * bk::kLogprobStride);
-    card_.upload(work_.state.picks + kRows, picks.data(), picks.size() * 4);
-    Program p;
-    on(p).launch<&bk::row_logprobs>(work_.state.logits + (int64_t) row * s_.vocab, n, s_.vocab, work_.state.picks + kRows, top,
-                                    work_.state.logprobs, work_.state.logprob_scratch);
-    on(p).copy(out.data(), work_.state.logprobs, out.size() * 4, Way::CardToHost);
-    card_.run(p);
-    card_.finish(kMain);
-    return out;
-}
-
-std::vector<float> Session::logits(int row) {
-    require_head(row, 1);
-    std::vector<float> out((size_t) s_.vocab);
-    Program p;
-    on(p).copy(out.data(), work_.state.logits + (int64_t) row * s_.vocab, out.size() * 4, Way::CardToHost);
-    card_.run(p);
-    card_.finish(kMain);
-    return out;
 }
 
 // ---- the drafter

@@ -90,10 +90,6 @@ State lay_state(const Spec& s, const Settings& set, Cursor& c) {
     o.logits = take<float>(c, (int64_t) kRows * s.vocab);
     const int most = std::max(kRows, set.read_rows);
     o.bounds = take<int32_t>(c, 2 * (most + 1)), o.blocks = take<int32_t>(c, 2 * (most + 1));
-    o.picks = take<int32_t>(c, kSharedTokens);
-    o.logprobs = take<float>(c, kRows * bk::kLogprobStride);
-    o.logprob_scratch = take<float>(c, (int64_t) bk::row_logprobs_scratch_floats(kRows, s.vocab));
-    o.bias = take<float>(c, s.vocab), o.redraw_bias = take<float>(c, s.vocab);
     return o;
 }
 

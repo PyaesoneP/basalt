@@ -22,24 +22,24 @@ constexpr next::StageRates kRates{85e3, 18e3, 15.0, 35.0};
 }  // namespace
 
 Experts::Experts(next::Device& card, const Spec& spec, const Settings& set, const ExpertTables& tables, ExpertsStart start)
-    : card_(card), spec_(spec), set_(set), t_(tables), save_to_(std::move(start.save_to)) {
+    : card_(card), spec_(spec), set_(set), t_(tables), save_to_(std::move(start.options.save_to)) {
     const int layers = spec.expert_layers();
     std::string err;
     if (!cpu::expert_layout_load_text(start.layout, layers, spec.experts, err, spec.latent, spec.expert_ff, 0.f, spec.clamp))
         throw Failure(err);
-    if (start.direct_cache > 0) src_.set_direct_cache(start.direct_cache);
+    if (start.options.direct_cache > 0) src_.set_direct_cache(start.options.direct_cache);
     if (!src_.open(start.blobs, layers, spec.experts, err)) throw Failure(err);
-    cpu_ = std::make_unique<next::CpuExperts>(src_, start.pool, kRows);
+    cpu_ = std::make_unique<next::CpuExperts>(src_, start.options.pool, kRows);
     const std::vector<uint64_t> bytes((size_t) layers, spec.blob_bytes);
     copier_ = std::make_unique<next::BlobCopier>(src_, bytes, set.read_rows > 0 ? kDepth : kFillDepth);
     const next::TierModel model{kTag, layers, spec.experts, spec.moe_layers + (set.drafts > 0 ? 1 : 0), bytes, (uint64_t) kReadPast, kFills, kFilled};
-    tiers_ = std::make_unique<next::ExpertTiers>(card, src_, *copier_, model, next::TierTables{t_.card, t_.ram, nullptr}, std::move(start.ranking));
+    tiers_ = std::make_unique<next::ExpertTiers>(card, src_, *copier_, model, next::TierTables{t_.card, t_.ram, nullptr}, std::move(start.options.ranking));
     share_ = no_share_ = std::vector<int32_t>(kMoePairs + 1, 0);
     log_ = next::Region::on_host((uint64_t) layers * kMoePairs * 4, next::Host::Pinned, "cannot page-lock the windows' log");
     bell_ = std::make_unique<next::Bell>(next::BellWords{&t_.bell->ring, &t_.bell->ticket, &t_.bell->done, &t_.bell->abort},
                                          [this](int layer, int rows) { compute(layer, rows); });
     basalt::log::info(kTag, "experts: computed by the CPU pool (%d workers) from the pack%s", cpu_->pool().workers(),
-                      start.direct_cache > 0 ? " through the application cache" : " (mapped)");
+                      start.options.direct_cache > 0 ? " through the application cache" : " (mapped)");
 }
 
 // The CPU's part of a layer, on the bell's thread.

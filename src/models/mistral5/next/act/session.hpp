@@ -5,11 +5,10 @@
 // Threads: the caller's alone; the experts and the reader have theirs.
 #pragma once
 
-#include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/next/act/reader.hpp"
 #include "models/mistral5/next/act/tower.hpp"
-#include "models/mistral5/next/calc/conversation.hpp"
+#include "next/act/draws.hpp"
+#include "next/calc/conversation.hpp"
 
 #include <memory>
 
@@ -27,10 +26,10 @@ public:
               const next::Stops& stops, const next::ReadWatch& watch) override;
 
     const int32_t* window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) override;
-    void set_bias(const float* bias) override;
-    int32_t draw_again(int row, const float* bias) override;
-    std::vector<float> logprobs(int row, const std::vector<int32_t>& picks, int top) override;
-    std::vector<float> logits(int row) override;
+    void set_bias(const float* bias) override { draws_.set_bias(bias); }
+    int32_t draw_again(int row, const float* bias) override { return draws_.again(row, bias); }
+    std::vector<float> logprobs(int row, const std::vector<int32_t>& picks, int top) override { return draws_.logprobs(row, picks, top); }
+    std::vector<float> logits(int row) override { return draws_.logits(row); }
 
     void draft_begin(int32_t anchor, int64_t pos, int n) override;
     next::Drafts draft_end(const std::function<bool(const float* chance, int made, int most)>& worth) override;
@@ -55,15 +54,14 @@ private:
     void settle_at(int64_t pos);
     void back(int64_t cells, bool grow);
     void forward(const int32_t* tokens, int rows, int64_t pos, int heads, const std::vector<Overlay>& pictures);
-    const int32_t* draw(int rows, const next::Drawing& d);
     void draft_step(int step);
-    void require_head(int row, int n) const;
 
     std::unique_ptr<Model> model_;
     const Spec& s_;
     const Settings& set_;
     next::EngineFacts facts_;
     next::Device card_;
+    next::Draws draws_;
     next::Region region_, mapped_, results_;
     Work work_;
     ExpertTables tables_;
@@ -72,20 +70,13 @@ private:
     std::unique_ptr<Experts> experts_;
     std::unique_ptr<Reader> reader_;
     std::unique_ptr<Tower> tower_;   // --vision
-    Conversation c_;
-
-    // the last window's draws
-    int heads_ = 0;
-    bool biased_ = false;
-    kernels::SamplerParams how_;
-    next::Region history_;
-    int32_t* picks_ = nullptr;           // page-locked, like the two below
-    int32_t* drafted_ = nullptr;
-    float* drafted_lp_ = nullptr;
+    next::Conversation c_;
 
     // the drafter's chain: drafts asked for, steps launched, steps since the last window
     int asked_ = 0, launched_ = 0, logged_ = 0;
     int64_t steps_ = 0, steps_saved_ = 0;
+    int32_t* drafted_ = nullptr;         // page-locked, like the next
+    float* drafted_lp_ = nullptr;
     next::ExpertCounts told_;   // the counts work_line has told of
 };
 

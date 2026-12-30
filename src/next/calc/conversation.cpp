@@ -1,7 +1,7 @@
-// src/models/mistral5/next/calc/conversation.cpp - see conversation.hpp.
-#include "models/mistral5/next/calc/conversation.hpp"
+// src/next/calc/conversation.cpp - see conversation.hpp.
+#include "next/calc/conversation.hpp"
 
-namespace basalt::mistral5 {
+namespace basalt::next {
 
 Settling settle(const Conversation& c, int64_t to) {
     if (to == 0) return {Settling::Reset, 0, {}};
@@ -17,4 +17,4 @@ Conversation settled(Conversation c, int64_t to) {
     return c;
 }
 
-}  // namespace basalt::mistral5
+}  // namespace basalt::next

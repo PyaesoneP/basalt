@@ -1,7 +1,6 @@
 // tests/models/mistral5/next/calc_test.cpp - Mistral 5's calculations on a small pack: its metadata, where its weights and
 // buffers go, the memory a start plans, a prompt cut into chunks, and the order of the card's work.
 #include "models/mistral5/next/calc/vision.hpp"
-#include "models/mistral5/next/calc/conversation.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
 #include "models/mistral5/next/calc/memory.hpp"
 #include "models/mistral5/next/calc/read.hpp"
@@ -118,18 +117,6 @@ void flags() {
     check(plain.drafts == 0 && plain.read_rows == 0 && plain.kv_on_card == 200000, "no drafter, no prompt path, every row on the card");
     f.prefill_chunk = 300;
     check(read_flags(f, s).read_rows == 384, "a chunk is whole blocks of rows");
-}
-
-void conversations() {
-    Conversation c;
-    c.pos = 10, c.rows = 4;
-    check(settle(c, 0).what == Settling::Reset, "position 0 starts over");
-    check(settle(c, 12).what == Settling::Keep && settle(c, 12).kept == 2 && settle(c, 14).kept == 4, "the kept rows");
-    check(settle(c, 10).what == Settling::Refused && settle(c, 15).what == Settling::Refused, "a window keeps a row at least");
-    const Conversation d = settled(c, 12);
-    check(d.pos == 12 && d.rows == 0 && settle(d, 12).what == Settling::Nothing && settle(d, 11).what == Settling::Refused, "settled");
-    c.known = false;
-    check(settle(c, 12).what == Settling::Refused && settle(c, 0).what == Settling::Reset, "a failed call: only from the start");
 }
 
 void memory() {
@@ -366,7 +353,6 @@ int main() {
     packs();
     weights();
     flags();
-    conversations();
     memory();
     positions();
     reads();
