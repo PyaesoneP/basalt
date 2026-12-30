@@ -16,6 +16,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+from tokenizer import UNICODE_TO_BYTE  # noqa: E402
 
 
 def load_reference(tdir: pathlib.Path):
@@ -55,6 +56,14 @@ def corpus(tk, big):
         add("lit_%s_plain" % lit, "x" + lit + "y", True, [(1, 1 + len(lit))])
         add("lit_%s_dbl" % lit, lit + lit, True)
         add("lit_%s_edge" % lit, lit[:-1] + lit, True)
+    # the words that no merge builds: whether one is a token of its own is the pre-tokenizer's rule
+    built = {left + right for left, right in tk.ranks}
+    for i, t in enumerate(tk.tokens):
+        if tk.token_types[i] == 1 and len(t) > 1 and t not in built:
+            try:
+                add("word%d" % i, bytes(UNICODE_TO_BYTE[c] for c in t).decode("utf-8"))
+            except UnicodeDecodeError:
+                pass
     chat = "<|im_start|>user\nHi <think>x</think> <tool_call>{}</tool_call><|im_end|>\n<|im_start|>assistant\n"
     add("chat", chat)
     add("chat_sp", chat, True)

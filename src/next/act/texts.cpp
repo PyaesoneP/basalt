@@ -4,6 +4,7 @@
 #include "basalt/core/model_file.hpp"
 #include "next/act/failure.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::next {
@@ -27,11 +28,16 @@ Texts load_texts(const Options& o, const ModelTraits& m, const std::vector<int32
     err.clear();
     const std::string words = table("vocab.json"), merges = table("merges.txt"), types = table("token_type.json"),
                       rules = table("tokenizer.json");
-    out.tokenizer.set_pretokenize(m.split);
-    out.tokenizer.set_ignore_merges(m.whole_pieces);
-    if (!err.empty() || rules.find("\"pre\": \"" + m.pretokenizer + "\"") == std::string::npos)
+    const auto named = std::ranges::find_if(m.pretokenizers, [&](const PreTokenizer& p) {
+        return rules.find("\"pre\": \"" + p.name + "\"") != std::string::npos;
+    });
+    if (!err.empty() || named == m.pretokenizers.end()) {
         out.no_text = "this pack has no tokenizer tables this engine can read";
-    else if (!out.tokenizer.load(words, merges, types, err)) out.no_text = err;
+    } else {
+        out.tokenizer.set_pretokenize(named->split);
+        out.tokenizer.set_ignore_merges(named->whole_pieces);
+        if (!out.tokenizer.load(words, merges, types, err)) out.no_text = err;
+    }
 
     program::grammar::set_tool_form(m.tool_form);
     program::grammar::set_reply_form(m.reply_form);

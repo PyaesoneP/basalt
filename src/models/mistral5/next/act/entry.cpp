@@ -13,11 +13,11 @@ next::ModelTraits traits() {
     // a call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each with its own [TOOL_CALLS]
     t.tool_form.call_open = t.tool_form.trigger = "[TOOL_CALLS]", t.tool_form.fn_mid = "[ARGS]", t.tool_form.json_args = true;
     t.reply_form = {"[THINK]", "[/THINK]", true};
-    t.pretokenizer = "mistral5", t.whole_pieces = true;
     // the release's Tekken expression: cased letter runs without contractions, digits in groups of three from the run's end
-    t.split = [](const char* text, size_t size, std::vector<size_t>& ends) {
+    const auto split = [](const char* text, size_t size, std::vector<size_t>& ends) {
         program::tokenizer::pretok_cased(text, size, ends, {false, true});
     };
+    t.pretokenizers = {{"mistral5", split, true}};
     t.options = own_options();
     return t;
 }

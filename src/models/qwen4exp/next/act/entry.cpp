@@ -15,7 +15,7 @@ next::ModelTraits traits() {
     t.eos = {"<|endoftext|>", "<|im_end|>"}, t.turn = "<|im_start|>", t.reply_role = "assistant";
     t.image_pad = "<|image_pad|>", t.video_pad = "<|video_pad|>", t.call_open = "<tool_call>", t.call_close = "</tool_call>";
     t.tool_form = program::qwen_tool_form();
-    t.pretokenizer = "qwen35", t.split = program::tokenizer::pretok_qwen35;
+    t.pretokenizers = {{"qwen35", program::tokenizer::pretok_qwen35}, {"qwen4", program::tokenizer::pretok_qwen35, true}};
     t.options = own_options();
     return t;
 }

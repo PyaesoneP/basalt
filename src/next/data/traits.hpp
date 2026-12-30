@@ -12,6 +12,13 @@
 namespace basalt::next {
 
 /// The names are texts of the pack's vocabulary; one `*` in a name stands for any text.
+/// How a pack's text becomes the pieces BPE merges.
+struct PreTokenizer {
+    std::string name;                  ///< its name in the pack's tokenizer.json
+    void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;
+    bool whole_pieces = false;         ///< a piece that is a vocabulary entry is that token
+};
+
 struct ModelTraits {
     std::string arch;                  ///< the pack's general.architecture
     std::vector<std::string> eos;
@@ -22,11 +29,9 @@ struct ModelTraits {
     int max_slots = 1;                 ///< requests that decode together at most
     program::grammar::ToolForm tool_form;
     program::grammar::ReplyForm reply_form;
-    std::string pretokenizer;          ///< its name in the pack's tokenizer.json
-    void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;   ///< the text into the pieces BPE merges
+    std::vector<PreTokenizer> pretokenizers;   ///< those the model's packs may name
     std::vector<Option> options;       ///< the command line's options that only this model takes
     int spec = 0;                      ///< --spec where the command line has none and the pack a drafter
-    bool whole_pieces = false;         ///< a piece that is a vocabulary entry is that token
 };
 
 }  // namespace basalt::next
