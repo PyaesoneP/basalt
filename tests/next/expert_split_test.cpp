@@ -1,0 +1,93 @@
+// tests/next/expert_split_test.cpp - the expert split against the rule written out with sets, on random routings of every
+// window width, and the staged counts of stage_share.
+#include "next/calc/expert_split.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <random>
+#include <set>
+#include <vector>
+
+using namespace basalt::next;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok && ++failures <= 20) std::printf("FAIL %s\n", what);
+}
+
+/// The rule in words: distinct misses in routing order; of those the card can copy and that no row names twice where they
+/// first appear, the last share[misses] are staged.
+LayerSplit plain(const Routing& r, const Residency& at, const std::vector<int32_t>& share) {
+    std::vector<int32_t> misses, eligible;
+    std::set<int32_t> seen;
+    for (int row = 0; row < r.rows; ++row)
+        for (int c = 0; c < r.k; ++c) {
+            const int32_t* ids = r.ids + row * r.k;
+            const int32_t e = ids[c];
+            if (e < 0 || e >= r.n_expert || at.card[e] || !seen.insert(e).second) continue;
+            misses.push_back(e);
+            if (at.ram && at.ram[e] && std::count(ids, ids + r.k, e) == 1) eligible.push_back(e);
+        }
+    const size_t want = std::min(eligible.size(), (size_t) share[misses.size()]);
+    const std::vector<int32_t> staged(eligible.end() - (long) want, eligible.end());
+    LayerSplit s;
+    s.n_staged = (int) want;
+    std::copy(staged.begin(), staged.end(), s.staged);
+    for (int i = 0; i < r.rows * r.k; ++i) {
+        const int32_t e = r.ids[i];
+        const bool valid = e >= 0 && e < r.n_expert;
+        s.tier[i] = valid && at.card[e] ? Tier::Card
+                    : std::count(staged.begin(), staged.end(), e) ? Tier::Staged : Tier::Cpu;
+    }
+    return s;
+}
+
+void random_routings() {
+    std::mt19937 rng(7);
+    const StageRates rates{85e3, 18e3, 15.0, 35.0};
+    for (int k : {1, 6, 8, 10, 16})
+        for (int rows = 1; rows * k <= kMaxPairs && rows <= 16; ++rows)
+            for (int round = 0; round < 40; ++round) {
+                const int n_expert = round % 2 ? 32 : 512, on_card = (int) (rng() % 100), in_ram = (int) (rng() % 120);
+                std::vector<unsigned long long> card((size_t) n_expert), ram((size_t) n_expert);
+                for (auto& a : card) a = (int) (rng() % 100) < on_card ? 4096 : 0;
+                for (auto& a : ram) a = (int) (rng() % 100) < in_ram ? 8192 : 0;
+                std::vector<int32_t> ids((size_t) (rows * k));
+                for (auto& e : ids) e = (int32_t) (rng() % (unsigned) (n_expert + 1)) - (rng() % 50 == 0 ? n_expert + 1 : 0);
+                const Routing r{ids.data(), rows, k, n_expert};
+                const Residency at{card.data(), round % 5 ? ram.data() : nullptr};
+                const auto share = stage_share(rates, 1 << (18 + round % 4), kMaxPairs, 1 + round % 16);
+                const LayerSplit a = split_experts(r, at, share.data()), b = plain(r, at, share);
+                check(a.n_staged == b.n_staged, "the staged count");
+                check(std::equal(a.staged, a.staged + a.n_staged, b.staged), "the staged experts and their slots");
+                check(std::equal(a.tier, a.tier + rows * k, b.tier), "the tiers");
+            }
+}
+
+void shares() {
+    const StageRates rates{85e3, 18e3, 15.0, 35.0};
+    const int64_t blob = 1 << 20;
+    const auto share = stage_share(rates, blob, 64, 5);
+    check(share.size() == 65 && share[0] == 0, "no miss stages nothing");
+    const auto time = [&](int m, int s) {
+        const double pool = 15.0 + (m - s) * (double) blob / 85e3;
+        return s == 0 ? pool : std::max(pool, 35.0 + s * (double) blob / 18e3);
+    };
+    for (int m = 1; m <= 64; ++m)
+        for (int s = 0; s <= std::min(m, 5); ++s) {
+            check(time(m, share[(size_t) m]) <= time(m, s), "a better count exists");
+            check(s >= share[(size_t) m] || time(m, s) > time(m, share[(size_t) m]), "a tie keeps the smaller count");
+        }
+    check(stage_share(rates, blob, 64, 0) == std::vector<int32_t>(65, 0), "no slots stage nothing");
+}
+
+}  // namespace
+
+int main() {
+    random_routings();
+    shares();
+    std::printf("expert split: %s\n", failures ? "FAILED" : "ok");
+    return failures ? 1 : 0;
+}

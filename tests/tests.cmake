@@ -33,6 +33,7 @@ basalt_cpu_test(NAME qsa_two_pass_test COMMAND qsa_two_pass_test)
 # a check of the tree's text, in bash and python3: Linux's run covers it for every platform
 add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
 set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
+include(tests/next/tests.cmake)
 # the logit_bias protocol key: what parses and what is refused (host only)
 add_executable(logit_bias_test tests/core/logit_bias_test.cpp)
 target_include_directories(logit_bias_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

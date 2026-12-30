@@ -1,0 +1,43 @@
+// src/next/data/expert_split.hpp - where a layer's routed experts run.
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::next {
+
+/// The (row, expert) pairs one layer of a window routes at most.
+constexpr int kMaxPairs = 256;
+
+/// Where a pair is computed: by the CPU pool, from its slot in VRAM, or on the card from a copy made for this layer.
+enum class Tier : int32_t { Cpu = -1, Card = 0, Staged = 1 };
+
+/// A layer's routing: `rows` rows of `k` experts each, row-major.
+struct Routing {
+    const int32_t* ids = nullptr;
+    int rows = 0;
+    int k = 0;
+    int n_expert = 0;
+};
+
+/// Where the layer's experts are: each expert's address in VRAM and in RAM the card can read (0: not there).
+struct Residency {
+    const unsigned long long* card = nullptr;
+    const unsigned long long* ram = nullptr;   ///< null: nothing is ever staged
+};
+
+/// The machine's rates for a layer's CPU misses, in bytes per microsecond and microseconds.
+struct StageRates {
+    double pool_bytes_us = 0;   ///< the CPU pool over distinct experts
+    double link_bytes_us = 0;   ///< RAM to the card
+    double pool_fix_us = 0;     ///< a layer's fixed cost on the pool
+    double stage_fix_us = 0;    ///< a layer's fixed cost of a staged copy
+};
+
+/// Every pair's tier, and the staged experts in routing order: staged[i] is copied into staging slot i.
+struct LayerSplit {
+    Tier tier[kMaxPairs] = {};
+    int32_t staged[kMaxPairs] = {};
+    int n_staged = 0;
+};
+
+}  // namespace basalt::next

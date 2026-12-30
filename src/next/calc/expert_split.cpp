@@ -1,0 +1,42 @@
+// src/next/calc/expert_split.cpp - see expert_split.hpp.
+#include "next/calc/expert_split.hpp"
+
+#include <algorithm>
+
+namespace basalt::next {
+
+LayerSplit split_experts(const Routing& r, const Residency& at, const int32_t* share) {
+    LayerSplit s;
+    const int n = r.rows * r.k;
+    int misses = 0, eligible = 0;
+    int first[kMaxPairs];   // the pairs whose expert could be staged, in routing order
+    for (int i = 0; i < n; ++i) {
+        const bool miss = is_miss(r, at, r.ids[i]);
+        s.tier[i] = miss || r.ids[i] < 0 || r.ids[i] >= r.n_expert ? Tier::Cpu : Tier::Card;
+        if (!miss || !names_first(r, i)) continue;
+        ++misses;
+        if (can_stage(r, at, i)) first[eligible++] = i;
+    }
+    s.n_staged = std::min<int>(share[misses], eligible);
+    for (int g = 0; g < s.n_staged; ++g) {
+        s.staged[g] = r.ids[first[eligible - s.n_staged + g]];
+        for (int i = 0; i < n; ++i)
+            if (r.ids[i] == s.staged[g]) s.tier[i] = Tier::Staged;
+    }
+    return s;
+}
+
+std::vector<int32_t> stage_share(const StageRates& rates, int64_t blob_bytes, int max_misses, int slots) {
+    std::vector<int32_t> share((size_t) max_misses + 1, 0);
+    const double pool_us = (double) blob_bytes / rates.pool_bytes_us, link_us = (double) blob_bytes / rates.link_bytes_us;
+    for (int m = 1; m <= max_misses; ++m) {
+        double best = rates.pool_fix_us + m * pool_us;
+        for (int s = 1; s <= std::min(m, slots); ++s) {
+            const double t = std::max(rates.pool_fix_us + (m - s) * pool_us, rates.stage_fix_us + s * link_us);
+            if (t < best) { best = t; share[(size_t) m] = s; }
+        }
+    }
+    return share;
+}
+
+}  // namespace basalt::next

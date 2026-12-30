@@ -64,6 +64,7 @@ include(src/core/core.cmake)
 include(src/kernels/kernels.cmake)
 include(src/spec/spec.cmake)
 include(src/prefill/prefill.cmake)
+include(src/next/next.cmake)
 include(src/program/program.cmake)
 
 # Each model built (cmake/models.cmake) is one folder, src/models/<arch>, with its own <arch>.cmake.
