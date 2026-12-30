@@ -18,11 +18,10 @@ public:
     CacheRoom(const char* tag, int64_t context, const CacheSteps& steps) : tag_(tag), context_(context), steps_(steps) {}
 
     /// Address ranges for `context` positions in pages of `page` positions, page_bytes[i] a page of array i and past[i] bytes
-    /// behind its last page. In RAM: for the positions from `from` on.
-    void open_on_card(const std::vector<uint64_t>& page_bytes, int64_t page = 1, const std::vector<uint64_t>& past = {});
-    void open_in_ram(const std::vector<uint64_t>& page_bytes, int64_t from);
-    core::KvArena& on_card() { return card_; }
-    core::KvArena& in_ram() { return ram_; }
+    /// behind its last page. Its rows are on the card for the first on_card[i] positions, to a driver's page, and for the others
+    /// in page-locked RAM, which the card reads and writes in place.
+    void open(const std::vector<uint64_t>& page_bytes, const std::vector<int64_t>& on_card, int64_t page = 1, const std::vector<uint64_t>& past = {});
+    core::KvArena& arrays() { return arrays_; }
 
     /// Room for a conversation at `pos`; what it has past that is given back when `shrink`. A failure marked refused left
     /// everything as it was.
@@ -51,8 +50,8 @@ private:
     const char* tag_;
     int64_t context_;
     CacheSteps steps_;
-    core::KvArena card_, ram_;
-    int64_t ram_from_ = 0, cells_ = 0;
+    core::KvArena arrays_;
+    int64_t cells_ = 0;
     ExpertTiers* tiers_ = nullptr;
     uint64_t room_ = 0, taken_ = 0;   // the shared bytes, and those the caches had before
     uint64_t share_ = 0;              // the shared bytes at the start

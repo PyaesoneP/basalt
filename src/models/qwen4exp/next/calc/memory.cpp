@@ -167,6 +167,13 @@ ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group
     o.rms = take<float>(c, R * kStreams), o.mixed = take<uint16_t>(c, R * E), o.update = take<float>(c, R * E), o.inject = take<float>(c, R * kStreams);
     o.wide_values = 32ll << 20, o.wide = take<uint16_t>(c, o.wide_values);
     o.blas.work = take<uint8_t>(c, (int64_t) kProductWork), o.blas.work_bytes = kProductWork;
+    if (splits_kv(set)) {
+        const auto rows_of = [&](RowFmt f) {
+            const int64_t heads = cache_cells(s, set) * kKvHeads;
+            return KvRows{f, take<uint8_t>(c, heads * (int64_t) row_bytes(f)), scale_bytes(f) > 0 ? take<uint16_t>(c, heads * (int64_t) scale_bytes(f) / 2) : nullptr};
+        };
+        o.whole_k = rows_of(set.kv.keys), o.whole_v = rows_of(set.kv.values);
+    }
 
     uint64_t end = c.at;
     const Cursor start = c;
@@ -229,7 +236,9 @@ GrowingArrays cache_arrays(const Spec& s, const Settings& set) {
     const auto cache = [&](KvForm f, bool indexed) {
         for (const uint64_t row : {row_bytes(f.keys), row_bytes(f.values), scale_bytes(f.keys), scale_bytes(f.values)})
             if (row > 0) g.page.push_back(rows * row);
+        g.on_card.resize(g.page.size(), indexed ? set.kv_on_card : set.context);
         if (indexed) g.page.push_back((uint64_t) (a.page_size / a.idx_block) * key);
+        g.on_card.resize(g.page.size(), set.context);
         g.past.resize(g.page.size(), 0);
         if (indexed) g.past.back() = 2 * key;   // the block being filled and the one a window may open after it
     };
@@ -237,7 +246,7 @@ GrowingArrays cache_arrays(const Spec& s, const Settings& set) {
     if (set.drafts > 0) cache(draft_form(set.kv), false);
     const uint64_t table = (uint64_t) (a.page_size * (a.n_rot / 2)) * 4;
     g.page.insert(g.page.end(), {table, table});
-    g.past.resize(g.page.size(), 0);
+    g.past.resize(g.page.size(), 0), g.on_card.resize(g.page.size(), set.context);
     return g;
 }
 

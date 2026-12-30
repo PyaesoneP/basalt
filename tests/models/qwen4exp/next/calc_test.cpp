@@ -158,6 +158,12 @@ void memory() {
     const GrowingArrays g = cache_arrays(s, set);
     check(g.page.size() == 12 * 5 + 4 + 2 && g.past.size() == g.page.size() && g.page[0] == 4 * 512 && g.page[2] == 4 * 2 * 4 * 2 && g.past[4] == 1024,
           "a page of each growing array");
+    check(!splits_kv(set) && std::ranges::count(g.on_card, set.context) == (int64_t) g.page.size(), "every position's on the card");
+    Settings split = set;
+    split.kv_on_card = 20480;
+    const std::vector<int64_t> some = cache_arrays(s, split).on_card;
+    check(splits_kv(split) && std::ranges::count(some, 20480) == 12 * 4 && some[4] == set.context && some[60] == set.context,
+          "or an attention layer's rows of the first ones, the keys that choose them and the drafter's rows whole");
     std::vector<uint8_t*> at;
     for (size_t i = 0; i < g.page.size(); ++i) at.push_back(reinterpret_cast<uint8_t*>((i + 1) << 30));
     const State st = bind_caches(w.state, set, at);

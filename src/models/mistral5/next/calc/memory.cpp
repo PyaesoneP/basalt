@@ -74,12 +74,10 @@ State lay_state(const Spec& s, const Settings& set, Cursor& c) {
     const auto cache = [&](KvFmt fmt) {
         SdsaCache k;
         k.fmt = fmt;
-        k.kv = take<uint8_t>(c, set.kv_on_card * (int64_t) kv_row_bytes(fmt));
-        if (splits_kv(set)) k.card_rows = set.kv_on_card;
         return k;
     };
     for (int i = 0; i < s.attn_layers; ++i) o.caches.push_back(cache(set.kv));
-    if (set.drafts > 0) o.draft_cache = cache(KvFmt::Bf16);
+    if (set.drafts > 0) o.draft_cache = cache(kDraftKv);
     o.gdp = take<float>(c, G * s.gdp_state()), o.gdp_after = take<float>(c, G * s.gdp_state());
     o.tail = take<float>(c, G * s.gdp_tail());
     o.last = take<float>(c, E);
@@ -168,10 +166,15 @@ int staging_slots(const Spec& s) {
     return (int) std::min<int64_t>(kMoeStageMax, 16 * blob / moe_stage_stride(blob));
 }
 
+uint64_t caches_on_card(const Spec& s, const Settings& set) {
+    const uint64_t rows = (uint64_t) s.attn_layers * kv_row_bytes(set.kv) + (set.drafts > 0 ? kv_row_bytes(kDraftKv) : 0);
+    return rows * (uint64_t) set.kv_on_card + (uint64_t) (s.attn_layers + (set.drafts > 0 ? 1 : 0)) * kIdxRowBytes * (uint64_t) set.context;
+}
+
 MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, bool have_profile, uint64_t free) {
     MemoryPlan m;
     m.work_bytes = next::measure([&](Cursor& c) { (void) lay_work(s, w, set, c); });
-    const uint64_t index = index_row_bytes(s, set) * (uint64_t) set.context, need = m.work_bytes + index + kGraphs;
+    const uint64_t caches = caches_on_card(s, set), need = m.work_bytes + caches + kGraphs;
     if (need + set.reserve > free) {
         m.refusal = "--max-context " + std::to_string(set.context) + " needs " + std::to_string(need / kMiB) +
                     " MiB beside the weights, " + std::to_string(free / kMiB) + " MiB free with a " +
@@ -186,7 +189,7 @@ MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, boo
     // a prompt read borrows a layer's worth of expert slots; its other buffers are its own where they fit, else they go in
     // the head's memory, idle through a read
     m.read_bytes = next::measure([&](Cursor& c) { (void) lay_read(s, w, set, c); });
-    const uint64_t beside = m.work_bytes + index + (uint64_t) s.experts * next::round_up(s.blob_bytes, next::kAlign) + set.reserve +
+    const uint64_t beside = m.work_bytes + caches + (uint64_t) s.experts * next::round_up(s.blob_bytes, next::kAlign) + set.reserve +
                             (uint64_t) m.staging_slots * (uint64_t) moe_stage_stride((int64_t) s.blob_bytes);
     if (beside + m.read_bytes + kBlas <= free) m.read = ReadPlace::Own;
     else if (beside <= free && m.read_bytes <= w.head.bytes()) m.read = ReadPlace::InHead;

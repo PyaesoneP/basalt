@@ -13,8 +13,9 @@ constexpr int kRunRows = 4096;       ///< prompt rows whose routed experts run t
 constexpr int kPiece = 4096;         ///< (row, expert) pairs whose hidden rows the card holds at once
 constexpr int64_t kReadPast = 4096;  ///< bytes the experts' product loads past the last blob
 
-/// A window's scratch, the conversation's and the drafter's, from `c`. The indexer keys and the attention rows past
-/// `kv_on_card` have ranges of their own.
+constexpr KvFmt kDraftKv = KvFmt::Bf16;
+
+/// A window's scratch, the conversation's and the drafter's, from `c`. The caches have ranges of their own.
 struct Work {
     Scratch window;
     State state;
@@ -29,10 +30,8 @@ void lay_exchange(const Spec& s, ExpertTables& t, next::Cursor& mapped);
 
 /// Whether the attention rows of some positions are kept in RAM.
 inline bool splits_kv(const Settings& set) { return set.kv_on_card < set.context; }
-/// Attention layers with caches, the drafter's last.
-inline int cache_count(const Spec& s, const Settings& set) { return s.attn_layers + (set.drafts > 0 ? 1 : 0); }
-/// One position's indexer keys over all the caches.
-inline uint64_t index_row_bytes(const Spec& s, const Settings& set) { return (uint64_t) cache_count(s, set) * kIdxRowBytes; }
+/// The bytes of the card the caches of a whole context take.
+uint64_t caches_on_card(const Spec& s, const Settings& set);
 /// The experts a window stages a layer at most, where staging is on.
 int staging_slots(const Spec& s);
 

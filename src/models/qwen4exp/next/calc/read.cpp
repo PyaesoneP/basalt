@@ -1,6 +1,7 @@
 // src/models/qwen4exp/next/calc/read.cpp - see read.hpp.
 #include "models/qwen4exp/next/calc/read.hpp"
 
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -126,7 +127,8 @@ struct Reading {
     void attention(const LayerWeights& layer, int index) const {
         const Spec& s = c.spec;
         const AttentionWeights& w = layer.attn;
-        const KvCache& cache = c.state.kv[(size_t) layer.layer.state];
+        KvCache cache = c.state.kv[(size_t) layer.layer.state];
+        if (b.whole_k.at != nullptr) cache.k = b.whole_k, cache.v = b.whole_v;
         const bk::QsaShapes a = attention_shapes(s);
         const int64_t T = at.rows;
         product(w.k, b.mixed, b.k, T);
@@ -265,6 +267,24 @@ Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& i
     r.main().launch<&pk::copy_i32>(io.ids, b.ids, pairs);
     r.main().signal(kRouted);
     r.shared_expert(w.ffn);   // (while the host sorts the rows)
+    return p;
+}
+
+Program cache_rows_program(const Card& c, const ReadBuffers& b, int layer, int64_t from, int64_t to, bool in) {
+    Program p;
+    const Layer& l = c.w.layers[(size_t) layer].layer;
+    if (l.mixer != Mixer::Attention || b.whole_k.at == nullptr || from == to) return p;
+    const KvCache& home = c.state.kv[(size_t) l.state];
+    const int64_t page = attention_shapes(c.spec).page_size, first = from / page * page * kKvHeads, end = (to + page - 1) / page * page * kKvHeads;
+    // (a kernel takes rows that lie partly on the card, partly in RAM)
+    const auto part = [&](void* at_home, void* whole, uint64_t row) {
+        float *const x = reinterpret_cast<float*>((uint8_t*) at_home + first * row), *const y = reinterpret_cast<float*>((uint8_t*) whole + first * row);
+        if (row > 0) on(p, kMain).launch<&bk::copy_from_mapped>(in ? y : x, in ? x : y, (end - first) * (int64_t) row / 4);
+    };
+    const auto rows = [&](const KvRows& at_home, const KvRows& whole) {
+        part(at_home.at, whole.at, row_bytes(whole.fmt)), part(at_home.scales, whole.scales, scale_bytes(whole.fmt));
+    };
+    rows(home.k, b.whole_k), rows(home.v, b.whole_v);
     return p;
 }
 

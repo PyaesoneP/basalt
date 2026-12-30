@@ -74,16 +74,14 @@ void Session::open_caches() {
     std::vector<SdsaCache*> caches;
     for (SdsaCache& k : work_.state.caches) caches.push_back(&k);
     if (set_.drafts > 0) caches.push_back(&work_.state.draft_cache);
-    if (splits_kv(set_)) {
-        std::vector<uint64_t> row;
-        for (const SdsaCache* k : caches) row.push_back(kv_row_bytes(k->fmt));
-        caches_.open_in_ram(row, set_.kv_on_card);
+    std::vector<uint64_t> row;
+    std::vector<int64_t> on_card;
+    for (const SdsaCache* k : caches) {
+        row.insert(row.end(), {kv_row_bytes(k->fmt), kIdxRowBytes});
+        on_card.insert(on_card.end(), {set_.kv_on_card, set_.context});
     }
-    caches_.open_on_card(std::vector<uint64_t>(caches.size(), kIdxRowBytes));
-    for (size_t i = 0; i < caches.size(); ++i) {
-        caches[i]->idx = caches_.on_card().array(i);
-        if (caches_.in_ram().valid()) caches[i]->kv_host = caches_.in_ram().array(i);
-    }
+    caches_.open(row, on_card);
+    for (size_t i = 0; i < caches.size(); ++i) caches[i]->kv = caches_.arrays().array(2 * i), caches[i]->idx = caches_.arrays().array(2 * i + 1);
 }
 
 void Session::open_reader(const MemoryPlan& plan) {
@@ -98,7 +96,7 @@ void Session::open_reader(const MemoryPlan& plan) {
     }
 }
 
-/// The VRAM tier in what is left of the card; its last slots go to the indexer's keys as they grow.
+/// The VRAM tier in what is left of the card; its last slots go to the caches as they grow.
 void Session::open_tier() {
     card_.finish_all();
     const next::CacheRoom::Share share = caches_.share_with(experts_->tiers(), set_.reserve);

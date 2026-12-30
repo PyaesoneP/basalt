@@ -1,6 +1,7 @@
 // src/models/mistral5/next/calc/read.cpp - see read.hpp.
 #include "models/mistral5/next/calc/read.hpp"
 
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "models/mistral5/next/calc/experts_product.hpp"
 #include "next/calc/picture.hpp"
@@ -120,13 +121,10 @@ struct Pass {
     }
     /// The attention rows of positions [from, to) between the cache and its whole copy on the card.
     void cache_rows(const SdsaCache& k, int64_t from, int64_t to, bool in) const {
-        const int64_t row = (int64_t) kv_row_bytes(k.fmt), mid = std::clamp(k.card_rows, from, to);
-        const auto part = [&](int64_t a, int64_t b, uint8_t* home, Way way) {
-            uint8_t* copy = r.b.kv + a * row;
-            on(p).copy(in ? copy : home, in ? home : copy, (size_t) ((b - a) * row), way);
-        };
-        part(from, mid, k.kv + from * row, Way::CardToCard);
-        part(mid, to, k.kv_host + (mid - k.card_rows) * row, in ? Way::HostToCard : Way::CardToHost);
+        const int64_t row = (int64_t) kv_row_bytes(k.fmt);
+        float *const home = reinterpret_cast<float*>(k.kv + from * row), *const copy = reinterpret_cast<float*>(r.b.kv + from * row);
+        // (a kernel takes rows that lie partly on the card, partly in RAM)
+        if (from < to) on(p).launch<&basalt::kernels::copy_from_mapped>(in ? copy : home, in ? home : copy, (to - from) * row / 4);
     }
 };
 
@@ -158,7 +156,7 @@ Program pass_program(const Card& c, const ReadPlan& r, const ReadGroup& g, size_
     if (home != nullptr) {
         pass.cache_rows(*home, 0, g.pos, true);
         SdsaCache& whole = state.caches[(size_t) b.block.state];
-        whole.kv = r.b.kv, whole.kv_host = nullptr, whole.card_rows = INT64_MAX;
+        whole.kv = r.b.kv;
     }
     const Card here{c.spec, c.w, state, c.experts, c.use};
     for (size_t i = 0; i < g.chunks.size(); ++i) {

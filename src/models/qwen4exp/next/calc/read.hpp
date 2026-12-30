@@ -42,6 +42,9 @@ next::Program ngram_program(const Card& c, const ReadBuffers& b, const ChunkAt& 
 /// A layer's mixer, its routing (kRouted once ReadExchange::ids has it) and its shared expert. `normed`: the program before
 /// left the norm of the layer's first read. What the mixer leaves at the chunk's saves goes there.
 next::Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& io, const ChunkAt& at, int layer, bool normed);
+/// Where RAM holds rows of the caches: an attention layer's of positions [from, to) between its cache and the whole copy a group
+/// reads and writes, to that (`in`) before its first chunk and back after its last. Empty for the other layers.
+next::Program cache_rows_program(const Card& c, const ReadBuffers& b, int layer, int64_t from, int64_t to, bool in);
 /// The pairs' order from ReadExchange to the card.
 next::Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows);
 /// A batch of the routed experts, `blobs` [batch] their addresses.

@@ -80,6 +80,7 @@ struct ReadBuffers {
     uint16_t* wide = nullptr;                                      ///< [wide_values] rows of a matrix as F16
     int64_t wide_values = 0;
     bk::RowBlas blas;
+    KvRows whole_k, whole_v;                                       ///< [context] an attention layer's rows, where RAM holds some of them
     uint8_t* region = nullptr;
     uint64_t region_bytes = 0;
     // the streams' read

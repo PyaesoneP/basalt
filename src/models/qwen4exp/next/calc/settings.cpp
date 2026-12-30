@@ -42,7 +42,7 @@ ChunkRows chunk_rows(const std::string& text) {
 
 std::string refusal(const Flags& f) {
     if (form_named(f.kv) == nullptr) return "--kv " + f.kv + ": this model's caches are fp16 (the default), int8, k8v4, q4_0 or nvfp4";
-    if (f.kv_resident != 0) return "--kv-resident: this model's caches stay whole on the card";
+    if (f.kv_resident < 0) return "--kv-resident must be >= 0";
     if (f.read_ahead && f.direct_cache == 0) return "--read-ahead gpu reads into the application cache: it needs --direct-cache-gib";
     const ChunkRows chunk = chunk_rows(f.prefill);
     if (chunk.rows < -1) return "--prefill " + f.prefill + ": rows, auto, or auto:N for at most N of them (up to " + std::to_string(kMostReadRows) + ")";
@@ -120,6 +120,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     Settings set;
     set.refusal = refusal(f);
     set.context = f.max_context;
+    set.kv_on_card = f.kv_resident > 0 ? std::min(f.kv_resident, f.max_context) : f.max_context;
     set.rope = rope_of(f.rope, s);
     if (set.refusal.empty()) set.refusal = rope_refusal(f.rope, s, set.rope);
     if (const NamedForm* form = form_named(f.kv)) set.kv = form->form;

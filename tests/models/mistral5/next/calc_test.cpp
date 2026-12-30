@@ -129,15 +129,16 @@ void memory() {
     const Work o = lay_work(s, w, set, c);
     check(c.at - (1ull << 32) == work, "a layout takes what it measures");
     check(o.window.pos == o.window.tokens + kRows + 1 && o.state.caches.size() == 1 && o.draft.s.rows == 1, "a window's inputs");
+    const uint64_t caches = caches_on_card(s, set);
     set.kv_on_card = 1000;
-    check(next::measure([&](next::Cursor& k) { (void) lay_work(s, w, set, k); }) < work && splits_kv(set), "rows kept in RAM take no VRAM");
+    check(caches - caches_on_card(s, set) == 199000 * (kv_row_bytes(KvFmt::Fp8) + kv_row_bytes(kDraftKv)) && splits_kv(set), "rows kept in RAM take no VRAM");
     set = settings();
 
     const uint64_t huge = 1ull << 40;
     const MemoryPlan m = plan_memory(s, w, set, true, huge);
     check(m.refusal.empty() && m.work_bytes == work && m.read == ReadPlace::Own && m.staging_slots == 0, "all of it fits");
     check(has(plan_memory(s, w, set, true, work).refusal, "--max-context 200000"), "a context that does not fit is refused");
-    const uint64_t tight = work + index_row_bytes(s, set) * 200000 + 128 * next::kMiB + (uint64_t) s.experts * next::round_up(s.blob_bytes, next::kAlign);
+    const uint64_t tight = work + caches + 128 * next::kMiB + (uint64_t) s.experts * next::round_up(s.blob_bytes, next::kAlign);
     check(plan_memory(s, w, set, true, tight).read == ReadPlace::None, "a head too small for the read's buffers: none");
     Weights big = w;
     big.head.rows = 1 << 24;

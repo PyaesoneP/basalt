@@ -167,7 +167,9 @@ void Reader::run_layer(const Pass& g, int layer, size_t chunk) {
     if (layer == 0) card_.run(embed_program(g.c, b_, at, next::overlays_in(g.job.pictures, at.pos, at.rows, s_.width)));
     else if (waits != nullptr) card_.run(rows_in_program(s_, b_, at, waits));
     if (s_.layers[(size_t) layer].ngram) run_ngrams(g, at, g.first_slice[chunk]);
+    if (chunk == 0) card_.run(cache_rows_program(g.c, b_, layer, 0, g.g.pos, true));
     card_.run(mixer_program(g.c, b_, io_, at, layer, normed_));
+    if (chunk + 1 == g.g.chunks.size()) card_.run(cache_rows_program(g.c, b_, layer, g.g.pos, g.g.pos + g.g.rows, false));
     run_experts(g, layer, at, chunk + 1 == g.g.chunks.size());
     normed_ = waits == nullptr && norms_next(s_, layer);
     card_.run(update_program(g.c, b_, at, layer, normed_));

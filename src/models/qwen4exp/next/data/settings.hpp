@@ -59,6 +59,7 @@ struct Flags {
 struct Settings {
     int64_t context = 0;
     KvForm kv;
+    int64_t kv_on_card = 0;      ///< the positions whose attention rows are on the card, the first ones; the others' are in RAM
     bk::RopeScaling rope;
     int drafts = 0;              ///< the drafter's steps at most (0: no drafter)
     int rows = 1;                ///< a window's at most: the last token and what the drafter or a repeat in the text adds

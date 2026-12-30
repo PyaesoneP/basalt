@@ -46,11 +46,14 @@ uint8_t* blocks_of_inputs(const Spec& s, const Exchange& io, int most_rows, int 
 /// for a RAM copy of `ram_copy` bytes it reads.
 uint64_t beside_tier(const Settings& set, uint64_t ram_copy);
 
-/// The caches' arrays that grow with the positions: the bytes a page of each takes, and the bytes past the last page.
-/// Every attention layer's come first, then the drafter's, then the rotary table's two.
+/// The caches' arrays that grow with the positions: the bytes a page of each takes, the bytes past the last page, and the
+/// positions it has on the card. Every attention layer's come first, then the drafter's, then the rotary table's two.
 struct GrowingArrays {
     std::vector<uint64_t> page, past;
+    std::vector<int64_t> on_card;
 };
+/// Whether the attention rows of some positions are kept in RAM.
+inline bool splits_kv(const Settings& set) { return set.kv_on_card < set.context; }
 GrowingArrays cache_arrays(const Spec& s, const Settings& set);
 /// The state with its caches at the arrays' addresses, in cache_arrays' order.
 State bind_caches(State st, const Settings& set, const std::vector<uint8_t*>& at);

@@ -164,6 +164,13 @@ void programs() {
         check(norms_next(s, l) == (l + 1 < (int) s.layers.size() && !s.layers[(size_t) l + 1].ngram), "the n-gram rows come before the next norm");
         check(update_program(c, b, here, l, false).size() == 2, "the experts' sum, and its way into the streams");
     }
+    Settings split = set;
+    split.kv_on_card = 4096;
+    const ReadBuffers copied = lay_read(s, split, 1024, 3000, true, lent);
+    const auto attends = (int) (std::ranges::find(s.layers, Mixer::Attention, &Layer::mixer) - s.layers.begin());
+    check(cache_rows_program(c, b, attends, 0, 2048, true).empty() && cache_rows_program(c, copied, 0, 0, 2048, true).empty() &&
+              cache_rows_program(c, copied, attends, 0, 0, true).empty(), "rows that are all on the card stay where they are");
+    check(launches_of(cache_rows_program(c, copied, attends, 2046, 3000, false), "copy_from_mapped") == 4, "others are read from a whole copy: codes and scales");
     const float* const px = (const float*) (1ull << 44);
     const next::Program plain = embed_program(c, b, here, {}), seen = embed_program(c, b, here, {{100, 60, px, 10}});
     const auto row = std::find_if(seen.begin(), seen.end(), [](const next::Step& i) { return i.op == next::Op::Copy; });

@@ -124,14 +124,14 @@ void Session::lay_memory() {
 void Session::open_caches() {
     const bk::QsaShapes a = attention_shapes(s_);
     const GrowingArrays g = cache_arrays(s_, set_);
-    caches_.open_on_card(g.page, a.page_size, g.past);
+    caches_.open(g.page, g.on_card, a.page_size, g.past);
     const int64_t cells = work_.state.cells;
     std::vector<uint8_t> table[2];
     for (std::vector<uint8_t>& t : table) t.resize((size_t) (cells * (a.n_rot / 2)) * sizeof(float));
     bk::build_rope_table((int) a.n_rot, set_.rope, (int) cells, reinterpret_cast<float*>(table[0].data()), reinterpret_cast<float*>(table[1].data()));
     std::vector<uint8_t*> at;
-    for (size_t i = 0; i < g.page.size(); ++i) at.push_back(caches_.on_card().array(i));
-    for (size_t i = 0; i < 2; ++i) caches_.on_card().set_contents(g.page.size() - 2 + i, std::move(table[i]));
+    for (size_t i = 0; i < g.page.size(); ++i) at.push_back(caches_.arrays().array(i));
+    for (size_t i = 0; i < 2; ++i) caches_.arrays().set_contents(g.page.size() - 2 + i, std::move(table[i]));
     work_.state = bind_caches(std::move(work_.state), set_, at);
     bk::rope_table_set(work_.state.cos, work_.state.sin, (int) cells, set_.rope);
 }
