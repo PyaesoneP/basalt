@@ -23,6 +23,9 @@ struct MediaGrid {
 std::string media_runs(const int64_t* ids, int64_t n, const std::vector<int64_t>& pads, const std::vector<MediaGrid>& grids,
                        std::vector<int64_t>& runs);
 
+/// The positions of `cells` cells (each t, h, w) where `grids` lie from the cells `runs` on.
+std::vector<int32_t> mrope_table(const std::vector<int64_t>& runs, const std::vector<MediaGrid>& grids, int64_t cells);
+
 /// Fills `pos` (`cells` x 3: t, h, w) for the first `n` tokens of `ids` and the `cells - n` positions after them, and
 /// `runs` as media_runs does. Returns "" or what does not match (media_runs', or a prompt ending in a picture).
 std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int64_t>& pads, const std::vector<MediaGrid>& grids,
