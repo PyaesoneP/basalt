@@ -6,11 +6,11 @@
 namespace basalt::next {
 namespace {
 
-void append(std::vector<Placed>& to, const std::vector<Placed>& from) { to.insert(to.end(), from.begin(), from.end()); }
+void append(std::vector<InSlot>& to, const std::vector<InSlot>& from) { to.insert(to.end(), from.begin(), from.end()); }
 
 /// The experts windows read from slot `from` on, taken out of the tier.
-std::vector<Placed> take_from(VramTier& t, int64_t from) {
-    std::vector<Placed> out;
+std::vector<InSlot> take_from(VramTier& t, int64_t from) {
+    std::vector<InSlot> out;
     for (size_t i = 0; i < t.slot_of.size(); ++i)
         if (t.slot_of[i] >= from) {
             out.push_back({(int32_t) (i / (size_t) t.experts), (int32_t) (i % (size_t) t.experts), t.slot_of[i]});
@@ -39,7 +39,7 @@ TierChange open_tier(int layers, int experts, int live, int64_t slots, const Ran
 }
 
 VramTier landed(VramTier t) {
-    for (const Placed& p : t.filling) t.slot_of[index_of(t, p)] = p.slot;
+    for (const InSlot& p : t.filling) t.slot_of[index_of(t, p)] = p.slot;
     t.filling.clear();
     return t;
 }
@@ -61,8 +61,8 @@ TierChange resize(VramTier t, int64_t slots) {
     TierChange c{std::move(t), {}};
     c.tier.slots = slots;
     append(c.tier.away, take_from(c.tier, slots));
-    std::vector<Placed> still;
-    for (const Placed& p : c.tier.away) (p.slot < slots ? c.fill : still).push_back(p);
+    std::vector<InSlot> still;
+    for (const InSlot& p : c.tier.away) (p.slot < slots ? c.fill : still).push_back(p);
     c.tier.away = std::move(still);
     append(c.tier.filling, c.fill);
     return c;
@@ -72,8 +72,8 @@ TierChange admit(VramTier t, const std::vector<int32_t>& routed, int most) {
     TierChange c{std::move(t), {}};
     VramTier& to = c.tier;
     const int64_t share = to.most / std::max(to.layers, 1);
-    const auto named = [](const std::vector<Placed>& in, int layer, int expert) {
-        return std::any_of(in.begin(), in.end(), [&](const Placed& p) { return p.layer == layer && p.expert == expert; });
+    const auto named = [](const std::vector<InSlot>& in, int layer, int expert) {
+        return std::any_of(in.begin(), in.end(), [&](const InSlot& p) { return p.layer == layer && p.expert == expert; });
     };
     for (const int32_t i : routed) {
         if ((int) c.fill.size() == most) break;
@@ -81,7 +81,7 @@ TierChange admit(VramTier t, const std::vector<int32_t>& routed, int most) {
         const int64_t mine = layer + 1 == to.layers ? to.most - share * layer : share;
         if (to.slot_of[(size_t) i] >= 0 || to.taken[(size_t) layer] >= mine) continue;
         if (named(to.lent, layer, expert) || named(to.away, layer, expert) || named(to.filling, layer, expert)) continue;
-        const Placed p{layer, expert, (int32_t) (share * layer + to.taken[(size_t) layer]++)};
+        const InSlot p{layer, expert, (int32_t) (share * layer + to.taken[(size_t) layer]++)};
         if (p.slot >= to.slots) {
             to.away.push_back(p);
             continue;
@@ -107,7 +107,7 @@ std::vector<uint8_t> holds(const VramTier& t) {
     std::vector<uint8_t> in(t.slot_of.size(), 0);
     for (size_t i = 0; i < in.size(); ++i) in[i] = t.slot_of[i] >= 0;
     for (const auto* some : {&t.lent, &t.away, &t.filling})
-        for (const Placed& p : *some) in[index_of(t, p)] = 1;
+        for (const InSlot& p : *some) in[index_of(t, p)] = 1;
     return in;
 }
 

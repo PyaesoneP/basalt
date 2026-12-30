@@ -56,6 +56,8 @@ public:
     /// The program of `key`: launched step by step the first time, recorded as a graph the second, replayed after.
     /// `build` is called only for the first two.
     void play(uint64_t key, const std::function<Program()>& build);
+    /// Copies `bytes` of `from` to the card on stream 0, in order with its other work; `from` is free again on return.
+    void upload(void* to, const void* from, size_t bytes);
     /// Waits until everything launched on the stream is done; throws what went wrong in it.
     void finish(int stream);
     void finish_all();
@@ -72,6 +74,12 @@ private:
     std::vector<cudaEvent_t> events_;
     std::map<uint64_t, core::CapturedGraph> graphs_;
     std::set<uint64_t> seen_;
+    // uploads wait in one half of a page-locked block while the other half's are copied
+    static constexpr size_t kHalf = 1 << 20;
+    Region block_;
+    cudaEvent_t copied_[2] = {};
+    int half_ = 0;
+    size_t used_ = 0;
 };
 
 }  // namespace basalt::next

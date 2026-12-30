@@ -30,15 +30,15 @@ std::map<size_t, int32_t> all_of(const VramTier& t) {
             check(t.slot_of[i] < t.slots, "windows read backed slots only");
         }
     for (const auto* some : {&t.lent, &t.away, &t.filling})
-        for (const Placed& p : *some) put(index_of(t, p), p.slot);
-    for (const Placed& p : t.away) check(p.slot >= t.slots, "an expert away has a slot without memory");
+        for (const InSlot& p : *some) put(index_of(t, p), p.slot);
+    for (const InSlot& p : t.away) check(p.slot >= t.slots, "an expert away has a slot without memory");
     return at;
 }
 
 void ranked() {
     const TierChange c = open_tier(3, 4, 2, 5, {{0, 3}, {2, 0}, {1, 1}, {0, 3}, {1, 9}, {0, 0}, {1, 2}, {1, 3}, {0, 1}});
     std::vector<std::pair<int, int>> got;
-    for (const Placed& p : c.fill) got.push_back({p.layer, p.expert});
+    for (const InSlot& p : c.fill) got.push_back({p.layer, p.expert});
     check(got == std::vector<std::pair<int, int>>{{0, 3}, {1, 1}, {0, 0}, {1, 2}, {1, 3}}, "the ranking's live experts, once each");
     const VramTier t = landed(c.tier);
     check(some_off(t), "two live experts have no slot");

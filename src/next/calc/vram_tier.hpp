@@ -10,7 +10,7 @@ namespace basalt::next {
 
 using Ranked = std::vector<std::pair<int32_t, int32_t>>;   ///< (layer, expert) pairs, the most used first
 
-inline size_t index_of(const VramTier& t, const Placed& p) { return (size_t) p.layer * (size_t) t.experts + (size_t) p.expert; }
+inline size_t index_of(const VramTier& t, const InSlot& p) { return (size_t) p.layer * (size_t) t.experts + (size_t) p.expert; }
 
 /// An empty tier of `slots` slots; `fill` is the ranking's first experts of live layers, one a slot.
 TierChange open_tier(int layers, int experts, int live, int64_t slots, const Ranked& ranking);

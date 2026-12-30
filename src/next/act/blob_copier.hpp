@@ -1,0 +1,50 @@
+// src/next/act/blob_copier.hpp - expert blobs from wherever the source has them into the card's memory.
+//
+// Reader threads bring the blobs into page-locked buffers ahead of their copies (prefill::Stager): from the drive around
+// the OS's file cache, or from RAM when the RAM tier or at least half of the file cache's pages have them.
+//
+// Threads: the stager's readers. One thread at a time calls a copier.
+#pragma once
+
+#include "basalt/core/file_expert_source.hpp"
+#include "basalt/prefill/stager.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace basalt::next {
+
+struct Blob {
+    int32_t layer = 0, expert = 0;
+};
+
+class BlobCopier {
+public:
+    /// `depth`: blobs read ahead of their copies at most.
+    BlobCopier(core::FileExpertSource& src, uint64_t blob_bytes, int depth);
+
+    /// Starts reading `blobs`; what an earlier call left unread is dropped.
+    void start(const std::vector<Blob>& blobs);
+    /// Queues the copy of the i-th of them to `to`, in order, once its bytes are in RAM.
+    void copy(int i, uint64_t to, cudaStream_t stream);
+    void stop() { stager_.finish(); }
+
+    /// Over the copier's life: seconds waited for reads, bytes copied, blobs the file cache held, its pages read first.
+    struct Totals {
+        double wait_s = 0;
+        uint64_t bytes = 0;
+        int64_t cached = 0, missing_pages = 0;
+    };
+    Totals totals() const { return totals_; }
+
+private:
+    prefill::Stager::Job job(const Blob& b);
+
+    core::FileExpertSource& src_;
+    uint64_t blob_bytes_;
+    prefill::Stager stager_;
+    std::vector<unsigned char> pages_;
+    Totals totals_;
+};
+
+}  // namespace basalt::next

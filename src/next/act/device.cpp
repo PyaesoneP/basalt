@@ -1,6 +1,8 @@
 // src/next/act/device.cpp - see device.hpp.
 #include "next/act/device.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <utility>
 
 namespace basalt::next {
@@ -48,6 +50,8 @@ Device::Device(int streams, int events, const std::set<int>& urgent)
         check(cudaStreamCreateWithPriority(&streams_[(size_t) i], cudaStreamNonBlocking, urgent.count(i) ? greatest : 0),
               "cannot create a stream");
     for (cudaEvent_t& e : events_) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cannot create an event");
+    for (cudaEvent_t& e : copied_) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cannot create an event");
+    block_ = Region::on_host(2 * kHalf, Host::Pinned, "cannot page-lock the upload buffer");
 }
 
 Device::~Device() {
@@ -55,6 +59,8 @@ Device::~Device() {
         if (s) cudaStreamSynchronize(s);
     graphs_.clear();
     for (cudaEvent_t e : events_)
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : copied_)
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : streams_)
         if (s) cudaStreamDestroy(s);
@@ -94,6 +100,21 @@ void Device::play(uint64_t key, const std::function<Program()>& build) {
     run(p);
     if (!g.end(streams_[0], err) || !g.launch(streams_[0], err)) throw Failure(err);
     graphs_.emplace(key, std::move(g));
+}
+
+void Device::upload(void* to, const void* from, size_t bytes) {
+    for (size_t done = 0; done < bytes;) {
+        if (used_ == kHalf) {
+            check(cudaEventRecord(copied_[half_], streams_[0]), "an event");
+            half_ ^= 1, used_ = 0;
+            check(cudaEventSynchronize(copied_[half_]), "the card's work failed");
+        }
+        const size_t n = std::min(bytes - done, kHalf - used_);
+        uint8_t* const at = block_.as() + (size_t) half_ * kHalf + used_;
+        std::memcpy(at, (const uint8_t*) from + done, n);
+        check(cudaMemcpyAsync((uint8_t*) to + done, at, n, cudaMemcpyHostToDevice, streams_[0]), "an upload");
+        done += n, used_ += n;
+    }
 }
 
 void Device::finish(int stream) { check(cudaStreamSynchronize(streams_[(size_t) stream]), "the card's work failed"); }
