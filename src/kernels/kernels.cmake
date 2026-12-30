@@ -99,3 +99,8 @@ set_source_files_properties(src/kernels/cpu/mxfp4_mx8.cpp PROPERTIES COMPILE_OPT
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 target_link_libraries(kernels_cpu PUBLIC ggml_quants)
+
+# BF16 products on cuBLAS
+add_library(kernels_blas STATIC src/kernels/blas.cpp)
+target_include_directories(kernels_blas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(kernels_blas PUBLIC ${_gpu_blas_target} ${_gpu_runtime_target})
