@@ -222,5 +222,7 @@ target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)
 
 # the layered engine's Qwen4 family: its calculations, then what carries them out
-add_library(qwen4exp_calc STATIC src/models/qwen4exp/next/calc/spec.cpp src/models/qwen4exp/next/calc/weights.cpp)
+add_library(qwen4exp_calc STATIC
+    src/models/qwen4exp/next/calc/memory.cpp src/models/qwen4exp/next/calc/settings.cpp src/models/qwen4exp/next/calc/spec.cpp
+    src/models/qwen4exp/next/calc/weights.cpp src/models/qwen4exp/next/calc/window.cpp)
 target_link_libraries(qwen4exp_calc PUBLIC next_calc model_qwen4exp_kernels kernels kernels_cpu core)

@@ -1,7 +1,11 @@
-// tests/models/qwen4exp/next/calc_test.cpp - the Qwen4 family's calculations on a small pack: its metadata, and where its
-// weights go.
+// tests/models/qwen4exp/next/calc_test.cpp - the Qwen4 family's calculations on a small pack: its metadata, where its
+// weights and buffers go, and the programs of a window.
+#include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/calc/spec.hpp"
 #include "models/qwen4exp/next/calc/weights.hpp"
+#include "models/qwen4exp/next/calc/window.hpp"
+#include "next/calc/memory.hpp"
 #include "tiny.hpp"
 
 #include <algorithm>
@@ -106,12 +110,120 @@ void widening() {
     check(out[0] == 1.f && out[1] == -0.5f, "a plain vector keeps its values");
 }
 
+Settings given(int spec, int suffix, const char* kv = "int8") {
+    Flags f;
+    f.max_context = 131071, f.kv = kv, f.spec = spec, f.suffix_draft = suffix;
+    return read_flags(f, tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec);
+}
+
+void settings() {
+    check(given(0, 3).rows == 1 && given(0, 3).drafts == 0, "no speculation: windows of one row");
+    check(given(2, 0).rows == 2 && given(2, 0).drafts == 1, "a window holds the last token and the drafts");
+    check(given(2, 3).rows == 4 && given(2, 3).drafts == 1 && given(8, 3).rows == 8, "a repeat in the text may add two rows, within the widest window");
+    check(given(2, 3).refusal.empty() && has(given(2, 3, "q4_0").refusal, "--kv q4_0"), "the caches' formats");
+}
+
+/// Two layouts of the same buffers: what one measures, the other hands out.
+void memory() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const Settings set = given(2, 3);
+    next::Cursor c{1 << 20};
+    const Work w = lay_work(s, set, c);
+    check(c.at - (1 << 20) == next::measure([&](next::Cursor& m) { (void) lay_work(s, set, m); }), "a layout measures what it hands out");
+    check(w.window.pos_i - w.window.pos == 4 * 26 && w.window.idx_blocks == 131072 / 4 + 2 && w.window.chosen_cells == 2051, "a window's shapes");
+    check(w.state.cells == 131072 && w.state.kv.size() == 12 && w.records.rows == 4, "the conversation's");
+    next::Cursor m;
+    const Exchange x = lay_exchange(s, set, m);
+    check((uint64_t) x.results > (uint64_t) x.ngram && m.at > 48ull * 4 * 2560 * 4, "the exchange has every layer's inputs");
+    next::Cursor t, staged;
+    check(lay_tables(s, set, 100, 0, t).ram == nullptr && lay_tables(s, set, 100, 2, staged).stride >= (int64_t) s.max_blob && staged.at > t.at,
+          "the staged share's tables are there only with staging slots");
+    const GrowingArrays g = cache_arrays(s, set);
+    check(g.page.size() == 12 * 5 + 4 + 2 && g.past.size() == g.page.size() && g.page[0] == 4 * 512 && g.page[2] == 4 * 2 * 4 * 2 && g.past[4] == 1024,
+          "a page of each growing array");
+    std::vector<uint8_t*> at;
+    for (size_t i = 0; i < g.page.size(); ++i) at.push_back(reinterpret_cast<uint8_t*>((i + 1) << 30));
+    const State st = bind_caches(w.state, set, at);
+    check((uint8_t*) st.kv[1].k_codes == at[5] && (uint8_t*) st.draft_kv.k_codes == at[60] && (uint8_t*) st.sin == at.back(), "the arrays go to their caches");
+}
+
+std::string steps(const next::Program& p, int stream) {
+    std::string text;
+    for (const next::Step& s : p) {
+        if (s.stream != stream) continue;
+        if (s.op == next::Op::Launch) text += std::string(s.name) + " ";
+        else text += (s.op == next::Op::Wait ? "wait" : "signal") + std::to_string(s.event) + " ";
+    }
+    return text;
+}
+size_t count(const std::string& text, const std::string& part) {
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+    return n;
+}
+
+/// Every wait follows its event's signal, and no event is signalled again before the streams that wait for it did.
+bool ordered(const next::Program& p) {
+    std::vector<int> signals(kEventCount);
+    for (const next::Step& s : p) {
+        if (s.op == next::Op::Signal) ++signals[s.event];
+        if (s.op == next::Op::Wait && signals[s.event] == 0) return false;
+    }
+    return true;
+}
+
+void window() {
+    const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
+    const Spec& s = pack.spec;
+    const Settings set = given(2, 3);
+    next::Cursor at{1 << 20}, ram{1ull << 40}, mapped{1ull << 41};
+    const Weights w = place_weights(pack, true, at, ram).at;
+    const Work o = lay_work(s, set, at);
+    ExpertTables t = lay_tables(s, set, 100, 2, at);
+    const Exchange x = lay_exchange(s, set, mapped);
+    const Card c{s, w, o.state, o.records, t, x, {}, 46, false};
+    const next::Program staged = window_program(c, o.window, 2);
+    check(ordered(staged), "every wait has its signal before it");
+    const std::string main = steps(staged, kMain);
+    check(count(main, "hc_fused_read ") == 97 && count(main, "dec_gdn_rec ") == 36 && count(main, "qsa_dec_attn ") == 12 &&
+              count(main, "dec_moe_combine ") == 48, "every layer's halves, mixers and experts, and the head's read");
+    check(count(main, "dec_moe_exl3_tail ") == 96 && count(steps(staged, kStage), "dec_moe_stage ") == 48, "the staged experts run after the card's own");
+    check(count(steps(staged, kLazy), "gdn_commit_beside ") == 47, "late commits go on beside every layer but the last");
+    check(count(main, "wait" + std::to_string(kLazyJoin) + " ") == 36, "and are waited for by the layers they change, and at the end");
+    check(steps(staged, kNgram).starts_with("wait") && count(main, "native_ple_window ") == 1, "the n-gram rows join one layer");
+    t.ram = nullptr;
+    const next::Program plain = window_program(c, o.window, 2);
+    check(count(steps(plain, kMain), "dec_moe_exl3_tail ") == 48 && steps(plain, kStage).empty(), "without RAM copies nothing is staged");
+    bool inner = false;
+    for (const next::Step& i : plain) inner |= i.stream == kMain && i.op == next::Op::Launch && i.start == next::Start::OverlapInner;
+    check(inner && plain.size() < staged.size(), "the first read waits for the inputs and overlaps itself");
+
+    const next::Program commit = commit_program(c);
+    check(steps(commit, kCommit) == "copy_i32_from_mapped gdn_commit_begin native_qsa_indexer_commit_layers copy_indexed gdn_commit_layers_dyn ",
+          "a commit's steps");
+    check(steps(late_commit_program(c), kCommit) == "gdn_commit_lazy ", "the late layers' on their own");
+    check(reset_program(c).size() == 2 + 3 * 12, "a reset clears what positions carry on");
+}
+
+void inputs() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const WindowInputs in = window_inputs(s, 4, {7, 8}, 5000, {5000, 5001});
+    check(in.tokens.size() == 2 && in.step == std::vector<int32_t>({5000, 5001, 1250, 2051, 5001, 5002, 1250, 2051}), "each row's step");
+    check(in.pos.size() == 4 * 30 && in.pos[23] == 5000 && in.pos[24] == 5001 && in.pos[48] == 0 && in.pos[4 * 24 + 2] == 5001 &&
+              in.pos[4 * 26] == 5000 && in.pos[4 * 26 + 4] == 5001, "a position for each head, part after part");
+    check(commit_words(2, 5000, 4, 9) == std::vector<int32_t>({2, 1, 5000, 5001, -1, -1, 9}), "a commit's words");
+}
+
 }  // namespace
 
 int main() {
     packs();
     weights();
     widening();
+    settings();
+    memory();
+    window();
+    inputs();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
 }
