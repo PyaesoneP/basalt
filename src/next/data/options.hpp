@@ -57,6 +57,14 @@ struct Options {
 
     std::set<std::string> given;   ///< the options on the command line
 
+    std::vector<std::string> control_vectors, control_vectors_scaled, control_vector_layers;
+    std::string cvec_mode = "add", cvec_dir = "per-layer";
+
+    // they change what the model says; 0: off
+    double relaxed_drafting = 0, route_prior = 0, route_skip_uncached = 0;
+    int64_t route_tail_skip = 0;
+    std::string lossy;             ///< those that are on, "--one,--two"
+
     std::string error;             ///< why the command line is no start
     bool has(const char* name) const { return given.count(name) != 0; }
 };
@@ -64,10 +72,13 @@ struct Options {
 /// An option as the command line and the help have it.
 struct Option {
     const char* name;                     ///< "--max-new"
-    std::variant<bool Options::*, int64_t Options::*, uint64_t Options::*, double Options::*, std::string Options::*> to;
-    const char* value;                    ///< its value in the help, "a|b" for one of these words; "" for a switch
+    std::variant<bool Options::*, int64_t Options::*, uint64_t Options::*, double Options::*, std::string Options::*, std::vector<std::string> Options::*> to;
+    const char* value;                    ///< its value in the help, "a|b" for one of these words, "[N]" for one that may be left out; "" for a
+                                          ///< switch; a list's may be several: "A B"
     const char* help;
     double least = 0, most = 1ull << 53;  ///< a number's range
+    double left_out = 0;                  ///< a "[N]" without its value
+    const char* lossy = "";               ///< what the option does to the replies, when they are no longer the model's own
 };
 
 }  // namespace basalt::next

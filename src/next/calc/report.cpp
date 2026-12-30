@@ -48,6 +48,7 @@ std::string start_lines(const EngineFacts& f, const ExpertMemory& m, uint64_t fr
                        free / kMiB) +
            "INFO eos_ids=" + ids + "\n" + (takes_text ? "INFO text_prompt=1\n" : "") +
            "INFO commit=" + commit + (caches.empty() ? "" : " cpu_l3=" + caches) + "\n" +
+           (o.lossy.empty() ? "" : "INFO lossy=" + o.lossy + "\n") +
            (f.info.empty() ? "" : "INFO " + f.info + "\n");
 }
 

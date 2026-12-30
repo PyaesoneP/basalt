@@ -79,7 +79,7 @@ bool choose_card(const Options& o, const ModelTraits& m) {
     const program::GpuChoice choice = program::choose_gpu(o.gpu, cards, known);
     if (o.gpu_plan) {
         program::StartPlan plan;
-        plan.arch = m.arch, plan.spec = o.spec >= 2 ? (int) o.spec : 0, plan.max_context = o.max_context;
+        plan.arch = m.arch, plan.spec = o.spec >= 2 ? (int) o.spec : 0, plan.max_context = o.max_context, plan.lossy = o.lossy;
         std::printf("%s\n", program::gpu_plan_json(cards, choice, plan).c_str());
         if (choice.error.empty()) return false;
     }
@@ -120,6 +120,8 @@ int run(const std::vector<std::string>& args) {
     if (!choose_card(o, model.entry.traits)) return 0;
     if (model.entry.open == nullptr) throw Failure("--model FILE.basalt is required");
 
+    for (const Option* row : lossy_options(o, model.entry.traits.options))
+        log::warn(kTag, "%s %s: the replies are no longer the model's own", row->name, row->lossy);
     platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve) platform::start_memory_watchdog(1ull << 30);   // a load that exhausts the RAM ends here
     const std::vector<int32_t> prompt = o.serve ? std::vector<int32_t>{} : prompt_of(o);

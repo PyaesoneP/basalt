@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <format>
 #include <sstream>
 
 namespace basalt::next {
@@ -92,6 +93,8 @@ bool put(Options& o, const Option& row, const std::string& text) {
         } else if constexpr (std::is_same_v<T, std::string>) {
             to = text;
             return words.find('|') == std::string::npos || one_of(text, words);
+        } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+            return to.push_back(text), true;
         } else {
             if (text == "auto" && one_of(text, words)) return to = (T) -1, true;
             return number(text, to) && std::isfinite((double) to) && (double) to >= row.least && (double) to <= row.most;
@@ -117,13 +120,32 @@ Options read_options(const std::vector<std::string>& args, const std::vector<Opt
             o.error = "unknown argument: " + args[i];
             break;
         }
-        const bool takes = *row->value != '\0';
-        if (takes && i + 1 >= args.size()) o.error = args[i] + " needs a value";
-        else if (!put(o, *row, takes ? args[i + 1] : "")) o.error = args[i] + " " + args[i + 1] + ": not a value of " + row->value;
+        const std::string value = row->value;
+        double any = 0;
+        const bool left_out = value.starts_with('[') && (i + 1 >= args.size() || !number(args[i + 1], any));
+        const size_t takes = value.empty() || left_out ? 0 : 1 + (size_t) std::count(value.begin(), value.end(), ' ');
+        if (i + takes >= args.size()) o.error = args[i] + " needs a value";
+        if (takes == 0) (void) put(o, *row, left_out ? std::format("{}", row->left_out) : "");
+        for (size_t k = 1; k <= takes && o.error.empty(); ++k)
+            if (!put(o, *row, args[i + k])) o.error = args[i] + " " + args[i + k] + ": not a value of " + value;
         o.given.insert(row->name);
         i += takes;
     }
+    for (const Option* row : lossy_options(o, own)) o.lossy += (o.lossy.empty() ? "" : ",") + std::string(row->name);
     return o;
+}
+
+std::vector<const Option*> lossy_options(const Options& o, const std::vector<Option>& own) {
+    std::vector<const Option*> out;
+    for (const std::vector<Option>* table : {&kTable, &own})
+        for (const Option& row : *table) {
+            const bool on = std::visit([&](auto field) {
+                if constexpr (requires { o.*field > 0; }) return o.*field > 0;
+                else return o.has(row.name);
+            }, row.to);
+            if (*row.lossy != '\0' && on) out.push_back(&row);
+        }
+    return out;
 }
 
 std::string option_help(const std::vector<ModelTraits>& models) {

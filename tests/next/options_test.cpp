@@ -19,6 +19,15 @@ static void values() {
     CHECK(read_options({"--expert-cache", "600"}, {}).expert_cache == 600);
     CHECK(read_options({"--slots", "4"}, {}).batch == 4);
     CHECK(read_options({"-h"}, {}).help);
+    const std::vector<Option> lists{{"--file", &Options::control_vectors, "FILE", ""}, {"--range", &Options::control_vector_layers, "FIRST LAST", ""}};
+    const Options many = read_options({"--file", "a", "--range", "4", "44", "--file", "b"}, lists);
+    CHECK(many.error.empty() && many.control_vectors == std::vector<std::string>({"a", "b"}) && many.control_vector_layers == std::vector<std::string>({"4", "44"}));
+    CHECK(!read_options({"--range", "4"}, lists).error.empty());
+    const std::vector<Option> maybe{{"--some", &Options::relaxed_drafting, "[P]", "", 0, 1, .5, "changes it"}, {"--more", &Options::route_tail_skip, "[R]", "", 0, 9, 9}};
+    const Options bare = read_options({"--some", "--more", "--serve"}, maybe), full = read_options({"--some", "0.3", "--more", "4"}, maybe);
+    CHECK(bare.error.empty() && bare.relaxed_drafting == .5 && bare.route_tail_skip == 9 && bare.serve && bare.lossy == "--some");
+    CHECK(full.error.empty() && full.relaxed_drafting == .3 && full.route_tail_skip == 4 && read_options({"--more"}, maybe).route_tail_skip == 9);
+    CHECK(read_options({"--some", "0"}, maybe).lossy.empty() && !read_options({"--some", "2"}, maybe).error.empty());
 }
 
 static void refused() {
