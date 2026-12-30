@@ -8,6 +8,7 @@
 #include "models/mistral5/next/data/buffers.hpp"
 #include "models/mistral5/next/data/streams.hpp"
 #include "models/mistral5/next/data/weights.hpp"
+#include "next/data/engine.hpp"
 #include "next/calc/program.hpp"
 
 namespace basalt::mistral5 {
@@ -26,12 +27,7 @@ struct Card {
     TierUse use;
 };
 
-/// Rows [pos, pos + rows) of a prompt whose streams come from RAM in place of their tokens' embeddings (a picture's).
-struct Overlay {
-    int64_t pos = 0;
-    int rows = 0;
-    const float* from = nullptr;
-};
+using next::Overlay;
 /// The parts of `all` inside [pos, pos + rows).
 std::vector<Overlay> overlays_in(const std::vector<Overlay>& all, int64_t pos, int rows, int width);
 

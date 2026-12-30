@@ -296,6 +296,47 @@ void programs() {
     check(bounds.size() == 602 && bounds[2 * 129 + 1] == 129 && blocks[2 * 128 + 1] == 1 && blocks[2 * 129 + 1] == 2, "a dense product's bounds");
 }
 
+void inputs() {
+    const int32_t tokens[] = {11, 12, 13};
+    std::vector<int32_t> io((size_t) io_stride(4), -7);
+    call_inputs(tokens, 3, 100, 4, io.data());
+    check((io == std::vector<int32_t>{11, 12, 13, -7, 99, 100, 101, 102, -7}), "a call's tokens, then the positions from the one before it");
+    const std::vector<int32_t> chain = draft_inputs(5, 40);
+    check((int) chain.size() == kMaxDrafts + 1 && chain[0] == 39 && chain[1] == 40 && chain.back() == 5, "a chain's positions and anchor");
+
+    std::set<uint64_t> keys;
+    int made = 0;
+    for (const bool off : {false, true}) {
+        for (int step = 0; step < kMaxDrafts; ++step, ++made) keys.insert(draft_key(step, off));
+        for (const int64_t at : {1024, 1 << 20})
+            for (int rows = 1; rows <= kRows; ++rows)
+                for (int heads = 0; heads <= rows; ++heads, ++made) keys.insert(window_key(rows, heads, at, off));
+    }
+    check((int) keys.size() == made, "every program that differs has its own key");
+}
+
+void states() {
+    const Pack p = tiny::whole();
+    const Spec& s = p.spec;
+    next::Cursor card, ram, mem{1 << 20};
+    const Weights w = place_weights(p, true, card, ram).at;
+    const Work o = lay_work(s, w, settings(), mem);
+    const ExpertTables t = lay_tables(s, 8, mem);
+    const Card c{s, w, o.state, t, {}};
+    std::vector<uint8_t> to(running_layout(s, true).bytes());
+    for (const bool drafts : {false, true}) {
+        const next::Program out = state_program(c, to.data(), drafts, true), in = state_program(c, to.data(), drafts, false);
+        size_t bytes = 0;
+        bool back = out.size() == in.size();
+        for (size_t i = 0; back && i < out.size(); ++i) {
+            const next::Copy &a = out[i].copy, &b = in[i].copy;
+            back = a.to == to.data() + bytes && b.from == a.to && b.to == a.from && b.bytes == a.bytes;
+            bytes += a.bytes;
+        }
+        check(back && bytes == running_layout(s, drafts).bytes(), "a state goes back where it came from, all of it");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -307,6 +348,8 @@ int main() {
     positions();
     reads();
     programs();
+    inputs();
+    states();
     std::printf(failures ? "%d failures\n" : "mistral5_calc_test: ok\n", failures);
     return failures ? 1 : 0;
 }
