@@ -158,10 +158,48 @@ void in_ram() {
     CHECK(parking.find(a).tokens == 0);
 }
 
+/// Two conversations take turns on the card: each comes back as it was, its copy taking only what is new.
+void in_turns() {
+    ParkingRules rules;
+    rules.ram = 256 * kMiB, rules.most = 2;
+    Card card(20000);
+    Checkpoints checkpoints(kState, 4);
+    Parking parking(card, rules, "");
+    const Text all[2] = {talk(6000, 3), talk(6000, 11)};
+    const auto start = [](const Text& t, int64_t n) { return Text{{t.ids.begin(), t.ids.begin() + n}, {}}; };
+    std::unique_ptr<core::SavedConversation> copy[2];
+    std::vector<uint8_t> was[2];
+    int64_t at[2] = {1000, 77};
+    for (int i = 0; i < 2; ++i) {
+        uint8_t* const block = checkpoints.take();
+        card.begin(), checkpoints.clear();
+        card.read(all[i].ids.data(), at[i], 0, at[i], {}, {{50}, {block}}, {});
+        checkpoints.keep(start(all[i], 50), block);
+        was[i] = card.seen(at[i]);
+        CHECK(parking.lift(start(all[i], at[i]), checkpoints, copy[i]) && copy[i]->checkpoints.size() == 1);
+    }
+    checkpoints.clear();
+    for (int turn = 0; turn < 60; ++turn) {
+        const int i = turn % 2;
+        CHECK(parking.restore(*copy[i], false) == at[i] && card.seen(at[i]) == was[i]);
+        const int64_t n = 1 + turn * 7 % 41;   // within a page, to its end, past it
+        card.read(all[i].ids.data() + at[i], n, at[i], n, {}, {}, {});
+        at[i] += n, was[i] = card.seen(at[i]);
+        CHECK(parking.lift(start(all[i], at[i]), checkpoints, copy[i]));
+    }
+    parking.bring_checkpoints(*copy[1], checkpoints);
+    CHECK(checkpoints.size() == 1 && resume_point(nullptr, checkpoints.held(), all[1]).at == 50);
+    ParkingRules full = rules;
+    full.left_free = 1ull << 60;   // more than there is
+    Parking none(card, full, "");
+    std::unique_ptr<core::SavedConversation> refused;
+    CHECK(!none.lift(start(all[0], at[0]), checkpoints, refused) && !refused);
+}
+
 }  // namespace
 
 int main() {
-    in_ram();
+    in_ram(), in_turns();
     const std::filesystem::path folder = std::filesystem::temp_directory_path() / ("parking_test_" + std::to_string((uintptr_t) &failures));
     std::filesystem::create_directories(folder);
     const std::string pack = (folder / "pack").string();

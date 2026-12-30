@@ -58,26 +58,22 @@ SavedConversation named(const Text& live, const Checkpoints& checkpoints) {
 template <class Kv>
 auto buffers_of(Kv& kv) { return std::array{&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled}; }
 
-/// The copies between a cache's rows and its buffers.
+/// The copies between a cache's rows and its buffers, past the first `from` bytes of each.
 template <class Kv>
-void copies(const CacheRows& rows, Kv& kv, std::vector<RowCopy>& list) {
+void copies(const CacheRows& rows, Kv& kv, const std::array<uint64_t, 5>& from, std::vector<RowCopy>& list) {
     const auto at = rows.arrays();
     const auto ram = buffers_of(kv);
     for (size_t i = 0; i < at.size(); ++i)
-        (void) ram[i]->visit(0, ram[i]->size(), [&](auto* p, size_t n, size_t from) {
-            list.push_back({at[i].at + from, const_cast<uint8_t*>(p), n});
+        (void) ram[i]->visit(from[i], ram[i]->size() - from[i], [&](auto* p, size_t n, size_t offset) {
+            list.push_back({at[i].at + offset, const_cast<uint8_t*>(p), n});
             return true;
         });
 }
 
-ConversationKv buffers_for(const CacheRows& r) {
-    ConversationKv kv;
+/// What the buffers hold.
+void name(ConversationKv& kv, const CacheRows& r) {
     kv.format = r.format, kv.cells = r.rows, kv.heads = r.heads, kv.head_dim = r.head_dim, kv.page_size = r.page;
     kv.pooled_rows = r.index_rows, kv.idx_dim = r.index_dim;
-    const auto at = r.arrays();
-    const auto ram = buffers_of(kv);
-    for (size_t i = 0; i < at.size(); ++i) ram[i]->resize_for_overwrite(at[i].bytes);
-    return kv;
 }
 
 bool fits(const ConversationKv& kv, const CacheRows& r) {
@@ -151,21 +147,35 @@ std::unique_ptr<SavedConversation> Parking::take(const Text& prompt, const Found
 
 int64_t Parking::put_back(SavedConversation& in, Text& live, Checkpoints& checkpoints) {
     const Clock::time_point t0 = Clock::now();
+    const int64_t pos = restore(in, true);
+    if (pos == 0) return 0;
+    live = text_of(in.live, in.cvec);
+    bring_checkpoints(in, checkpoints);
+    const double ms = ms_since(t0);
+    basalt::log::info(kTag, "conversation cache: restored %lld tokens in %.1f ms", (long long) pos, ms);
+    tell(pos, ms);
+    return pos;
+}
+
+int64_t Parking::restore(const SavedConversation& in, bool shrink) {
     const auto pos = (int64_t) in.live.ids.size();
-    engine_.fit(pos, true);
+    engine_.fit(pos, shrink);
     const std::vector<CacheRows> rows = engine_.cache_rows(pos);
-    const size_t state = engine_.facts().state_bytes;
-    bool whole = pos > 0 && in.kv.size() == rows.size() && in.live.state_a.size() == state;
+    bool whole = pos > 0 && in.kv.size() == rows.size() && in.live.state_a.size() == engine_.facts().state_bytes;
     for (size_t i = 0; whole && i < rows.size(); ++i) whole = fits(in.kv[i], rows[i]);
     if (!whole) {
         basalt::log::warn(kTag, "conversation cache: discard a conversation of another form");
         return 0;
     }
     std::vector<RowCopy> list;
-    for (size_t i = 0; i < rows.size(); ++i) copies(rows[i], in.kv[i], list);
+    for (size_t i = 0; i < rows.size(); ++i) copies(rows[i], in.kv[i], {}, list);
     engine_.copy_rows(list, false);
     engine_.load_state(pos, in.live.state_a.data());
-    live = text_of(in.live, in.cvec);
+    return pos;
+}
+
+void Parking::bring_checkpoints(const SavedConversation& in, Checkpoints& checkpoints) const {
+    const size_t state = engine_.facts().state_bytes;
     checkpoints.clear();
     for (const ConversationCheckpoint& c : in.checkpoints) {
         if (c.state_a.size() != state) continue;
@@ -173,10 +183,6 @@ int64_t Parking::put_back(SavedConversation& in, Text& live, Checkpoints& checkp
         std::memcpy(block, c.state_a.data(), state);
         checkpoints.keep(text_of(c, in.cvec), block);
     }
-    const double ms = ms_since(t0);
-    basalt::log::info(kTag, "conversation cache: restored %lld tokens in %.1f ms", (long long) pos, ms);
-    tell(pos, ms);
-    return pos;
 }
 
 // ---- onto one
@@ -204,17 +210,47 @@ bool Parking::admitted(uint64_t bytes, int64_t tokens) {
     return false;
 }
 
-void Parking::copy_out(const Checkpoints& checkpoints, const std::vector<CacheRows>& rows, SavedConversation& to) {
+void Parking::copy_whole(const Checkpoints& checkpoints, const std::vector<CacheRows>& rows, SavedConversation& to) {
     const size_t state = engine_.facts().state_bytes;
-    to.layer_hi = (int64_t) rows.size();
-    to.live.state_a.resize(state);
-    engine_.save_state((int64_t) to.live.ids.size(), to.live.state_a.data());
-    for (size_t i = 0; i < to.checkpoints.size(); ++i)
-        to.checkpoints[i].state_a.assign(checkpoints.state(i), checkpoints.state(i) + state);
+    for (size_t i = 0; i < to.checkpoints.size(); ++i) to.checkpoints[i].state_a.assign(checkpoints.state(i), checkpoints.state(i) + state);
+    copy_out(rows, to);
+}
+
+/// The rows that `to` has not for good, and the state.
+void Parking::copy_out(const std::vector<CacheRows>& rows, SavedConversation& to) {
     std::vector<RowCopy> list;
-    for (const CacheRows& r : rows) to.kv.push_back(buffers_for(r));
-    for (size_t i = 0; i < rows.size(); ++i) copies(rows[i], to.kv[i], list);
+    to.kv.resize(rows.size()), to.layer_hi = (int64_t) rows.size();
+    to.live.state_a.resize(engine_.facts().state_bytes);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto at = rows[i].arrays();
+        const auto ram = buffers_of(to.kv[i]);
+        for (size_t a = 0; a < at.size(); ++a) ram[a]->resize_for_overwrite(at[a].bytes);
+        copies(rows[i], to.kv[i], bytes_for_good(rows[i], to.kv[i].cells, to.kv[i].pooled_rows), list);
+    }
+    engine_.save_state((int64_t) to.live.ids.size(), to.live.state_a.data());
     engine_.copy_rows(list, true);
+    for (size_t i = 0; i < rows.size(); ++i) name(to.kv[i], rows[i]);
+}
+
+bool Parking::lift(const Text& live, const Checkpoints& checkpoints, std::unique_ptr<SavedConversation>& copy) {
+    const auto tokens = (int64_t) live.ids.size();
+    const std::vector<CacheRows> rows = engine_.cache_rows(tokens);
+    const uint64_t takes = parked_bytes(rows, tokens, engine_.facts().state_bytes, (int64_t) (copy ? copy->checkpoints.size() : checkpoints.size()) + 1);
+    const uint64_t has = copy ? copy->bytes() : 0;
+    if (!admitted(takes - std::min(takes, has), tokens)) return false;
+    try {
+        if (copy) {
+            copy->live.ids = live.ids;
+            copy_out(rows, *copy);
+        } else {
+            auto whole = std::make_unique<SavedConversation>(named(live, checkpoints));
+            copy_whole(checkpoints, rows, *whole);
+            copy = std::move(whole);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    return true;
 }
 
 void Parking::park(const Text& live, const Checkpoints& checkpoints, int64_t kept, uint64_t beside) {
@@ -234,7 +270,7 @@ void Parking::park(const Text& live, const Checkpoints& checkpoints, int64_t kep
     if (!admitted(bytes, c.tokens)) return;
     const Clock::time_point t0 = Clock::now();
     try {
-        copy_out(checkpoints, rows, out);
+        copy_whole(checkpoints, rows, out);
         const uint64_t took = out.bytes();
         const bool kept_it = shelf == Shelf::Ram ? ram_.put(std::move(out), beside) : disk_.put(std::move(out), kWaitingForDisk);
         spill();
@@ -266,7 +302,7 @@ void Parking::write_out(const Text* live, const Checkpoints& checkpoints) {
     if (!disk_.fits(bytes) || !admitted(bytes, c.tokens)) return;
     const Clock::time_point t0 = Clock::now();
     try {
-        copy_out(checkpoints, rows, out);
+        copy_whole(checkpoints, rows, out);
         if (disk_.put(std::move(out), kWaitingForDisk))
             basalt::log::info(kTag, "conversation cache: %lld tokens to disk between requests (captured in %.0f ms)", (long long) c.tokens, ms_since(t0));
     } catch (const std::bad_alloc&) {

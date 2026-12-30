@@ -10,12 +10,14 @@ namespace basalt::next {
 namespace {
 constexpr int64_t kDiskLeast = 8192;   // tokens
 constexpr int64_t kNear = 4096;        // rows read again rather than stored again
+constexpr uint64_t kAnyRam = 1ull << 50;   // bytes: what the machine has free decides
 }  // namespace
 
 ParkingRules parking_rules(const Options& o, uint64_t least_free) {
     ParkingRules r;
     if (o.prompt_cache == 0) return r;
     r.ram = o.conversation_cache_slots > 0 ? (uint64_t) o.conversation_cache_mib * kMiB : 0, r.most = o.conversation_cache_slots;
+    if (o.batch > 0) r.ram = kAnyRam, r.most = std::max(r.most, o.batch);   // a slot's conversation waits there for its next turn
     r.disk = (uint64_t) o.conversation_cache_disk_mib * kMiB, r.folder = o.conversation_cache_dir;
     r.left_free = std::max((uint64_t) o.conversation_cache_min_free_mib * kMiB, r.disk > 0 ? least_free + kGiB : 0);
     r.least = o.conversation_cache_min_tokens;
@@ -40,6 +42,15 @@ uint64_t parked_bytes(const std::vector<CacheRows>& caches, int64_t tokens, uint
     for (const CacheRows& c : caches)
         for (const CacheRows::Array& a : c.arrays()) bytes += a.bytes;
     return bytes;
+}
+
+std::array<uint64_t, 5> bytes_for_good(const CacheRows& now, int64_t rows, int64_t index_rows) {
+    std::array<uint64_t, 5> out{};
+    const std::array<CacheRows::Array, 5> at = now.arrays();
+    const auto pages = (uint64_t) std::clamp<int64_t>(rows - now.page, 0, now.rows), index = (uint64_t) std::clamp<int64_t>(index_rows - 1, 0, now.index_rows);
+    for (size_t i = 0; i < 4 && now.rows > 0; ++i) out[i] = at[i].bytes / (uint64_t) now.rows * pages;
+    if (now.index_rows > 0) out[4] = at[4].bytes / (uint64_t) now.index_rows * index;
+    return out;
 }
 
 std::vector<RowCopy> cut_at(const std::vector<const uint8_t*>& seams, const std::vector<RowCopy>& copies) {

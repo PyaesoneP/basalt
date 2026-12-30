@@ -32,6 +32,15 @@ public:
     /// Puts it on the card; its last position, or 0 when it does not fit this start: the caches then hold nothing of worth.
     int64_t put_back(core::SavedConversation& in, Text& live, Checkpoints& checkpoints);
 
+    /// The live conversation into `copy`, while another one has the card for a while: all of it with its checkpoints where
+    /// there is none yet, else the rows since. False when the RAM has no room, and the copy stays as it was.
+    bool lift(const Text& live, const Checkpoints& checkpoints, std::unique_ptr<core::SavedConversation>& copy);
+    /// The rows and the state of one of these on the card again; its position, 0 when it is of another form. `shrink`: the
+    /// caches give back what they hold past it.
+    int64_t restore(const core::SavedConversation& in, bool shrink);
+    /// Its checkpoints in place of those there are.
+    void bring_checkpoints(const core::SavedConversation& in, Checkpoints& checkpoints) const;
+
     /// The live conversation onto a shelf, for a request that goes on from its first `kept` tokens or not at all; `beside`:
     /// the bytes in RAM of the one that comes for it.
     void park(const Text& live, const Checkpoints& checkpoints, int64_t kept, uint64_t beside);
@@ -46,7 +55,8 @@ public:
 private:
     Leaving leaving(const core::SavedConversation& c, int64_t kept) const;
     bool admitted(uint64_t bytes, int64_t tokens);
-    void copy_out(const Checkpoints& checkpoints, const std::vector<CacheRows>& rows, core::SavedConversation& to);
+    void copy_whole(const Checkpoints& checkpoints, const std::vector<CacheRows>& rows, core::SavedConversation& to);
+    void copy_out(const std::vector<CacheRows>& rows, core::SavedConversation& to);
     bool to_disk(core::SavedConversation&& c);
     void spill();
     void tell(int64_t restored = -1, double ms = 0) const;

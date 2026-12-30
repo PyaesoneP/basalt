@@ -20,6 +20,10 @@ Shelf shelf_for(const Leaving& c, const ParkingRules& r);
 /// The bytes a copy of these rows takes, with `states` running states of `state_bytes`.
 uint64_t parked_bytes(const std::vector<CacheRows>& caches, int64_t tokens, uint64_t state_bytes, int64_t states);
 
+/// How many of the first bytes of each of the arrays a copy of `rows` rows and `index_rows` of the index has for good: a page
+/// that was not full and the index's last row are written again. As CacheRows::arrays().
+std::array<uint64_t, 5> bytes_for_good(const CacheRows& now, int64_t rows, int64_t index_rows);
+
 /// The copies, none of which reaches across one of these addresses of a cache.
 std::vector<RowCopy> cut_at(const std::vector<const uint8_t*>& seams, const std::vector<RowCopy>& copies);
 
