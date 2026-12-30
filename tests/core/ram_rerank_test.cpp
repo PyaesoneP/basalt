@@ -130,7 +130,7 @@ int swap() {
     std::vector<std::pair<int32_t, int32_t>> rank;
     for (int32_t e = kHeld; e < kExperts; ++e)
         for (int32_t l = 0; l < kLayers; ++l) rank.emplace_back(l, e);
-    require(src.ram().pin_cache_complement(cache, err, false, -1, 0, 20 * kBlob, &rank), "copy: " + err);
+    require(src.ram().pin_cache_complement(cache.held(), err, false, -1, 0, 20 * kBlob, &rank), "copy: " + err);
     require(src.app_cache_on(), "the application cache is on");
     int32_t out = -1, in = -1;
     for (int32_t e = kHeld; e < kExperts; ++e) {

@@ -95,7 +95,7 @@ int run() {
         }
     // planned, the copy holds no pinned or locked page: it takes its RAM as the pass reads into it, and is pinned after
     LoadPlan reads;
-    require(src.ram().plan_cache_complement(reads, cache, err, true, -1, 0), err);
+    require(src.ram().plan_cache_complement(reads, cache.held(), err, true, -1, 0), err);
     require(src.ram().pinned_bytes() == 0 && src.ram().locked_bytes() == 0 && !registered(src.blob(0, held)), "pinned before its reads");
     require(src.ram().pin_pending() > 0, "the registration after the reads is pending");
     Loader loader;

@@ -58,7 +58,7 @@ public:
     /// not even one expert fits.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
     bool pin_cache_complement(
-        const ExpertCache& cache, std::string& err, bool pin = true,
+        const CardExperts& held, std::string& err, bool pin = true,
         int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
@@ -67,7 +67,7 @@ public:
     /// it once they have landed, before the pass copies from it, and finish_complement() reports it (`unbuffered`: the
     /// pass read around the file cache).
     bool plan_cache_complement(
-        LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
+        LoadPlan& reads, const CardExperts& held, std::string& err, bool pin = true,
         int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);

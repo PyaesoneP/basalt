@@ -80,7 +80,7 @@ int resident_load(Context& context) {
                                   (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
             }
         }
-        bool resident_ok = src.ram().plan_cache_complement(*context.reads, xcache, err, o.resident_pin, lend_from,
+        bool resident_ok = src.ram().plan_cache_complement(*context.reads, xcache.held(), err, o.resident_pin, lend_from,
                                                      resident_headroom, o.resident_budget, &profile);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
@@ -88,7 +88,7 @@ int resident_load(Context& context) {
             // path (sized by the RAM alone) instead of none: the misses outside it read the same file bytes the mmap
             // fallback reads, so the answers are unchanged.  Nothing pinned: the fallback below.
             whole_err = err;
-            resident_ok = src.ram().plan_cache_complement(*context.reads, xcache, err, o.resident_pin, -1, resident_headroom,
+            resident_ok = src.ram().plan_cache_complement(*context.reads, xcache.held(), err, o.resident_pin, -1, resident_headroom,
                                                     basalt::core::ResidentCopy::kResidentWhatFits, &profile, o.serve);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "

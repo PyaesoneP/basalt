@@ -104,11 +104,11 @@ void ResidentCopy::close() {
 }
 
 bool ResidentCopy::pin_cache_complement(
-    const ExpertCache& cache, std::string& err, bool pin,
+    const CardExperts& held, std::string& err, bool pin,
     int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
     LoadPlan reads;
-    if (!plan_cache_complement(reads, cache, err, pin, lend_from_slot, headroom_bytes, budget_bytes, rank))
+    if (!plan_cache_complement(reads, held, err, pin, lend_from_slot, headroom_bytes, budget_bytes, rank))
         return false;
     Loader loader;
     if (!loader.run(reads, err)) {
@@ -119,7 +119,7 @@ bool ResidentCopy::pin_cache_complement(
 }
 
 bool ResidentCopy::plan_cache_complement(
-    LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
+    LoadPlan& load_plan, const CardExperts& held, std::string& err, bool pin,
     int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
     bool allow_empty) {
@@ -128,8 +128,8 @@ bool ResidentCopy::plan_cache_complement(
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (!map_.readable()) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
-    if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
-    if (cache.fills() != cache.resident()) {
+    if (held.slots <= 0) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
+    if (!held.filled) {
         err = "FileExpertSource: the GPU expert cache is not fully filled";
         return false;
     }
@@ -146,16 +146,14 @@ bool ResidentCopy::plan_cache_complement(
     std::vector<uint64_t> layer_strides(map_.layer_blob_bytes().size());
     std::transform(map_.layer_blob_bytes().begin(), map_.layer_blob_bytes().end(), layer_strides.begin(), stride);
     // The GPU cache's experts, and the bytes each slot's expert takes here (for the lend region below).
-    const int64_t n_slots = cache.slots();
+    const int64_t n_slots = held.slots;
     std::vector<std::pair<int32_t, int32_t>> gpu_pairs;
     std::vector<int32_t> pair_slot;
     std::vector<uint64_t> slot_bytes((size_t) std::max<int64_t>(n_slots, 0), 0);
     std::vector<uint8_t> on_gpu((size_t) map_.n_layers() * (size_t) map_.n_expert(), 0);   // held by the cache (counted when filled)
-    gpu_pairs.reserve((size_t) cache.resident());
-    pair_slot.reserve((size_t) cache.resident());
     for (int64_t layer = 0; layer < map_.n_layers(); ++layer) {
         for (int64_t expert = 0; expert < map_.n_expert(); ++expert) {
-            const int32_t slot = cache.slot_of(layer, expert);
+            const int32_t slot = held.slot_of[(size_t) layer * (size_t) map_.n_expert() + (size_t) expert];
             if (slot == kNotResident) continue;
             gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
             on_gpu[(size_t) layer * (size_t) map_.n_expert() + (size_t) expert] = 1;
