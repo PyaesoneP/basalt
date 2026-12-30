@@ -40,9 +40,7 @@ std::vector<int32_t> group_inputs(const int32_t* tokens, const ReadGroup& g, int
     std::vector<int32_t> in(g.chunks.size() * (size_t) io_stride(rows), 0);
     for (size_t i = 0; i < g.chunks.size(); ++i) {
         const Chunk& ch = g.chunks[i];
-        int32_t* const io = in.data() + i * (size_t) io_stride(rows);
-        std::copy_n(tokens + ch.row, ch.rows, io);
-        for (int r = -1; r < ch.rows; ++r) io[rows + 1 + r] = (int32_t) (g.pos + ch.row + r);
+        call_inputs(tokens + ch.row, ch.rows, g.pos + ch.row, rows, in.data() + i * (size_t) io_stride(rows));
     }
     return in;
 }
@@ -117,7 +115,7 @@ struct Pass {
         const Scratch::Sorted& o = r.b.run;
         const Chunk &a = g.chunks[i], &z = g.chunks[std::min(g.chunks.size(), i + (size_t) r.b.run_chunks) - 1];
         const int rows = (int) (z.row + z.rows - a.row), pairs = rows * m.used;
-        for (int e = 0; e < expert_groups(m); ++e) on(p).wait(kExpertsIn0 + e);
+        for (int e = 0; e < expert_parts(m); ++e) on(p).wait(kPart0 + e);
         on(p).launch<&bk::moe_sort>(t.ids + a.row * m.used, rows, m.used, m.experts, o.scratch, o.bounds, o.row, o.to, o.expert);
         for (int at = 0; at < pairs; at += kPiece) {
             const int n = std::min(kPiece, pairs - at);
@@ -183,7 +181,7 @@ Program pass_program(const Card& c, const ReadPlan& r, const ReadGroup& g, size_
         SdsaCache& whole = state.caches[(size_t) b.block.state];
         whole.kv = r.b.kv, whole.kv_host = nullptr, whole.card_rows = INT64_MAX;
     }
-    const Card here{c.spec, c.w, state, c.experts, c.use, c.stage_fork, c.stage_join};
+    const Card here{c.spec, c.w, state, c.experts, c.use};
     for (size_t i = 0; i < g.chunks.size(); ++i) {
         const Chunk& ch = g.chunks[i];
         const int64_t pos = g.pos + ch.row;

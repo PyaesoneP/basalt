@@ -35,6 +35,9 @@ inline uint64_t index_row_bytes(const Spec& s, const Settings& set) { return (ui
 /// A blob's room in VRAM.
 inline int64_t slot_stride(const Spec& s) { return (int64_t) ((s.blob_bytes + 255) / 256 * 256); }
 
+/// The experts a window stages a layer at most, where staging is on.
+int staging_slots(const Spec& s);
+
 /// The fixed memory beside the weights in `free` bytes of the card.
 MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, bool have_profile, uint64_t free);
 

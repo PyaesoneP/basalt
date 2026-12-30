@@ -1,8 +1,10 @@
 // tests/models/mistral5/next/calc_test.cpp - Mistral 5's calculations on a small pack: its metadata, where its weights and
 // buffers go, the memory a start plans, a prompt cut into chunks, and the order of the card's work.
+#include "models/mistral5/next/calc/conversation.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
 #include "models/mistral5/next/calc/memory.hpp"
 #include "models/mistral5/next/calc/read.hpp"
+#include "models/mistral5/next/calc/settings.hpp"
 #include "next/calc/memory.hpp"
 #include "tiny.hpp"
 
@@ -91,6 +93,42 @@ Settings settings() {
     Settings set;
     set.context = 200000, set.kv_on_card = 200000, set.drafts = 3, set.read_rows = 512, set.read_group = 4096;
     return set;
+}
+
+void flags() {
+    const Spec s = tiny::whole().spec;
+    Flags f;
+    f.max_context = 200000, f.spec = 4, f.kv_resident = 1, f.prefill_layer_major = 65536, f.reserve_mib = 700;
+    const Settings set = read_flags(f, s);
+    check(set.refusal.empty() && set.drafts == 3 && set.kv == KvFmt::Fp8 && set.kv_on_card == 1 && set.read_rows == 512 &&
+              set.reserve == 700 * next::kMiB, "the served flags");
+    const auto refuses = [&](const char* what, auto&& change) {
+        Flags g = f;
+        change(g);
+        check(!read_flags(g, s).refusal.empty(), std::string("refused: ") + what);
+    };
+    refuses("another K/V format", [](Flags& g) { g.kv = "q4"; });
+    refuses("a context past the pack's", [](Flags& g) { g.max_context = 1 << 21; });
+    refuses("a short context", [](Flags& g) { g.max_context = 512; });
+    refuses("pictures without a tower", [](Flags& g) { g.vision = true; });
+    refuses("another model's encoder", [](Flags& g) { g.vision_external = true; });
+    f.spec = 1, f.prefill_chunk = 0, f.kv_resident = 0;
+    const Settings plain = read_flags(f, s);
+    check(plain.drafts == 0 && plain.read_rows == 0 && plain.kv_on_card == 200000, "no drafter, no prompt path, every row on the card");
+    f.prefill_chunk = 300;
+    check(read_flags(f, s).read_rows == 384, "a chunk is whole blocks of rows");
+}
+
+void conversations() {
+    Conversation c;
+    c.pos = 10, c.rows = 4;
+    check(settle(c, 0).what == Settling::Reset, "position 0 starts over");
+    check(settle(c, 12).what == Settling::Keep && settle(c, 12).kept == 2 && settle(c, 14).kept == 4, "the kept rows");
+    check(settle(c, 10).what == Settling::Refused && settle(c, 15).what == Settling::Refused, "a window keeps a row at least");
+    const Conversation d = settled(c, 12);
+    check(d.pos == 12 && d.rows == 0 && settle(d, 12).what == Settling::Nothing && settle(d, 11).what == Settling::Refused, "settled");
+    c.known = false;
+    check(settle(c, 12).what == Settling::Refused && settle(c, 0).what == Settling::Reset, "a failed call: only from the start");
 }
 
 void memory() {
@@ -200,7 +238,7 @@ void programs() {
     const ExpertTables t = lay_tables(s, 8, mem);
     Weights one = w;
     one.blocks = {w.blocks[0]};   // a DeltaProduct with experts
-    Card c{s, one, o.state, t, {false, true, false}, kStageFork, kStageJoin};
+    Card c{s, one, o.state, t, {false, true, false}};
     const std::string experts_in = "read_norm round_bf16 router_bf16 bf16_gemv_fp32_mmvf_multi moe_ring ";
     const std::string mixer = "read_norm round_bf16 bf16_gemv_fp32_mmvf_multi bf16_gemv_fp32_mmvf_multi gdp_conv gdp_prep gdp_scan "
                               "gdp_gate_norm round_bf16 bf16_gemv_fp32_mmvf_multi write_streams ";
@@ -233,7 +271,7 @@ void programs() {
     next::Cursor r;
     ReadBuffers b = lay_read(s, w, set, r);
     b.s.blas = (void*) 1;
-    const Card all{s, w, o.state, t, {false, true, false}, kStageFork, kStageJoin};
+    const Card all{s, w, o.state, t, {false, true, false}};
     const ReadPlan plan{b, o.draft.s, set, nullptr, {(uint8_t*) 256}};
     const ReadGroup g = plan_read(0, 1030, {512}, 512, 8).front();
     check(has(kernels(first_inputs_program(all, plan, g, {})), "router_select"), "the first block's routing comes first");
@@ -248,6 +286,11 @@ void programs() {
     }
     check(next_expert_layer(w, 0) == 0 && next_expert_layer(w, 1) == 1 && next_expert_layer(w, 3) == -1, "the layer a pass reads next");
 
+    std::vector<int32_t> log((size_t) s.expert_layers() * kMoePairs, 7);
+    log[1] = -1, log[(size_t) 2 * kMoePairs] = 63;
+    const std::vector<int32_t> routed = routed_experts(s, 3, log.data(), 2, 1);
+    check(routed.size() == 7 + 8 + 4 && routed[0] == 7 && routed[7] == 64 + 7 && routed[15] == 2 * 64 + 63, "the experts a window chose");
+
     std::vector<int32_t> bounds, blocks;
     dense_bounds(300, bounds, blocks);
     check(bounds.size() == 602 && bounds[2 * 129 + 1] == 129 && blocks[2 * 128 + 1] == 1 && blocks[2 * 129 + 1] == 2, "a dense product's bounds");
@@ -258,6 +301,8 @@ void programs() {
 int main() {
     packs();
     weights();
+    flags();
+    conversations();
     memory();
     positions();
     reads();

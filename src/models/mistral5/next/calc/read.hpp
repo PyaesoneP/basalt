@@ -16,13 +16,8 @@
 
 namespace basalt::mistral5 {
 
-/// The card's events. The experts of a read's layer are copied in groups with an event each, from kExpertsIn0 on.
-enum Event {
-    kStageFork, kStageJoin, kLogOut, kFilled, kRowsIn0, kRowsIn1, kRowsOut0, kRowsOut1, kComputed0, kComputed1, kPassDone,
-    kExpertsIn0
-};
-inline int expert_groups(const Spec& s) { return (s.experts + kReadGroup - 1) / kReadGroup; }
-inline int event_count(const Spec& s) { return kExpertsIn0 + expert_groups(s); }
+/// The parts a layer of experts is copied in, kReadGroup experts each.
+inline int expert_parts(const Spec& s) { return (s.experts + kReadGroup - 1) / kReadGroup; }
 
 struct Chunk {
     int64_t row = 0;   ///< its first row in the group

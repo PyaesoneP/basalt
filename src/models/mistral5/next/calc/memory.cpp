@@ -168,6 +168,11 @@ void lay_exchange(const Spec& s, ExpertTables& t, Cursor& mapped) {
     t.pairs_in = take<float>(mapped, (int64_t) kMoePairs * s.latent);
 }
 
+int staging_slots(const Spec& s) {
+    const auto blob = (int64_t) s.blob_bytes;
+    return (int) std::min<int64_t>(kMoeStageMax, 16 * blob / moe_stage_stride(blob));
+}
+
 MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, bool have_profile, uint64_t free) {
     MemoryPlan m;
     m.work_bytes = next::measure([&](Cursor& c) { (void) lay_work(s, w, set, c); });
@@ -181,7 +186,7 @@ MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, boo
     }
     // experts are staged from the RAM copy, which the profile fills
     if (set.ram_budget > 0 && have_profile && s.blob_bytes % 16 == 0)
-        m.staging_slots = (int) std::min<int64_t>(kMoeStageMax, 16 * (int64_t) s.blob_bytes / moe_stage_stride((int64_t) s.blob_bytes));
+        m.staging_slots = staging_slots(s);
     if (set.read_rows == 0) return m;
     // a prompt read borrows a layer's worth of expert slots; its other buffers are its own where they fit, else they go in
     // the head's memory, idle through a read

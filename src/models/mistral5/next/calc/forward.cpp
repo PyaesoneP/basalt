@@ -170,12 +170,12 @@ void Forward::experts_begin(const ExpertWeights& m, int log_row) const {
             // up to its join. One row stages nothing: its pool time is one expert's, which fewer jobs do not shorten.
             const next::On side = on(p, kStage);
             if (rows > 1) {
-                main().signal(c.stage_fork);
-                side.wait(c.stage_fork);
+                main().signal(kStageFork);
+                side.wait(kStageFork);
                 side.launch<&moe_stage_copy>(s.ids, rows, sp.used, sp.experts, card, t.ram + at, t.share, t.staging, t.stride,
                                              (int64_t) sp.blob_bytes, 8);
             }
-            side.signal(c.stage_join);
+            side.signal(kStageJoin);
             main().launch<&moe_stage_plan>(s.ids, rows, sp.used, sp.experts, card, t.ram + at, rows > 1 ? t.share : t.no_share,
                                            t.live + at, t.staging, t.stride, t.kind);
         }
@@ -198,7 +198,7 @@ void Forward::experts_end(const ExpertWeights& m) const {
     if (c.use.off_card) {
         const unsigned long long* live = (c.use.staged ? t.live : t.card) + at;
         if (c.use.staged && rows > 1) {
-            main().wait(c.stage_join);
+            main().wait(kStageJoin);
             main().launch<&mask_staged>(s.ids, t.kind, rows * c.spec.used, s.sorted.mine);
             sorted_pairs(live);
         }
@@ -261,6 +261,23 @@ Program window_program(const Card& c, const Scratch& s, int rows, int heads, int
     f.main().copy(c.state.finals, s.final, (size_t) rows * c.spec.width * 4);
     if (heads > 0) Forward{c, s, p, heads}.bf16(c.w.head, s.final + (int64_t) (rows - heads) * c.spec.width, c.state.logits);
     return p;
+}
+
+uint64_t window_key(int rows, int heads, int64_t keys, bool off_card) {
+    return (uint64_t) off_card << 62 | (uint64_t) keys << 16 | (uint64_t) heads << 8 | (uint64_t) rows;
+}
+uint64_t draft_key(int step, bool off_card) { return 1ull << 63 | (uint64_t) off_card << 62 | (uint64_t) step; }
+
+void call_inputs(const int32_t* tokens, int rows, int64_t pos, int64_t room, int32_t* io) {
+    std::copy_n(tokens, rows, io);
+    for (int r = -1; r < rows; ++r) io[room + 1 + r] = (int32_t) (pos + r);
+}
+
+std::vector<int32_t> draft_inputs(int32_t anchor, int64_t pos) {
+    std::vector<int32_t> in;
+    for (int j = 0; j < kMaxDrafts; ++j) in.push_back((int32_t) (pos - 1 + j));
+    in.push_back(anchor);
+    return in;
 }
 
 Program draft_program(const Card& c, const DraftState& d, int step, int64_t context) {
@@ -336,6 +353,28 @@ Program settle_program(const Card& c, const Scratch& window, const Scratch& draf
     on(p).launch<&gdp_conv_commit>(st.rec_in, cols, kRows * cols, st.tail, c.spec.gdp_layers, kept, g);
     if (draft.rows > 0) draft_keys(c, window, draft, st.finals, kept, before, p);
     return p;
+}
+
+Program state_program(const Card& c, uint8_t* ram, bool drafts, bool out) {
+    Program p;
+    const auto part = [&](float* card, int64_t floats) {
+        const size_t bytes = (size_t) floats * 4;
+        if (out) on(p).copy(ram, card, bytes, next::Way::CardToHost);
+        else on(p).copy(card, ram, bytes, next::Way::HostToCard);
+        ram += bytes;
+    };
+    part(c.state.gdp, c.spec.gdp_layers * c.spec.gdp_state());
+    part(c.state.tail, c.spec.gdp_layers * c.spec.gdp_tail());
+    if (drafts) part(c.state.last, c.spec.width);
+    return p;
+}
+
+std::vector<int32_t> routed_experts(const Spec& s, int live, const int32_t* log, int rows, int drafts) {
+    std::vector<int32_t> routed;
+    for (int l = 0; l < live; ++l)
+        for (int i = 0; i < (l < s.moe_layers ? rows : drafts) * s.used; ++i)
+            if (const int32_t e = log[l * kMoePairs + i]; e >= 0 && e < s.experts) routed.push_back(l * s.experts + e);
+    return routed;
 }
 
 void dense_bounds(int rows, std::vector<int32_t>& bounds, std::vector<int32_t>& blocks) {

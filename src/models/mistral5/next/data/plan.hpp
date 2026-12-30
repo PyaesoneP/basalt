@@ -1,23 +1,12 @@
-// src/models/mistral5/next/data/plan.hpp - the settings a start is given and the memory it plans from them.
+// src/models/mistral5/next/data/plan.hpp - the memory a start plans from its settings.
 #pragma once
 
 #include "models/mistral5/next/data/buffers.hpp"
+#include "models/mistral5/next/data/settings.hpp"
 
 #include <string>
 
 namespace basalt::mistral5 {
-
-struct Settings {
-    int64_t context = 32768;           ///< --max-context
-    KvFmt kv = KvFmt::Fp8;             ///< --kv
-    int64_t kv_on_card = 0;            ///< --kv-resident: the positions whose rows are on the card, the first ones
-    int drafts = 0;                    ///< --spec less one, as the pack's drafter allows
-    int read_rows = 0;                 ///< a prompt chunk's rows (0: prompts are read in windows)
-    int64_t read_group = 0;            ///< --prefill-layer-major
-    int64_t expert_slots = 0;          ///< --expert-cache (0: what fits)
-    uint64_t ram_budget = 0;           ///< --resident-budget-gib
-    uint64_t reserve = 0;              ///< --vram-reserve-mib: left free on the card
-};
 
 enum class ReadPlace { None, Own, InHead };
 

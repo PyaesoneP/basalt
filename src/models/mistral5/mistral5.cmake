@@ -15,7 +15,8 @@ target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_mistral5 PUBLIC model tokenizer mistral5_kernels tiers kernels kernels_cpu prefill_mxfp8 core serve_shared vision_core CUDA::cublas
   ${_gpu_runtime_target})
 
-# the layered engine's Mistral 5: its calculations, then what carries them out
+# the layered engine's Mistral 5: its calculations
 add_library(mistral5_calc STATIC src/models/mistral5/next/calc/spec.cpp src/models/mistral5/next/calc/weights.cpp
-  src/models/mistral5/next/calc/memory.cpp src/models/mistral5/next/calc/forward.cpp src/models/mistral5/next/calc/read.cpp)
+  src/models/mistral5/next/calc/memory.cpp src/models/mistral5/next/calc/forward.cpp src/models/mistral5/next/calc/read.cpp
+  src/models/mistral5/next/calc/settings.cpp src/models/mistral5/next/calc/conversation.cpp)
 target_link_libraries(mistral5_calc PUBLIC next_calc mistral5_kernels kernels kernels_blas prefill_mxfp8 core)

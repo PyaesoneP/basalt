@@ -6,14 +6,11 @@
 #pragma once
 
 #include "models/mistral5/next/data/buffers.hpp"
+#include "models/mistral5/next/data/streams.hpp"
 #include "models/mistral5/next/data/weights.hpp"
 #include "next/calc/program.hpp"
 
 namespace basalt::mistral5 {
-
-/// The card's streams: windows and reads, the staged copies (urgent), the VRAM tier's fills, a read's rows in and out and
-/// its experts' copies.
-enum Stream { kMain, kStage, kFills, kRowsIn, kRowsOut, kExpertsIn, kStreamCount };
 
 /// Where the windows' experts are: some in VRAM, some not, some of those staged.
 struct TierUse {
@@ -27,7 +24,6 @@ struct Card {
     const State& state;
     const ExpertTables& experts;
     TierUse use;
-    int stage_fork = 0, stage_join = 0;   ///< events of the staged copy
 };
 
 /// Rows [pos, pos + rows) of a prompt whose streams come from RAM in place of their tokens' embeddings (a picture's).
@@ -80,6 +76,16 @@ private:
 next::Program window_program(const Card& c, const Scratch& s, int rows, int heads, int64_t keys,
                              const std::vector<Overlay>& pictures = {});
 
+/// Whatever a window's program is built from beside its inputs, as the key it is recorded under.
+uint64_t window_key(int rows, int heads, int64_t keys, bool off_card);
+/// The same for a step of the drafter's chain.
+uint64_t draft_key(int step, bool off_card);
+
+/// A call's inputs as Scratch has them, io_stride(room) of them into `io`.
+void call_inputs(const int32_t* tokens, int rows, int64_t pos, int64_t room, int32_t* io);
+/// The chain's after `anchor`, the token at `pos`: the steps' positions, then the anchor.
+std::vector<int32_t> draft_inputs(int32_t anchor, int64_t pos);
+
 /// Step `step` of the drafter's chain, its draft into d.tokens[step + 1] with its log probability.
 next::Program draft_program(const Card& c, const DraftState& d, int step, int64_t context);
 
@@ -94,6 +100,13 @@ next::Program reset_program(const Card& c);
 
 /// The conversation moved on by the first `kept` of the last window's `rows` rows (`before`: a row came before them).
 next::Program settle_program(const Card& c, const Scratch& window, const Scratch& draft, int rows, int kept, bool before);
+
+/// The running state (read.hpp's running_layout) between the card and `ram`.
+next::Program state_program(const Card& c, uint8_t* ram, bool drafts, bool out);
+
+/// The experts the last window's `rows` rows and the drafter's `drafts` steps chose, as layer * experts + expert, layer
+/// after layer over the first `live` ones. `log`: the choices as their programs left them, [layer][kMoePairs].
+std::vector<int32_t> routed_experts(const Spec& s, int live, const int32_t* log, int rows, int drafts);
 
 /// A dense product's row bounds {0, r} and its bounds in 128-row blocks, for r = 0..rows.
 void dense_bounds(int rows, std::vector<int32_t>& bounds, std::vector<int32_t>& blocks);
