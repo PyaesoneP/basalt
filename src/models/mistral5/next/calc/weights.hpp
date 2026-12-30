@@ -13,7 +13,7 @@ WeightPlan place_weights(const Pack& p, bool drafts, next::Cursor& card, next::C
 /// The first tensor the pack lacks or holds in another format or shape; empty when it has them all.
 std::string missing_weight(const Pack& p, const std::vector<Placed>& tensors);
 
-/// The reads that fill the tensors from the pack, open as `fd`.
-core::LoadPlan weight_reads(const Pack& p, const std::vector<Placed>& tensors, int fd, int card);
+/// The reads that fill the tensors from the pack, open as `fd`. `start`: they count toward a start's progress.
+core::LoadPlan weight_reads(const Pack& p, const std::vector<Placed>& tensors, int fd, int card, bool start);
 
 }  // namespace basalt::mistral5

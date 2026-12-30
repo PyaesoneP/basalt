@@ -75,7 +75,7 @@ void weights() {
     const WeightPlan alone = place_weights(p, false, none, none2);
     check(alone.tensors.size() < plan.tensors.size() && !alone.at.draft.in.w, "no drafter, no tensors of it");
 
-    const core::LoadPlan reads = weight_reads(p, plan.tensors, 3, 0);
+    const core::LoadPlan reads = weight_reads(p, plan.tensors, 3, 0, true);
     uint64_t bytes = 0, want = 0;
     for (const core::LoadItem& i : reads.items()) bytes += i.bytes;
     for (const Placed& t : plan.tensors) want += p.tensors.at(t.name).bytes;

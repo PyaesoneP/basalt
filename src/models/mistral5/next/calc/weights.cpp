@@ -134,7 +134,7 @@ std::string missing_weight(const Pack& pack, const std::vector<Placed>& tensors)
     return {};
 }
 
-core::LoadPlan weight_reads(const Pack& pack, const std::vector<Placed>& tensors, int fd, int card) {
+core::LoadPlan weight_reads(const Pack& pack, const std::vector<Placed>& tensors, int fd, int card, bool start) {
     core::LoadPlan reads;
     const int file = reads.file_fd(fd);
     for (const Placed& t : tensors) {
@@ -146,6 +146,7 @@ core::LoadPlan weight_reads(const Pack& pack, const std::vector<Placed>& tensors
         if (t.in_ram) item.host = (uint8_t*) t.to;
         else item.dev = t.to;
         item.device = card;
+        if (!start) item.count = 0;
         reads.add(item);
     }
     return reads;
