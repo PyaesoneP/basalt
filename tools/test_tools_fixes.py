@@ -25,11 +25,7 @@ import ppl_gate as ppl  # noqa: E402
 import serve_soak as soak  # noqa: E402
 
 
-class TestServeSoak(unittest.TestCase):
-    def _start_server(self, hang_chat=False):
-        unblock = threading.Event()
-
-        class TestLogitRows(unittest.TestCase):
+class TestLogitRows(unittest.TestCase):
     def test_rows_are_compared_by_request_and_position(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "err"
@@ -44,7 +40,11 @@ class TestServeSoak(unittest.TestCase):
         self.assertEqual(gi.first_difference(ref, new, [2, 1]), "request 0, position 7")
 
 
-class Handler(BaseHTTPRequestHandler):
+class TestServeSoak(unittest.TestCase):
+    def _start_server(self, hang_chat=False):
+        unblock = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/v1/models":
                     body = json.dumps({"data": [{"id": "test-model"}]}).encode()
