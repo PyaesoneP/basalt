@@ -34,6 +34,7 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
       facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.drafts + 1, running_layout(s_, set_.drafts > 0).bytes(),
              set_.kv == KvFmt::Fp8 ? "kv=fp8" : "kv=int8"},
       card_(kStreamCount, kPart0 + expert_parts(s_), {kStage}) {
+    if (set_.vision) tower_ = std::make_unique<Tower>(card_, *model_);   // before the plan: cuBLAS takes some of the card
     const bool ranked = !start.ranking.empty();
     const MemoryPlan plan = plan_memory(s_, model_->weights(), set_, ranked, next::Device::free_bytes());
     if (!plan.refusal.empty()) throw Failure(plan.refusal, true);
@@ -102,7 +103,6 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
         reader_.reset();
         basalt::log::warn(kTag, "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
-    if (set_.vision) tower_ = std::make_unique<Tower>(card_, *model_);
 }
 
 Session::~Session() {
