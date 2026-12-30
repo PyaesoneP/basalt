@@ -1,27 +1,20 @@
-// src/models/mistral5/next/act/experts.hpp - the routed experts through a run: which have a slot in VRAM, the CPU's part
-// of every window, and the slots a prompt or a picture borrows.
+// src/models/mistral5/next/act/experts.hpp - the routed experts through a run: the tiers they are in, and the CPU's part of
+// every window.
 //
-// Between windows the tables on the card and their host copies are the same; both change only there. The host copies are
-// what the bell's thread reads, so the card and the CPU split a layer from the same data.
+// What the bell's thread reads (the host copies of the tiers' tables) changes only between windows, so the card and the
+// CPU split a layer from the same data.
 //
-// Threads: the bell's (compute), the CPU pool's, the copier's readers, and one that copies the experts a window admitted
-// into free slots. begin_window joins the last.
+// Threads: the bell's (compute), the CPU pool's, the copier's readers and the tiers' own.
 #pragma once
 
-#include "basalt/core/file_expert_source.hpp"
-#include "basalt/core/kv_arena.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
-#include "models/mistral5/next/data/counts.hpp"
 #include "models/mistral5/next/data/plan.hpp"
 #include "next/act/bell.hpp"
-#include "next/act/blob_copier.hpp"
-#include "next/act/device.hpp"
-#include "next/calc/vram_tier.hpp"
+#include "next/act/cpu_experts.hpp"
+#include "next/act/expert_tiers.hpp"
 
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace basalt::mistral5 {
@@ -32,87 +25,58 @@ struct ExpertsStart {
     next::Ranked ranking;               ///< a profile's, empty without one
     std::string save_to;                ///< --expert-profile-save, empty: nothing is saved
     uint64_t direct_cache = 0;          ///< --direct-cache-gib
-    int workers = 0;                    ///< --pool-workers
-    kernels::cpu::PoolAffinity affinity = kernels::cpu::PoolAffinity::Auto;
-    bool affinity_given = false;
+    next::PoolStart pool;
 };
 
 class Experts {
 public:
     Experts(next::Device& card, const Spec& spec, const Settings& set, const ExpertTables& tables, ExpertsStart start);
-    ~Experts();
 
-    /// The VRAM tier with its first experts copied in, then the RAM copy of the next ones (--resident-budget-gib).
-    void open_tier(const TierPlan& plan);
-    /// The slots with memory behind them become `slots`.
-    void resize(int64_t slots);
-    int64_t slots() const { return tier_.slots; }
+    /// The VRAM tier in `room` bytes of the card, `elastic` of which may be asked back; then the RAM copy of the next
+    /// experts (--resident-budget-gib).
+    void open_tier(uint64_t room, uint64_t elastic);
+    /// The VRAM tier keeps to `room` bytes.
+    void resize(uint64_t room) { tiers_->resize(room); }
+    int64_t slots() const { return tiers_->slots(); }
+    /// The slots within `room` bytes.
+    int64_t slots_in(uint64_t room) const { return next::slots_within(tiers_->tier().at, tiers_->usable(room)); }
 
-    /// Before a window or a draft: what the last one routed is counted, the tables are the tier's.
+    /// Before a window or a draft: what the last one routed is counted, the tables are the tiers'.
     void begin_window();
     /// After its launches: the choices of its rows and of the draft steps before it on their way back.
     void end_window(int rows, int drafts);
     /// Throws when the CPU's part of a window failed.
     void check() const { bell_->check(); }
-    TierUse use() const;
+    TierUse use() const { return {tiers_->slots() > 0, tiers_->off_card(), !tiers_->ram_at().empty()}; }
 
     /// The last slots, one a expert of a layer, for a prompt's layers or a picture; their experts are off the card.
-    std::vector<unsigned long long> lend();
+    std::vector<unsigned long long> lend() { check(); return tiers_->lend(spec_.experts); }
     /// The borrowed slots' own experts copied back in.
     void take_back();
-    bool can_lend() const { return tier_.slots >= spec_.experts; }
+    bool can_lend() const { return tiers_->slots() >= spec_.experts; }
 
     next::BlobCopier& copier() { return *copier_; }
-    core::FileExpertSource& source() { return src_; }
-    ExpertCounts counts() const;
-    int workers() const { return pool_->workers(); }
-    bool ranked() const { return !ranking_.empty(); }
+    next::ExpertCounts counts() const;
     void save_profile(const char* why) const;
 
 private:
     void compute(int layer, int rows);
-    void publish();
-    void publish_ram();
     void learn();
-    void land();
-    void fill(const std::vector<next::InSlot>& list);
-    void change(next::TierChange c);
-    void check_first_slot(const next::InSlot& p);
-    void open_ram_copy();
 
     next::Device& card_;
     const Spec& spec_;
     const Settings& set_;
     ExpertTables t_;
-    core::FileExpertSource src_;
-    std::unique_ptr<kernels::cpu::ExpertPool> pool_;
-    std::unique_ptr<next::BlobCopier> copier_;
-    next::Ranked ranking_;
     std::string save_to_;
-
-    next::VramTier tier_;
-    core::KvArena slots_;
-    uint64_t stride_ = 0;
-    std::thread filler_;
-    std::string fill_failed_;
-
-    // the tables as the card has them: [layer][expert] an address in VRAM, in RAM (empty: nothing is staged)
-    std::vector<unsigned long long> card_at_, ram_at_;
+    core::FileExpertSource src_;
+    std::unique_ptr<next::CpuExperts> cpu_;
+    std::unique_ptr<next::BlobCopier> copier_;
+    std::unique_ptr<next::ExpertTiers> tiers_;
     std::vector<int32_t> share_, no_share_;
-    uint64_t places_ = 0;
-    bool off_card_ = true;
 
     next::Region log_;
     int log_rows_ = 0, log_drafts_ = 0;
-    std::vector<double> heat_;
     int64_t card_pairs_ = 0;
-
-    // the bell's thread
-    struct alignas(64) Act { uint8_t bytes[kernels::cpu::kNativeActBytes]; };
-    std::vector<Act> acts_;
-    std::vector<kernels::cpu::ExpertJobMulti> jobs_;
-    mutable std::mutex counts_mu_;
-    ExpertCounts counts_;
     std::unique_ptr<next::Bell> bell_;   // last: its thread ends before what it reads goes
 };
 

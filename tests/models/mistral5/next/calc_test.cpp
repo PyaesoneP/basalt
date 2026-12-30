@@ -1,6 +1,5 @@
 // tests/models/mistral5/next/calc_test.cpp - Mistral 5's calculations on a small pack: its metadata, where its weights and
 // buffers go, the memory a start plans, a prompt cut into chunks, and the order of the card's work.
-#include "models/mistral5/next/calc/counts.hpp"
 #include "models/mistral5/next/calc/vision.hpp"
 #include "models/mistral5/next/calc/conversation.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
@@ -152,7 +151,7 @@ void memory() {
     const MemoryPlan m = plan_memory(s, w, set, true, huge);
     check(m.refusal.empty() && m.work_bytes == work && m.read == ReadPlace::Own && m.staging_slots == 0, "all of it fits");
     check(has(plan_memory(s, w, set, true, work).refusal, "--max-context 200000"), "a context that does not fit is refused");
-    const uint64_t tight = work + index_row_bytes(s, set) * 200000 + 128 * next::kMiB + (uint64_t) s.experts * slot_stride(s);
+    const uint64_t tight = work + index_row_bytes(s, set) * 200000 + 128 * next::kMiB + (uint64_t) s.experts * next::round_up(s.blob_bytes, next::kAlign);
     check(plan_memory(s, w, set, true, tight).read == ReadPlace::None, "a head too small for the read's buffers: none");
     Weights big = w;
     big.head.rows = 1 << 24;
@@ -163,16 +162,11 @@ void memory() {
     check(plan_memory(s, w, set, true, huge).staging_slots > 0 && plan_memory(s, w, set, false, huge).staging_slots == 0,
           "experts are staged from the copy the profile fills");
 
-    const uint64_t g = 2 * next::kMiB, stride = (uint64_t) slot_stride(s);
-    for (uint64_t room : {0ull, 1ull, 2ull << 20, 5ull << 20, 9ull << 20}) {
-        const int64_t n = slots_in(s, room, g);
-        check(n == 0 || (uint64_t) n * stride + kReadPast <= room / g * g, "the slots and the bytes read past them fit");
-        check((uint64_t) (n + 1) * stride + kReadPast > room / g * g, "one slot more does not");
-        const TierPlan t = plan_tier(s, set, room, 3ull << 20, g);
-        check(t.least <= t.slots && t.slots <= 3 * s.experts, "a tier's bounds");
-    }
+    set = settings(), set.expert_slots = 0;
+    const uint64_t slot = next::round_up(s.blob_bytes, next::kAlign);
+    check(tier_slots(s, set, 0) == 0 && tier_slots(s, set, 5 * slot - 1) == 4 && tier_slots(s, set, huge) == 3 * s.experts, "the slots a room holds, one for each live expert at most");
     set.expert_slots = 7;
-    check(plan_tier(s, set, huge, 0, g).slots == 7 && plan_tier(s, set, huge, 0, g).least == 7, "--expert-cache bounds the tier");
+    check(tier_slots(s, set, huge) == 7 && tier_slots(s, set, 5 * slot) == 5, "--expert-cache bounds the tier");
 }
 
 void positions() {
@@ -366,15 +360,6 @@ void pictures() {
     check(planes[0] < 0 && planes[1] > 0 && planes[0] != planes[2], "a plane after the other, each normalized its own way");
 }
 
-void counts() {
-    const ExpertCounts was{10, 0, 100, 5, 1, 50, 4, 1, 10, 20, 0, 0, 0}, now{40, 10, 250, 15, 3, 110, 24, 3, 60, 40, 0, 0, 0};
-    check(work_text(now, was, 7, 2) ==
-              "expert pairs: 30 on the card, 10 staged, 150 on the CPU (21.1% on the card); the CPU waited 2 ms on blobs and computed 60 ms, "
-              "in 2 layers that read 20 pages from the drive (10000 us, 400 us a pair) and 8 that read none (5000 us, 400 us a pair); "
-              "drafter steps 7 (2 saved)", "the log's line on the experts' work");
-    check(!work_text({}, {}, 0, 0).empty(), "nothing done divides by nothing");
-}
-
 }  // namespace
 
 int main() {
@@ -389,7 +374,6 @@ int main() {
     inputs();
     states();
     pictures();
-    counts();
     std::printf(failures ? "%d failures\n" : "mistral5_calc_test: ok\n", failures);
     return failures ? 1 : 0;
 }

@@ -15,6 +15,7 @@ struct VramTier {
     int layers = 0, experts = 0;
     int live = 0;                   ///< the layers windows route, the first ones
     int64_t slots = 0, most = 0;    ///< slots with memory behind them now, and at the tier's largest
+    std::vector<uint64_t> at;       ///< [most + 1] where a slot starts in the tier's memory; the last one's end
     std::vector<int32_t> slot_of;   ///< [layer * experts + expert] the slot windows read it from, or -1
     std::vector<InSlot> lent;       ///< slots a prompt read borrows: read back after it
     std::vector<InSlot> away;       ///< slots without memory now: read back once they have some

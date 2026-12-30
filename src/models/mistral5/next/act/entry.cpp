@@ -63,9 +63,9 @@ std::unique_ptr<next::Engine> open(const next::Options& o) {
     start.blobs = model->file().range("experts"), start.layout.assign(layout.begin(), layout.end());
     read_ranking(o, model->spec(), start);
     start.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB);
-    start.workers = (int) o.pool_workers, start.affinity_given = o.has("--pool-affinity");
-    if (o.pool_affinity == "p-cores") start.affinity = kernels::cpu::PoolAffinity::PCores;
-    if (o.pool_affinity == "all") start.affinity = kernels::cpu::PoolAffinity::All;
+    start.pool.workers = (int) o.pool_workers, start.pool.affinity_given = o.has("--pool-affinity");
+    if (o.pool_affinity == "p-cores") start.pool.affinity = kernels::cpu::PoolAffinity::PCores;
+    if (o.pool_affinity == "all") start.pool.affinity = kernels::cpu::PoolAffinity::All;
     return std::make_unique<Session>(std::move(model), std::move(start));
 }
 

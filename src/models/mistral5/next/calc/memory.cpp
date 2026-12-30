@@ -191,25 +191,16 @@ MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, boo
     // a prompt read borrows a layer's worth of expert slots; its other buffers are its own where they fit, else they go in
     // the head's memory, idle through a read
     m.read_bytes = next::measure([&](Cursor& c) { (void) lay_read(s, w, set, c); });
-    const uint64_t beside = m.work_bytes + index + (uint64_t) s.experts * (uint64_t) slot_stride(s) + set.reserve +
+    const uint64_t beside = m.work_bytes + index + (uint64_t) s.experts * next::round_up(s.blob_bytes, next::kAlign) + set.reserve +
                             (uint64_t) m.staging_slots * (uint64_t) moe_stage_stride((int64_t) s.blob_bytes);
     if (beside + m.read_bytes + kBlas <= free) m.read = ReadPlace::Own;
     else if (beside <= free && m.read_bytes <= w.head.bytes()) m.read = ReadPlace::InHead;
     return m;
 }
 
-int64_t slots_in(const Spec& s, uint64_t room, uint64_t granule) {
-    const uint64_t whole = room / granule * granule;
-    return whole <= (uint64_t) kReadPast ? 0 : (int64_t) ((whole - (uint64_t) kReadPast) / (uint64_t) slot_stride(s));
-}
-
-TierPlan plan_tier(const Spec& s, const Settings& set, uint64_t room, uint64_t elastic, uint64_t granule) {
+int64_t tier_slots(const Spec& s, const Settings& set, uint64_t room) {
     const int64_t live = (int64_t) (s.moe_layers + (set.drafts > 0 ? 1 : 0)) * s.experts;
-    const int64_t most = set.expert_slots > 0 ? std::min(set.expert_slots, live) : live;
-    TierPlan t;
-    t.slots = std::min(slots_in(s, room, granule), most);
-    t.least = std::min(slots_in(s, room - std::min(room, elastic), granule), t.slots);
-    return t;
+    return std::min((int64_t) (room / next::round_up(s.blob_bytes, next::kAlign)), set.expert_slots > 0 ? std::min(set.expert_slots, live) : live);
 }
 
 int64_t cells_for(int64_t pos, int64_t context) { return std::min(context, (pos + kAhead + kStep - 1) / kStep * kStep); }

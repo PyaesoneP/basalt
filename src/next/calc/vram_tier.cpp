@@ -1,6 +1,8 @@
 // src/next/calc/vram_tier.cpp - see vram_tier.hpp.
 #include "next/calc/vram_tier.hpp"
 
+#include "next/calc/memory.hpp"
+
 #include <algorithm>
 
 namespace basalt::next {
@@ -19,21 +21,49 @@ std::vector<InSlot> take_from(VramTier& t, int64_t from) {
     return out;
 }
 
-}  // namespace
-
-TierChange open_tier(int layers, int experts, int live, int64_t slots, const Ranked& ranking) {
-    TierChange c;
-    VramTier& t = c.tier;
-    t.layers = layers, t.experts = experts, t.live = live, t.slots = t.most = slots;
-    t.slot_of.assign((size_t) layers * (size_t) experts, -1);
-    t.taken.assign((size_t) layers, 0);
-    std::vector<bool> seen(t.slot_of.size(), false);
+/// The ranking's experts of live layers, once each, `most` of them at most.
+Ranked first_live(const Ranked& ranking, int experts, int live, int64_t most) {
+    Ranked out;
+    std::vector<bool> seen((size_t) live * (size_t) experts, false);
     for (const auto& [l, e] : ranking) {
-        if ((int64_t) c.fill.size() == slots) break;
+        if ((int64_t) out.size() == most) break;
         if (l < 0 || l >= live || e < 0 || e >= experts || seen[(size_t) l * (size_t) experts + (size_t) e]) continue;
         seen[(size_t) l * (size_t) experts + (size_t) e] = true;
-        c.fill.push_back({l, e, (int32_t) c.fill.size()});
+        out.push_back({l, e});
     }
+    return out;
+}
+
+}  // namespace
+
+std::vector<uint64_t> even_slots(int64_t n, uint64_t bytes) {
+    std::vector<uint64_t> at((size_t) n + 1);
+    for (size_t i = 0; i < at.size(); ++i) at[i] = i * round_up(bytes, kAlign);
+    return at;
+}
+
+std::vector<uint64_t> ranked_slots(const Ranked& ranking, const std::vector<uint64_t>& layer_bytes, int experts, int live, uint64_t room, int64_t most) {
+    std::vector<uint64_t> at{0};
+    for (const auto& [l, e] : first_live(ranking, experts, live, most)) {
+        const uint64_t end = at.back() + round_up(layer_bytes[(size_t) l], kAlign);
+        if (end > room) break;
+        at.push_back(end);
+    }
+    return at;
+}
+
+int64_t slots_within(const std::vector<uint64_t>& at, uint64_t room) {
+    return std::upper_bound(at.begin() + 1, at.end(), room) - (at.begin() + 1);
+}
+
+TierChange open_tier(int layers, int experts, int live, std::vector<uint64_t> at, const Ranked& ranking) {
+    TierChange c;
+    VramTier& t = c.tier;
+    t.layers = layers, t.experts = experts, t.live = live, t.slots = t.most = (int64_t) at.size() - 1;
+    t.at = std::move(at);
+    t.slot_of.assign((size_t) layers * (size_t) experts, -1);
+    t.taken.assign((size_t) layers, 0);
+    for (const auto& [l, e] : first_live(ranking, experts, live, t.slots)) c.fill.push_back({l, e, (int32_t) c.fill.size()});
     t.filling = c.fill;
     return c;
 }
@@ -92,10 +122,10 @@ TierChange admit(VramTier t, const std::vector<int32_t>& routed, int most) {
     return c;
 }
 
-std::vector<unsigned long long> addresses(const VramTier& t, uint64_t base, uint64_t stride) {
+std::vector<unsigned long long> addresses(const VramTier& t, uint64_t base) {
     std::vector<unsigned long long> at(t.slot_of.size(), 0);
     for (size_t i = 0; i < at.size(); ++i)
-        if (t.slot_of[i] >= 0) at[i] = base + (uint64_t) t.slot_of[i] * stride;
+        if (t.slot_of[i] >= 0) at[i] = base + t.at[(size_t) t.slot_of[i]];
     return at;
 }
 

@@ -20,8 +20,8 @@ struct Blob {
 
 class BlobCopier {
 public:
-    /// `depth`: blobs read ahead of their copies at most.
-    BlobCopier(core::FileExpertSource& src, uint64_t blob_bytes, int depth);
+    /// `layer_bytes`: [layer] a blob's; `depth`: blobs read ahead of their copies at most.
+    BlobCopier(core::FileExpertSource& src, std::vector<uint64_t> layer_bytes, int depth);
 
     /// Starts reading `blobs`; what an earlier call left unread is dropped.
     void start(const std::vector<Blob>& blobs);
@@ -41,7 +41,8 @@ private:
     prefill::Stager::Job job(const Blob& b);
 
     core::FileExpertSource& src_;
-    uint64_t blob_bytes_;
+    std::vector<uint64_t> layer_bytes_;
+    std::vector<Blob> reading_;
     prefill::Stager stager_;
     std::vector<unsigned char> pages_;
     Totals totals_;

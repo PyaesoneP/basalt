@@ -32,19 +32,14 @@ inline bool splits_kv(const Settings& set) { return set.kv_on_card < set.context
 inline int cache_count(const Spec& s, const Settings& set) { return s.attn_layers + (set.drafts > 0 ? 1 : 0); }
 /// One position's indexer keys over all the caches.
 inline uint64_t index_row_bytes(const Spec& s, const Settings& set) { return (uint64_t) cache_count(s, set) * kIdxRowBytes; }
-/// A blob's room in VRAM.
-inline int64_t slot_stride(const Spec& s) { return (int64_t) ((s.blob_bytes + 255) / 256 * 256); }
-
 /// The experts a window stages a layer at most, where staging is on.
 int staging_slots(const Spec& s);
 
 /// The fixed memory beside the weights in `free` bytes of the card.
 MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, bool have_profile, uint64_t free);
 
-/// The slots in `room` bytes backed `granule` bytes at a time, and those left once `elastic` of them are given up.
-TierPlan plan_tier(const Spec& s, const Settings& set, uint64_t room, uint64_t elastic, uint64_t granule);
-/// The whole slots that `room` bytes hold.
-int64_t slots_in(const Spec& s, uint64_t room, uint64_t granule);
+/// The slots a tier in `room` bytes has.
+int64_t tier_slots(const Spec& s, const Settings& set, uint64_t room);
 
 /// The positions backed for a conversation at `pos`: steps of a fixed size, with room for the windows ahead.
 int64_t cells_for(int64_t pos, int64_t context);

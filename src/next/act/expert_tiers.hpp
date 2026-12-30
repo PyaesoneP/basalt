@@ -1,0 +1,102 @@
+// src/next/act/expert_tiers.hpp - the experts' copies in VRAM and in page-locked RAM, and the tables that say where they are.
+//
+// The tables on the card and their host copies are the same between windows, and change only there.
+//
+// Threads: one that copies the experts a window admitted into free slots; settle() joins it. Everything else runs on the
+// thread that drives the card.
+#pragma once
+
+#include "basalt/core/file_expert_source.hpp"
+#include "basalt/core/kv_arena.hpp"
+#include "next/act/blob_copier.hpp"
+#include "next/act/device.hpp"
+#include "next/calc/vram_tier.hpp"
+
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace basalt::next {
+
+struct TierModel {
+    const char* tag = "";                  ///< the log lines'
+    int layers = 0, experts = 0, live = 0;
+    std::vector<uint64_t> layer_bytes;     ///< [layer] a blob's
+    uint64_t read_past = 0;                ///< bytes the experts' products load past the last blob
+    int fills = 0, filled = 0;             ///< the copies' stream, and the event at their end
+};
+/// The tables on the card, each [layer][expert].
+struct TierTables {
+    unsigned long long *card = nullptr, *ram = nullptr;   ///< the address in VRAM and in RAM, or 0 (ram null: none is kept)
+    int32_t* slot = nullptr;                              ///< the slot, or -1 (null: not kept)
+};
+
+class ExpertTiers {
+public:
+    ExpertTiers(Device& card, core::FileExpertSource& src, BlobCopier& copier, TierModel model, const TierTables& tables, Ranked ranking);
+    ~ExpertTiers();
+
+    /// The bytes slots can take of `room`.
+    uint64_t usable(uint64_t room) const;
+    /// The VRAM tier with the slots of `at`, its first experts copied in; those in the first `always` bytes of its room
+    /// share one mapping.
+    void open(std::vector<uint64_t> at, uint64_t always);
+    /// The slots within `room` bytes have memory from now on, the others none.
+    void resize(uint64_t room);
+    int64_t slots() const { return tier_.slots; }
+    const uint8_t* base() const { return slots_.array(0); }
+    const VramTier& tier() const { return tier_; }
+
+    /// The most used experts without a slot in page-locked RAM, `headroom` bytes of which stay free; whether the card reads
+    /// them there.
+    bool open_ram(uint64_t budget, uint64_t headroom);
+    /// Before a request: the experts lately routed most (counted) that the source has in RAM anyway take the places of the
+    /// least used ones in the RAM copy.
+    void rerank_ram();
+
+    /// Before a window: finished copies are in the tables, and so are the RAM copy's places.
+    void settle();
+    /// The experts a window routed ([layer * experts + expert]) into free slots, `most` of them, while the next runs.
+    void admit(const std::vector<int32_t>& routed, int most);
+    /// Counts them for rerank_ram and save_profile.
+    void count(const std::vector<int32_t>& routed);
+
+    /// The last `n` slots' addresses, for work between windows; their experts are off the card until take_back().
+    std::vector<unsigned long long> lend(int n);
+    void take_back();
+
+    /// [layer][expert] as on the card; ram_at is empty where nothing is staged.
+    const std::vector<unsigned long long>& card_at() const { return card_at_; }
+    const std::vector<unsigned long long>& ram_at() const { return ram_at_; }
+    bool off_card() const { return off_card_; }
+    bool ranked() const { return !ranking_.empty(); }
+    /// The ranking with what was routed since, into a profile.
+    void save_profile(const std::string& path, const char* why) const;
+
+private:
+    void publish();
+    void publish_ram();
+    void land();
+    void fill(const std::vector<InSlot>& list);
+    void change(TierChange c);
+    void check_first_slot(const InSlot& p);
+
+    Device& card_;
+    core::FileExpertSource& src_;
+    BlobCopier& copier_;
+    TierModel m_;
+    TierTables t_;
+    Ranked ranking_;
+    VramTier tier_;
+    core::KvArena slots_;   // in pages of granule_ bytes
+    uint64_t granule_ = 0;
+    std::thread filler_;
+    std::string fill_failed_;
+    std::vector<unsigned long long> card_at_, ram_at_;
+    uint64_t places_ = 0;
+    bool off_card_ = true;
+    std::vector<double> heat_;    // since the start
+    std::vector<float> recent_;   // halved at every rerank_ram
+};
+
+}  // namespace basalt::next

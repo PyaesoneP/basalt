@@ -68,7 +68,7 @@ private:
     Work work_;
     ExpertTables tables_;
     core::KvArena rows_, keys_;   // the attention rows in RAM (--kv-resident), the indexer's keys on the card
-    uint64_t tier_room_ = 0, keys_open_ = 0, granule_ = 0;
+    uint64_t tier_room_ = 0, keys_open_ = 0;
     std::unique_ptr<Experts> experts_;
     std::unique_ptr<Reader> reader_;
     std::unique_ptr<Tower> tower_;   // --vision
@@ -86,7 +86,7 @@ private:
     // the drafter's chain: drafts asked for, steps launched, steps since the last window
     int asked_ = 0, launched_ = 0, logged_ = 0;
     int64_t steps_ = 0, steps_saved_ = 0;
-    ExpertCounts told_;   // the counts work_line has told of
+    next::ExpertCounts told_;   // the counts work_line has told of
 };
 
 }  // namespace basalt::mistral5

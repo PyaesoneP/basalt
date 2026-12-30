@@ -19,9 +19,4 @@ struct MemoryPlan {
     std::string refusal;
 };
 
-/// The VRAM experts' slots: how many there are, and how many stay once the caches cover the whole context.
-struct TierPlan {
-    int64_t slots = 0, least = 0;
-};
-
 }  // namespace basalt::mistral5

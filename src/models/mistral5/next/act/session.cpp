@@ -3,7 +3,7 @@
 
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
-#include "models/mistral5/next/calc/counts.hpp"
+#include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
 
 #include <algorithm>
@@ -109,10 +109,9 @@ void Session::open_tier() {
     const uint64_t free = next::Device::free_bytes();
     tier_room_ = free - std::min(free, set_.reserve);
     keys_open_ = keys_.mapped_bytes();
-    granule_ = core::vmm::granularity();
-    const TierPlan tier = plan_tier(s_, set_, tier_room_, keys_.grow_bytes(set_.context), granule_);
-    experts_->open_tier(tier);
-    if (reader_ && tier.least < s_.experts) {
+    const uint64_t elastic = std::min(tier_room_, keys_.grow_bytes(set_.context));
+    experts_->open_tier(tier_room_, elastic);
+    if (reader_ && experts_->slots_in(tier_room_ - elastic) < s_.experts) {
         reader_.reset();
         basalt::log::warn(kTag, "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
@@ -141,7 +140,7 @@ void Session::back(int64_t cells, bool grow) {
     const auto slots = [&] {   // no tier yet: the first step, before it opens
         if (tier_room_ == 0) return;
         const uint64_t more = keys_.bytes_for(cells) - std::min(keys_open_, keys_.bytes_for(cells));
-        experts_->resize(plan_tier(s_, set_, tier_room_, more, granule_).least);
+        experts_->resize(tier_room_ - std::min(tier_room_, more));
     };
     // the keys and the tier share one room: the one that shrinks goes first
     if (grow) rows(), slots(), keys();
@@ -381,7 +380,7 @@ void Session::finish_save() { card_.finish(kMain); }
 void Session::borrow(uint64_t bytes, const std::function<void(uint8_t*)>& work) {
     const std::vector<unsigned long long> slots = experts_->lend();
     std::exception_ptr failed;
-    const uint64_t lent = slots.size() * (uint64_t) slot_stride(s_);
+    const uint64_t lent = slots.size() * next::round_up(s_.blob_bytes, next::kAlign);
     try {
         if (bytes > lent)
             throw Failure("a picture's encode needs " + std::to_string(bytes / next::kMiB) + " MiB of the card, the expert tier lends " +
@@ -412,12 +411,12 @@ std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>& f
 }
 
 next::ExpertUse Session::expert_use() const {
-    const ExpertCounts n = experts_->counts();
+    const next::ExpertCounts n = experts_->counts();
     return {n.card, n.card + n.staged + n.cpu};
 }
 
 std::string Session::work_line() {
-    const ExpertCounts now = experts_->counts(), was = std::exchange(told_, now);
+    const next::ExpertCounts now = experts_->counts(), was = std::exchange(told_, now);
     return work_text(now, was, std::exchange(steps_, 0), std::exchange(steps_saved_, 0));
 }
 

@@ -1,10 +1,10 @@
-// src/models/mistral5/next/calc/counts.cpp - see counts.hpp.
-#include "models/mistral5/next/calc/counts.hpp"
+// src/next/calc/expert_counts.cpp - see expert_counts.hpp.
+#include "next/calc/expert_counts.hpp"
 
 #include <algorithm>
 #include <format>
 
-namespace basalt::mistral5 {
+namespace basalt::next {
 namespace {
 
 /// "(3864 us, 168 us a pair)": what a layer's visit took.
@@ -27,4 +27,4 @@ std::string work_text(const ExpertCounts& now, const ExpertCounts& was, int64_t 
                        each_text(now.visits - was.visits - slow, ms - slow_ms, cpu - slow_pairs), steps, steps_saved);
 }
 
-}  // namespace basalt::mistral5
+}  // namespace basalt::next
