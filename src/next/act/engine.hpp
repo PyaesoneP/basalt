@@ -56,7 +56,7 @@ public:
     virtual std::vector<Picture> encode(const std::vector<ImageFile>& files) = 0;
 
     virtual ExpertUse expert_use() const = 0;
-    /// A line for the log on the work since the last one.
+    /// A line for the log on the experts' work since the last one; empty when windows did none.
     virtual std::string work_line() = 0;
     /// What the run learned is written where the options say.
     virtual void save_learned(const char* why) = 0;

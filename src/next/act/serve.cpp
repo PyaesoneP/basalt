@@ -110,6 +110,7 @@ private:
 
     bool halted() { return pipe_.stopped() || ram_.critical(); }
     void tell_console(bool now);
+    void tell_work(const char* on);
     program::serve::LookupCounts lookups() const {
         const ExpertUse u = engine_.expert_use();
         return {u.card, u.all, u.offloaded, u.file_blobs};
@@ -184,6 +185,10 @@ void Server::encode(const std::vector<std::string>& words) {
 
 void Server::tell_console(bool now) {
     if (console_.due(Clock::now(), now)) emit_text(console_.slot_lines());
+}
+
+void Server::tell_work(const char* on) {
+    if (const std::string line = engine_.work_line(); !line.empty()) log::info(kTag, "%s: %s", on, line.c_str());
 }
 
 // ---- a request's line
@@ -301,14 +306,14 @@ void Server::request(const Command& c) {
     if (halted()) {
         r.finish = "cancel";
     } else {
-        log::info(kTag, "prompt: %s", engine_.work_line().c_str());
+        tell_work("prompt");
         const ExpertUse before = engine_.expert_use();
         const Clock::time_point from = Clock::now();
         Text held = job.scored ? score(job, r) : write(job, r);
         r.decode_ms = ms_since(from);
         r.experts = used_since(engine_.expert_use(), before);
         if (o_.prompt_cache > 0) live_ = std::make_unique<Text>(std::move(held));
-        log::info(kTag, "decode: %s", engine_.work_line().c_str());
+        tell_work("decode");
     }
     r.checkpoints = checkpoints_.size();
     tell_console(true);

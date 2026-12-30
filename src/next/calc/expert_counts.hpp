@@ -7,7 +7,7 @@
 
 namespace basalt::next {
 
-/// `steps`: the drafter's in that time, and those a draft_end left out.
+/// `steps`: the drafter's in that time, and those a draft_end left out. Empty when no expert ran.
 std::string work_text(const ExpertCounts& now, const ExpertCounts& was, int64_t steps, int64_t steps_saved);
 
 }  // namespace basalt::next

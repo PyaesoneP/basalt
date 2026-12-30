@@ -114,7 +114,7 @@ void counts() {
               "expert pairs: 30 on the card, 10 staged, 150 on the CPU (21.1% on the card); the CPU waited 2 ms on blobs and computed 60 ms, "
               "in 2 layers that read 20 pages from the drive (10000 us, 400 us a pair) and 8 that read none (5000 us, 400 us a pair); "
               "drafter steps 7 (2 saved)", "the log's line on the experts' work");
-    check(!work_text({}, {}, 0, 0).empty(), "nothing done divides by nothing");
+    check(work_text(now, now, 7, 2).empty(), "nothing done, nothing to tell");
 }
 
 }  // namespace
