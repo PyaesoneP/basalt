@@ -80,6 +80,7 @@ bool choose_card(const Options& o, const ModelTraits& m) {
     if (o.gpu_plan) {
         program::StartPlan plan;
         plan.arch = m.arch, plan.spec = o.spec >= 2 ? (int) o.spec : o.spec < 0 ? m.spec : 0, plan.max_context = o.max_context, plan.lossy = o.lossy;
+        plan.quality_flags = m.quality_flags, plan.quality_window = m.quality_window;
         std::printf("%s\n", program::gpu_plan_json(cards, choice, plan).c_str());
         if (choice.error.empty()) return false;
     }
