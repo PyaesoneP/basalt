@@ -129,6 +129,12 @@ Settings given(int spec, int suffix, const char* kv = "int8") {
 void settings() {
     check(given(0, 3).rows == 1 && given(0, 3).drafts == 0, "no speculation: windows of one row");
     check(given(2, 0).rows == 2 && given(2, 0).drafts == 1, "a window holds the last token and the drafts");
+    {
+        Flags f;
+        f.max_context = 131071, f.spec = 4, f.suffix_draft = 3, f.mtp_max_t = 2;
+        const Settings own = read_flags(f, tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec);
+        check(own.rows == 4 && own.drafts == 1, "the drafter's windows may be narrower than those of a repeat");
+    }
     check(given(2, 3).rows == 4 && given(2, 3).drafts == 1 && given(8, 3).rows == 8, "a repeat in the text may add two rows, within the widest window");
     check(given(2, 3).refusal.empty() && has(given(2, 3, "q4_0").refusal, "--kv q4_0"), "the caches' formats");
 }

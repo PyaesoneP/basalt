@@ -21,13 +21,14 @@ next::ModelTraits traits() {
 Flags flags_of(const next::Options& o) {
     Flags f;
     f.max_context = o.max_context, f.kv = o.kv, f.kv_resident = o.kv_resident, f.spec = (int) o.spec, f.suffix_draft = (int) o.suffix_draft;
-    f.mtp_window = o.mtp_window, f.expert_cache = o.expert_cache, f.reserve_mib = o.vram_reserve_mib;
+    f.mtp_window = o.mtp_window, f.mtp_max_t = (int) o.mtp_max_t, f.expert_cache = o.expert_cache, f.reserve_mib = o.vram_reserve_mib;
     f.resident_budget = (uint64_t) (o.resident_budget_gib * (double) next::kGiB);
     f.resident_fits = !o.has("--resident-budget-gib");
     f.rope = {o.rope_scaling, o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor, o.yarn_attn_factor,
               o.yarn_beta_fast, o.yarn_beta_slow};
     f.adapt_every = (int) o.adapt_every, f.adapt_swaps = (int) o.adapt_swaps, f.adapt_decay = (float) o.adapt_decay;
-    f.prefill_chunk = o.prefill_chunk, f.prefill_layer_major = o.prefill_layer_major, f.short_read = o.short_read;
+    f.prefill = o.prefill, f.prefill_layer_major = o.prefill_layer_major, f.short_read = o.short_read;
+    f.prompt_cache_every = o.prompt_cache_every, f.ngrams = {o.ple_io == "ram", o.ple_row_cache, (int) o.ple_inflight};
     f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
     f.vision = o.vision, f.vision_external = o.vision_external;
     return f;

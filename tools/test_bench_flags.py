@@ -49,7 +49,8 @@ class BenchFlags(unittest.TestCase):
                    *sorted((ROOT / "src/models").glob("*/flags.cpp")),
                    *sorted((ROOT / "src/models").glob("*/adapter.cpp"))]
         parsed = {f for s in sources for f in re.findall(r'a == "(--[a-z0-9-]+)"', s.read_text())}
-        parsed |= set(re.findall(r'^    \{"(--[a-z0-9-]+)"', (ROOT / "src/next/calc/options.cpp").read_text(), re.M))
+        tables = [ROOT / "src/next/calc/options.cpp", *sorted((ROOT / "src/models").glob("*/next/calc/settings.cpp"))]
+        parsed |= {f for t in tables for f in re.findall(r'^\s+\{"(--[a-z0-9-]+)"', t.read_text(), re.M)}
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
         for known in ("--spec", "--kv", "--max-context", "--gpu"):

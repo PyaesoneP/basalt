@@ -30,6 +30,9 @@ Respelled respelled(const Text& held, const Text& prompt, int64_t want, int64_t 
 TurnStops turn_stops(const Text& prompt, int64_t resume, int64_t reply, const TokenIds& tokens, int64_t least_root);
 /// The same as positions, ascending, each once.
 std::vector<int64_t> stop_positions(const TurnStops& s);
+/// More stops among `stops`, `every` rows after one another or as far as `most` of them in all reach over [from, last): a long
+/// prompt that is broken off, or comes back changed, goes on from one of them.
+std::vector<int64_t> spaced_stops(const std::vector<int64_t>& stops, int64_t from, int64_t last, int64_t every, int64_t most);
 
 /// The tokens a request may write after a prompt of `n`: `want`, or what the context leaves with `clip`. The refusal's
 /// line in `refusal` when it does not fit.

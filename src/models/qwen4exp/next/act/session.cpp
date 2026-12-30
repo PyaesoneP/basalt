@@ -62,8 +62,8 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
       facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.rows, {set_.drafts, false, 1, true}, state_bytes(s_), set_.kv == KvFmt::Int8 ? "kv=int8" : "kv=fp16", {}},
       blocks_(card_blocks()), card_({kStreamCount, kEventCount, {kShared, kRing, kKeys, kValues, kIndex, kStage}, {}, true}),
-      draws_(card_, (int) s_.vocab, set_.rows), ngrams_(model_->file()), caches_(kTag, set_.context, kCacheSteps) {
-    facts_.parked_as = state_form(set_), facts_.index_step = attention_shapes(s_).idx_block;
+      draws_(card_, (int) s_.vocab, set_.rows), ngrams_(model_->file(), set_.ngrams), caches_(kTag, set_.context, kCacheSteps) {
+    facts_.parked_as = state_form(set_), facts_.index_step = attention_shapes(s_).idx_block, facts_.keep_every = set_.keep_every;
     // what the kernels keep for themselves on the card, before the rest of it is shared out
     bk::rope_scaling_set(set_.rope);
     bk::fused_gr_check();

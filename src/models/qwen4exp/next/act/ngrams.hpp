@@ -5,12 +5,13 @@
 
 #include "basalt/core/model_file.hpp"
 #include "models/qwen4exp/next/calc/ngrams.hpp"
+#include "models/qwen4exp/next/data/settings.hpp"
 
 namespace basalt::qwen4exp {
 
 class Ngrams {
 public:
-    explicit Ngrams(const core::ModelFile& file);
+    Ngrams(const core::ModelFile& file, const NgramReads& how);
 
     /// Starts reading the rows of a token a window will likely have, after `past`.
     void ahead(int32_t token, const Past& past);

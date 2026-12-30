@@ -2,18 +2,36 @@
 #include "models/qwen4exp/next/calc/settings.hpp"
 
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "models/qwen4exp/next/calc/read_sizes.hpp"
 #include "next/data/memory.hpp"
 
 #include <algorithm>
+#include <charconv>
 
 namespace basalt::qwen4exp {
 namespace {
+
+struct ChunkRows {
+    int rows = -2;   // as Settings::read_rows; -2: no such value
+    int64_t most = kMostReadRows;
+};
+ChunkRows chunk_rows(const std::string& text) {
+    if (text == "auto") return {-1};
+    const std::string number = text.starts_with("auto:") ? text.substr(5) : text;
+    int64_t n = -1;
+    const auto r = std::from_chars(number.data(), number.data() + number.size(), n);
+    if (r.ec != std::errc() || r.ptr != number.data() + number.size() || n < 0 || n > kMostReadRows) return {};
+    if (number.size() == text.size()) return {(int) n};
+    return n > 0 ? ChunkRows{-1, n} : ChunkRows{};
+}
 
 std::string refusal(const Flags& f) {
     if (!f.kv.empty() && f.kv != "fp16" && f.kv != "int8") return "--kv " + f.kv + ": this model's caches are fp16 (the default) or int8";
     if (f.kv_resident != 0) return "--kv-resident: this model's caches stay whole on the card";
     if (f.read_ahead && f.direct_cache == 0) return "--read-ahead gpu reads into the application cache: it needs --direct-cache-gib";
-    if ((f.vision || f.vision_external) && f.prefill_chunk == 0) return "--prefill-chunk 0 reads prompts in windows, which take no pictures";
+    const ChunkRows chunk = chunk_rows(f.prefill);
+    if (chunk.rows < -1) return "--prefill " + f.prefill + ": rows, auto, or auto:N for at most N of them (up to " + std::to_string(kMostReadRows) + ")";
+    if ((f.vision || f.vision_external) && chunk.rows == 0) return "--prefill 0 reads prompts in windows, which take no pictures";
     if (f.max_context < 1024 || f.max_context > INT32_MAX - 8) return "--max-context " + std::to_string(f.max_context) + " is outside 1,024 .. 2^31";
     return {};
 }
@@ -60,10 +78,17 @@ std::vector<next::Option> own_options() {
         {"--yarn-beta-fast", &O::yarn_beta_fast, "F", "where that mix starts (default 32)", 1e-6, 1e6},
         {"--yarn-beta-slow", &O::yarn_beta_slow, "F", "and where it ends (default 1)", 1e-6, 1e6},
         {"--mtp-window", &O::mtp_window, "N", "the positions before its own a draft attends to (default 32768, 0 = all)", 0, 1ull << 40},
-        {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk at most (default -1: chosen; 0: prompts read in windows)", -1, 32768},
+        {"--mtp-max-t", &O::mtp_max_t, "N", "windows of the drafter's own have at most N tokens, those of a repeat in the text up to --spec\n"
+                                            "(default 0: --spec for the drafter, two more for a repeat)", 0, 64},
+        {"--prefill", &O::prefill, "CHUNK", "the rows of a prompt chunk (0: prompts are read in windows); auto: as many as fit; auto:N: at most N\n"
+                                            "of them (default auto)"},
         {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
                                                                 "experts are read once a group (default 32768, 0 = a chunk at a time)"},
         {"--short-read", &O::short_read, "N", "read up to N rows in windows (default 64)"},
+        {"--prompt-cache-every", &O::prompt_cache_every, "N", "also checkpoint every N new tokens of a long prompt (default 16384, 0 = at its turns alone)"},
+        {"--ple-io", &O::ple_io, "direct|ram", "the n-gram table's rows are read as asked for, or the whole table is locked in RAM (default direct)"},
+        {"--ple-row-cache", &O::ple_row_cache, "N", "rows of it kept, of 90 bytes (default 1048576, 0 = none)"},
+        {"--ple-inflight", &O::ple_inflight, "N", "reads of it at once (default 256)", 1, 1024},
         {"--adapt-swaps", &O::adapt_swaps, "N", "experts a round exchanges at most, those windows route lately for those they do not:\n"
                                                 "faster, and a reply then depends on the ones before it (default 96, 0 = none)", 0, 4096},
         {"--adapt-every", &O::adapt_every, "N", "a round of it every N windows (default 1)", 1, 1 << 20},
@@ -82,9 +107,9 @@ Settings read_flags(const Flags& f, const Spec& s) {
     if (set.refusal.empty()) set.refusal = rope_refusal(f.rope, s, set.rope);
     set.kv = f.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp16;
     if (f.spec >= 2) {
-        const int rows = std::min(f.spec, bk::kVerifyMaxT);
-        set.drafts = s.draft_experts > 0 ? rows - 1 : 0;
-        set.rows = f.suffix_draft > 0 ? std::min(rows + kLookedUp, bk::kVerifyMaxT) : rows;
+        const int rows = std::min(f.spec, bk::kVerifyMaxT), drafted = f.mtp_max_t > 0 ? std::min(f.mtp_max_t, rows) : rows;
+        set.drafts = s.draft_experts > 0 ? drafted - 1 : 0;
+        set.rows = f.suffix_draft > 0 && f.mtp_max_t == 0 ? std::min(rows + kLookedUp, bk::kVerifyMaxT) : rows;
     }
     set.draft_reach = f.mtp_window > 0 ? std::min(f.mtp_window, f.max_context) : f.max_context;
     set.expert_slots = std::max<int64_t>(f.expert_cache, 0);
@@ -92,7 +117,10 @@ Settings read_flags(const Flags& f, const Spec& s) {
     set.reserve = (uint64_t) std::max<int64_t>(f.reserve_mib, 0) * next::kMiB;
     set.read_ahead = f.read_ahead;
     if (f.adapt_swaps > 0) set.follow = {f.adapt_every, f.adapt_swaps, f.adapt_decay};
-    set.read_rows = (int) f.prefill_chunk, set.read_group = f.prefill_layer_major, set.short_read = f.short_read;
+    const ChunkRows chunk = chunk_rows(f.prefill);
+    set.read_rows = chunk.rows, set.read_most = chunk.most;
+    set.read_group = f.prefill_layer_major, set.short_read = f.short_read, set.keep_every = f.prompt_cache_every;
+    set.ngrams = f.ngrams;
     set.pictures = f.vision || f.vision_external, set.tower = f.vision;
     return set;
 }

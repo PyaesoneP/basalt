@@ -31,9 +31,12 @@ struct Options {
     std::string pool_affinity = "auto";
 
     // prompts and windows
-    int64_t spec = 0, suffix_draft = 3, mtp_window = 32768;
+    int64_t spec = 0, suffix_draft = 3, mtp_window = 32768, mtp_max_t = 0;
     std::string read_ahead = "off";
+    std::string prefill = "auto";       ///< the rows of a prompt chunk, for a model that takes words for them
     int64_t prefill_chunk = -1, prefill_layer_major = 32768, short_read = 64;
+    std::string ple_io = "direct";
+    int64_t ple_row_cache = 1 << 20, ple_inflight = 256;
 
     // positions past the trained ones
     std::string rope_scaling;           ///< empty: as the pack says
@@ -45,7 +48,7 @@ struct Options {
     std::string kv_pool = "on", grammar = "off", more_samplers = "off";
     bool vision = false, vision_external = false;
     int64_t image_pad_id = -1, turn_token = -1, tail_role_token = -1;
-    int64_t prompt_cache = 6, prompt_cache_root = 2048, checkpoint_pool_mib = 4096;
+    int64_t prompt_cache = 6, prompt_cache_root = 2048, prompt_cache_every = 16384, checkpoint_pool_mib = 4096;
     int64_t conversation_cache_mib = 0, conversation_cache_slots = 4, conversation_cache_min_free_mib = 2560,
             conversation_cache_min_tokens = 0, conversation_cache_disk_mib = 0;
     std::string conversation_cache_dir;

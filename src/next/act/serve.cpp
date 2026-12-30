@@ -390,30 +390,34 @@ int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
         core::progress_beat();
     };
     Stops stops;
-    if (o_.prompt_cache > 0)
+    if (o_.prompt_cache > 0) {
         for (const int64_t s : stop_positions(turn_stops(j.prompt, from, j.ask.reply, ids_, o_.prompt_cache_root)))
-            if (s > from && s <= last) stops.at.push_back(s), stops.to.push_back(checkpoints_.take());
-    bool read = true;
+            if (s > from && s <= last) stops.at.push_back(s);
+        stops.at = spaced_stops(stops.at, from, last, f_.keep_every, o_.prompt_cache - 1);
+        for (size_t i = 0; i < stops.at.size(); ++i) stops.to.push_back(checkpoints_.take());
+    }
+    const auto keep_reached = [&](int64_t upto) {
+        for (size_t i = 0; i < stops.at.size(); ++i) {
+            if (stops.at[i] > upto) {
+                checkpoints_.give_back(stops.to[i]);
+                continue;
+            }
+            Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + stops.at[i]}, {}};
+            for (const Image& image : j.prompt.images)
+                if (image.start < stops.at[i]) held.images.push_back(image);
+            checkpoints_.keep(std::move(held), stops.to[i]);
+        }
+    };
     try {
         engine_.read(j.prompt.ids.data() + from, rows, from, rows, j.overlays, stops, {progress, [&] { return halted(); }});
     } catch (const Failure&) {
-        read = false;
-        if (!halted()) {
-            for (uint8_t* const block : stops.to) checkpoints_.give_back(block);
-            throw;
-        }
-    }
-    if (!read || halted()) {
-        for (uint8_t* const block : stops.to) checkpoints_.give_back(block);
+        const bool wanted = halted();
+        keep_reached(wanted ? reached : 0);
+        if (!wanted) throw;
         return std::clamp<int64_t>(reached - from, 0, n - from);
     }
     if (rows > 0) progress(rows);
-    for (size_t i = 0; i < stops.at.size(); ++i) {
-        Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + stops.at[i]}, {}};
-        for (const Image& image : j.prompt.images)
-            if (image.start < stops.at[i]) held.images.push_back(image);
-        checkpoints_.keep(std::move(held), stops.to[i]);
-    }
+    keep_reached(last);
     return n - from;
 }
 

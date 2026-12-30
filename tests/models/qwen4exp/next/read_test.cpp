@@ -31,8 +31,21 @@ void check(bool ok, const std::string& what) {
 
 Settings given(int64_t chunk = -1, int64_t group = 65536) {
     Flags f;
-    f.max_context = 131072, f.kv = "int8", f.spec = 2, f.prefill_chunk = chunk, f.prefill_layer_major = group;
+    f.max_context = 131072, f.kv = "int8", f.spec = 2, f.prefill = chunk < 0 ? "auto" : std::to_string(chunk), f.prefill_layer_major = group;
     return read_flags(f, tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec);
+}
+
+void chunks() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const auto with = [&](const char* text) {
+        Flags f;
+        f.max_context = 131072, f.prefill = text;
+        return read_flags(f, s);
+    };
+    check(with("auto").read_rows == -1 && with("auto").read_most == kMostReadRows, "as many rows as fit");
+    check(with("auto:8192").read_rows == -1 && with("auto:8192").read_most == 8192, "at most so many of them");
+    check(with("1792").read_rows == 1792 && with("0").read_rows == 0, "or so many, or windows");
+    for (const char* text : {"", "auto:", "auto:0", "12k", "-1", "40000", "none"}) check(!with(text).refusal.empty(), std::string("no such chunk: ") + text);
 }
 
 void sorting() {
@@ -91,9 +104,9 @@ void sizes() {
         }
     check(read_sizes(s, set, 300, 4ull << 30).chunks == 1 && read_sizes(s, set, 300, 4ull << 30).rows == 512, "a short prompt is one chunk of its own size");
     check(read_sizes(s, set, 60000, 4ull << 30).chunks > 1, "a long one is several");
-    check(read_sizes(s, given(0), 5000, 4ull << 30).rows == 0, "--prefill-chunk 0: none");
+    check(read_sizes(s, given(0), 5000, 4ull << 30).rows == 0, "--prefill 0: none");
     const ReadSizes cut = read_sizes(s, given(1000), 5000, 4ull << 30), even = read_sizes(s, given(1792), 8999, 4ull << 30);
-    check(cut.rows == 1024 && cut.chunks == 5, "--prefill-chunk N: chunks of N, in whole blocks");
+    check(cut.rows == 1024 && cut.chunks == 5, "--prefill N: chunks of N, in whole blocks");
     check(even.rows == 1536 && even.chunks == 6, "and even ones, so that the last is no sliver");
     check(read_sizes(s, given(-1, 0), 60000, 4ull << 30).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
 }
@@ -210,13 +223,14 @@ void pictures() {
     check(places() == nullptr, "no table without pictures");
     f.vision_external = true;
     check(places() != nullptr && !read_flags(f, s).tower && read_flags(f, s).refusal.empty(), "pictures encoded elsewhere need the table alone");
-    f.prefill_chunk = 0;
+    f.prefill = "0";
     check(!read_flags(f, s).refusal.empty(), "windows take no pictures");
 }
 
 }  // namespace
 
 int main() {
+    chunks();
     sorting();
     sizes();
     programs();

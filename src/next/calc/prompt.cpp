@@ -72,6 +72,21 @@ std::vector<int64_t> stop_positions(const TurnStops& s) {
     return at;
 }
 
+std::vector<int64_t> spaced_stops(const std::vector<int64_t>& stops, int64_t from, int64_t last, int64_t every, int64_t most) {
+    constexpr int64_t kGrid = 256;   // a running state steps in blocks of rows: whole ones from the stop before
+    const int64_t more = most - (int64_t) stops.size();
+    if (every <= 0 || more <= 0) return stops;
+    const int64_t step = (std::max(every, (last - from + more) / (more + 1)) + kGrid - 1) / kGrid * kGrid;
+    std::vector<int64_t> all;
+    int64_t at = from;
+    for (size_t i = 0; i <= stops.size(); ++i) {
+        const int64_t end = i < stops.size() ? stops[i] : last;
+        for (at += step; at < end; at += step) all.push_back(at);
+        if (i < stops.size()) all.push_back(at = end);
+    }
+    return all;
+}
+
 int64_t room_to_write(int64_t n, int64_t want, bool clip, int64_t context, std::string& refusal) {
     const int64_t room = context - kKeptFree - n;
     const std::string prompt = std::to_string(n), most = std::to_string(context);

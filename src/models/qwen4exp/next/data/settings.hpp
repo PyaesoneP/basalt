@@ -12,6 +12,13 @@ namespace basalt::qwen4exp {
 /// How the caches keep a position's keys and values.
 enum class KvFmt : uint8_t { Fp16, Int8 };
 
+/// How the n-gram table's rows come from the drive.
+struct NgramReads {
+    bool in_ram = false;       ///< the whole table is locked in RAM at the start
+    int64_t cached = 0;        ///< rows kept
+    int inflight = 1;          ///< reads at once
+};
+
 /// The --rope-* and --yarn-* flags; 0 (and an ext_factor below 0): not given.
 struct RopeFlags {
     std::string type;
@@ -26,6 +33,7 @@ struct Flags {
     int spec = 0;                      ///< --spec
     int suffix_draft = 0;              ///< --suffix-draft
     int64_t mtp_window = 0;            ///< --mtp-window
+    int mtp_max_t = 0;                 ///< --mtp-max-t
     int64_t expert_cache = 0;          ///< --expert-cache
     uint64_t resident_budget = 0;      ///< --resident-budget-gib, in bytes
     bool resident_fits = false;        ///< it was not given: what fits
@@ -35,9 +43,11 @@ struct Flags {
     int adapt_every = 0;               ///< --adapt-every
     int adapt_swaps = 0;               ///< --adapt-swaps
     float adapt_decay = 0;             ///< --adapt-decay
-    int64_t prefill_chunk = -1;        ///< --prefill-chunk
+    std::string prefill = "auto";      ///< --prefill
     int64_t prefill_layer_major = 0;   ///< --prefill-layer-major
     int64_t short_read = 0;            ///< --short-read
+    int64_t prompt_cache_every = 0;    ///< --prompt-cache-every
+    NgramReads ngrams;                 ///< --ple-*
     bool vision = false;               ///< --vision
     bool vision_external = false;      ///< --vision-external
 };
@@ -56,8 +66,11 @@ struct Settings {
     next::Following follow;      ///< the VRAM tier what windows route
     bool read_ahead = false;     ///< the experts later layers will likely want are read from the drive ahead of them
     int read_rows = -1;          ///< a prompt chunk's (-1: chosen for each prompt, 0: prompts are read in windows)
+    int64_t read_most = 0;       ///< a chosen chunk's at most
     int64_t read_group = 0;      ///< rows read together layer by layer at most
     int64_t short_read = 0;      ///< up to so many rows are read in windows
+    int64_t keep_every = 0;      ///< rows of a prompt after which its state is kept, besides at its turns (0: there alone)
+    NgramReads ngrams;
     bool pictures = false;       ///< prompts may hold pictures: positions go through a table
     bool tower = false;          ///< and are encoded here
     std::string refusal;         ///< why the pack does not run with these flags

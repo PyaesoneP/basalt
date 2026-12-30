@@ -89,6 +89,18 @@ static void spelled_alike() {
     CHECK(respelled(live, {{1, 10, 13}, {{2, 5}}}, 4, 100, bytes).ids.empty());
 }
 
+static void more_stops() {
+    using At = std::vector<int64_t>;
+    CHECK((spaced_stops({}, 0, 1000, 256, 5) == At{256, 512, 768}));
+    CHECK((spaced_stops({300, 900}, 0, 1000, 256, 9) == At{256, 300, 556, 812, 900}));   // whole blocks from the stop before
+    CHECK((spaced_stops({300}, 0, 1000, 0, 9) == At{300}) && (spaced_stops({300}, 0, 1000, 256, 1) == At{300}));
+    CHECK((spaced_stops({}, 100, 1000, 100, 9) == At{356, 612, 868}));
+    for (int64_t last = 1; last < 200000; last += 7919) {
+        const At all = spaced_stops({last / 3 + 1}, 0, last, 16384, 5);
+        CHECK(all.size() <= 5 && std::is_sorted(all.begin(), all.end()) && std::count(all.begin(), all.end(), last / 3 + 1) == 1);
+    }
+}
+
 static void stops() {
     TokenIds t;
     t.turn = 50, t.reply_role = 60, t.image_pad = 9;
@@ -263,6 +275,7 @@ int main() {
     held();
     spelled_alike();
     stops();
+    more_stops();
     room();
     windows();
     pictures();

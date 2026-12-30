@@ -37,7 +37,7 @@ ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tie
     const auto one_chunk = [&](int64_t rows) { return ReadSizes{(int) rows, 1, rows, passing, buffers(s, set, rows, rows, false)}; };
     if (set.read_rows == 0 || room <= passing) return {};
 
-    const int64_t most = set.read_rows > 0 ? rounded(set.read_rows) : kMostReadRows;
+    const int64_t most = rounded(set.read_rows > 0 ? set.read_rows : set.read_most);
     const int64_t alone = rows_within(s, set, room - passing, 0, most);
     if (alone == 0) return {};
     if (n <= alone) return one_chunk(rounded(n));
