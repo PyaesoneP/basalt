@@ -67,11 +67,12 @@ void Reader::copy_experts(int layer, int next) {
 }
 
 void Reader::run_group(const Card& c, const ReadPlan& r, const ReadGroup& g, const int32_t* tokens,
-                       const std::vector<Overlay>& pictures, bool last) {
+                       const std::vector<Overlay>& pictures, bool last, const next::ReadWatch& watch) {
     const std::vector<int32_t> in = group_inputs(tokens, g, b_.rows);
     card_.upload(b_.io, in.data(), in.size() * 4);
     card_.run(first_inputs_program(c, r, g, pictures));
     for (size_t at = 0; at < c.w.blocks.size(); ++at) {
+        if (watch.stop && watch.stop()) throw Failure("mistral5: the read was stopped");
         if (const int layer = c.w.blocks[at].moe.layer; layer >= 0) {
             const int next = next_expert_layer(c.w, at + 1);
             copy_experts(layer, next < 0 && !last ? next_expert_layer(c.w, 0) : next);
@@ -95,11 +96,10 @@ void Reader::read(Card c, const Scratch& one, const std::vector<ReadGroup>& grou
         const ReadPlan r{b_, one, model_.settings(), (float*) rows_.array(0), stops};
         for (size_t i = 0; i < groups.size(); ++i) {
             const bool last = i + 1 == groups.size();
-            run_group(c, r, groups[i], tokens + rows, pictures, last);
+            run_group(c, r, groups[i], tokens + rows, pictures, last, watch);
             card_.finish(kMain);
             rows += groups[i].rows;
             if (watch.progress) watch.progress(rows);
-            if (!last && watch.stop && watch.stop()) throw Failure("the read was stopped");
         }
     } catch (...) {
         failed = std::current_exception();

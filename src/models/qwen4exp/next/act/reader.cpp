@@ -81,9 +81,8 @@ void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const
             const bool whole = g.rows >= kWholeLayers;
             if (i == 0 && whole) feed_whole();
             if (!whole) std::fill(entry_of_.begin(), entry_of_.end(), -1);
-            run_group({c, job, stops, g, i + 1 < groups.size() ? &groups[i + 1] : nullptr, whole, waiting, {}});
+            run_group({c, job, stops, g, i + 1 < groups.size() ? &groups[i + 1] : nullptr, whole, waiting, {}}, watch);
             if (watch.progress) watch.progress(g.pos + g.rows - job.pos);
-            if (i + 1 < groups.size() && watch.stop && watch.stop()) throw Failure("qwen4exp: the read was stopped");
         }
     } catch (...) {
         failed = std::current_exception();
@@ -136,7 +135,7 @@ void Reader::feed_whole() {
 
 // ---- a group
 
-void Reader::run_group(const Pass& group) {
+void Reader::run_group(const Pass& group, const next::ReadWatch& watch) {
     Pass g = group;
     const int32_t* const tokens = g.job.tokens + g.offset();
     const bool more = g.offset() + g.g.rows < g.job.rows;
@@ -155,6 +154,7 @@ void Reader::run_group(const Pass& group) {
     for (int l = 0; l < (int) s_.layers.size(); ++l) {
         core::progress_beat();
         core::progress_tick();
+        if (watch.stop && watch.stop()) throw Failure("qwen4exp: the read was stopped");
         for (size_t i = 0; i < g.g.chunks.size(); ++i) run_layer(g, l, i);
     }
     card_.finish(kMain);

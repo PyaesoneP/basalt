@@ -20,7 +20,7 @@ namespace basalt::next {
 /// The caller's part while a read runs.
 struct ReadWatch {
     std::function<void(int64_t rows)> progress;   ///< rows read so far
-    std::function<bool()> stop;                   ///< asked between groups of rows: end the read
+    std::function<bool()> stop;                   ///< asked before each layer: end the read
 };
 
 class Engine {

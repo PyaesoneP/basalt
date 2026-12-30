@@ -26,7 +26,7 @@ public:
 
 private:
     void run_group(const Card& c, const ReadPlan& r, const ReadGroup& g, const int32_t* tokens,
-                   const std::vector<Overlay>& pictures, bool last);
+                   const std::vector<Overlay>& pictures, bool last, const next::ReadWatch& watch);
     void copy_experts(int layer, int next);
 
     next::Device& card_;

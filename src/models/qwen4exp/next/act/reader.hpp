@@ -41,7 +41,7 @@ public:
 
 private:
     struct Pass;   // one group
-    void run_group(const Pass& g);
+    void run_group(const Pass& g, const next::ReadWatch& watch);
     void run_layer(const Pass& g, int layer, size_t chunk);
     void run_ngrams(const Pass& g, const ChunkAt& at, int slice);
     void run_experts(const Pass& g, int layer, const ChunkAt& at, bool last);
