@@ -109,11 +109,10 @@ void shares() {
 }
 
 void counts() {
-    const ExpertCounts was{10, 0, 100, 5, 1, 50, 4, 1, 10, 20, 0, 0, 0}, now{40, 10, 250, 15, 3, 110, 24, 3, 60, 40, 0, 0, 0};
+    const ExpertCounts was{10, 0, 100, 1, 50, 4}, now{40, 10, 250, 3, 110, 24};
     check(work_text(now, was, 7, 2) ==
-              "expert pairs: 30 on the card, 10 staged, 150 on the CPU (21.1% on the card); the CPU waited 2 ms on blobs and computed 60 ms, "
-              "in 2 layers that read 20 pages from the drive (10000 us, 400 us a pair) and 8 that read none (5000 us, 400 us a pair); "
-              "drafter steps 7 (2 saved)", "the log's line on the experts' work");
+              "expert pairs: 30 on the card, 10 staged, 150 on the CPU (21.1% on the card); the CPU waited 2 ms on blobs and computed 60 ms "
+              "(400 us a pair), 20 pages read from the drive; drafter steps 7 (2 saved)", "the log's line on the experts' work");
     check(work_text(now, now, 7, 2).empty(), "nothing done, nothing to tell");
 }
 

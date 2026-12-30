@@ -23,7 +23,6 @@ void CpuExperts::compute(int layer, const cpu::NativeFmt& format, const Routing&
                          float* results) {
     if (work.n_jobs == 0) return;
     const Clock::time_point t0 = Clock::now();
-    const int64_t faults0 = platform::process_use().hard_faults;
     const uint8_t* blobs[kMaxPairs];
     bool pending[kMaxPairs];   // still being read from the drive
     src_.advise_cpu(layer, work.experts, work.n_experts);
@@ -67,13 +66,9 @@ void CpuExperts::compute(int layer, const cpu::NativeFmt& format, const Routing&
     }
     if (ready == n) pool_->finish_split_multi_native();
 
-    const int64_t faults = platform::process_use().hard_faults - faults0;
-    const double pool_ms = ms_since(t0) - read_ms;
     std::lock_guard<std::mutex> lk(mu_);
     counts_.cpu += work.pairs;
-    counts_.read_ms += read_ms, counts_.pool_ms += pool_ms;
-    ++counts_.visits;
-    if (faults > 0) counts_.faults += faults, ++counts_.fault_visits, counts_.fault_pairs += work.pairs, counts_.fault_ms += pool_ms;
+    counts_.read_ms += read_ms, counts_.pool_ms += ms_since(t0) - read_ms;
 }
 
 void CpuExperts::count_staged(int64_t pairs) {
@@ -84,6 +79,7 @@ void CpuExperts::count_staged(int64_t pairs) {
 ExpertCounts CpuExperts::counts() const {
     std::lock_guard<std::mutex> lk(mu_);
     ExpertCounts c = counts_;
+    c.faults = platform::process_use().hard_faults;
     c.file_mb = (double) src_.file_read_bytes() / 1e6;
     c.file_blobs = src_.file_reads(), c.ram_blobs = src_.ram_reads();
     return c;
