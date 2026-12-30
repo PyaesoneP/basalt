@@ -2345,7 +2345,7 @@ class LiveRate(unittest.TestCase):
         from types import SimpleNamespace
         engine = ProcessEngine.__new__(ProcessEngine)
         engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)   # alive() asks it
-        engine.lines = queue.Queue()
+        engine.lines, engine.wlock = queue.Queue(), threading.Lock()
         engine.can_stop = False
         engine.max_context = 262144
         engine.prefill_tok_s_mean = 9999.0
@@ -3807,7 +3807,7 @@ class SilentEngine(unittest.TestCase):
         engine.proc.stdin = io.StringIO()
         engine.proc.poll.return_value = None
         engine.lines, engine.can_stop, engine.max_context = queue.Queue(), can_stop, 4096
-        engine.silence_s, engine.log_path = silence, None
+        engine.silence_s, engine.log_path, engine.wlock = silence, None, threading.Lock()
         return engine
 
     def later(self, engine, delay, *lines):

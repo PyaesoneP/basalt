@@ -14,11 +14,17 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
+from serve.engine.batched import BatchedRequest
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
 from serve.prompt import REPLY_KEY
 from serve.service import Service
 from serve.util.text import ByteTokenizer
+
+
+def batched(engine, *request):
+    return BatchedRequest(engine, *request).run()
+
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -1333,7 +1339,7 @@ class RestartRaces(unittest.TestCase):
 
         e.pick_slot = fake_pick
         cancel = threading.Event()
-        list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {}, cancel, None, None, None))
+        list(batched(e, [1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {}, cancel, None, None, None))
         # must NOT have sent BGEN 0 (which belongs to another request on gen 2) and must NOT have cleared slot_busy[0]
         bgen_cmds = [s for s in sent if s.startswith("BGEN ")]
         self.assertEqual(len(bgen_cmds), 1, sent)
@@ -1407,7 +1413,7 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=finish_slots)
         t.start()
         cancel = threading.Event()
-        list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
+        list(batched(e, list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
         t.join(5)
         self.assertEqual(meet_calls[0], 2)
         bgen = [s for s in sent if s.startswith("BGEN ")]
@@ -1721,7 +1727,8 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
 
     def test_bgen_does_not_overflow_when_slot_room_exhausted(self):
         import queue
-        from serve.engine.process import AdmissionQueue, SLOT_MARGIN
+        from serve.engine.batched import SLOT_MARGIN
+        from serve.engine.process import AdmissionQueue
 
         e = ProcessEngine("missing-executable", [], lazy=True)
         e.ctl = threading.Lock()
@@ -1759,7 +1766,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         # Prompt leaves 0 tokens of room in the slot: must raise ValueError, NOT send BGEN <slot> 1.
         prompt_len = e.max_context - SLOT_MARGIN
         with self.assertRaisesRegex(ValueError, "leaves no room"):
-            list(e._generate_batched(list(range(prompt_len)), {"handle": 1, "gen": 1},
+            list(batched(e, list(range(prompt_len)), {"handle": 1, "gen": 1},
                                      prompt_len, 4, {}, threading.Event(), None, None, None))
         self.assertEqual([s for s in sent if s.startswith("BGEN ")], [])
         self.assertFalse(any(e.slot_busy))
