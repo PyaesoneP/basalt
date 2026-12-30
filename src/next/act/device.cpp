@@ -43,13 +43,14 @@ Region::~Region() {
     if (p_ != nullptr) host_ ? cudaFreeHost(p_) : cudaFree(p_);
 }
 
-Device::Device(int streams, int events, const std::set<int>& urgent)
-    : streams_((size_t) streams, nullptr), events_((size_t) events, nullptr) {
+Device::Device(Lanes lanes)
+    : priorities_(lanes.in_graphs), streams_((size_t) lanes.streams, nullptr), events_((size_t) lanes.events, nullptr) {
     check(cudaGetDevice(&card_), "no card");
     int least = 0, greatest = 0;
     check(cudaDeviceGetStreamPriorityRange(&least, &greatest), "the card's stream priorities");
-    for (int i = 0; i < streams; ++i)
-        check(cudaStreamCreateWithPriority(&streams_[(size_t) i], cudaStreamNonBlocking, urgent.count(i) ? greatest : 0),
+    for (int i = 0; i < lanes.streams; ++i)
+        check(cudaStreamCreateWithPriority(&streams_[(size_t) i], cudaStreamNonBlocking,
+                                           lanes.urgent.count(i) ? greatest : lanes.idle.count(i) ? least : 0),
               "cannot create a stream");
     for (cudaEvent_t& e : events_) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cannot create an event");
     for (cudaEvent_t& e : copied_) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cannot create an event");
@@ -69,12 +70,13 @@ Device::~Device() {
 }
 
 void Device::run(const Program& p) {
+    const Handles handles{(void* const*) streams_.data(), (void* const*) events_.data()};
     for (const Step& s : p) {
         const cudaStream_t st = streams_[s.stream];
         switch (s.op) {
         case Op::Launch: {
             const kernels::PdlScope overlap(s.start != Start::After, s.start == Start::OverlapInner);
-            s.launch.call(s.launch.args, st);
+            s.launch.call(s.launch.args, s.stream, handles);
             break;
         }
         case Op::Copy: {
@@ -93,18 +95,19 @@ void Device::run(const Program& p) {
     check(cudaGetLastError(), "a launch");
 }
 
-void Device::play(uint64_t key, const std::function<Program()>& build) {
+void Device::play(uint64_t key, const std::function<Program()>& build, Replay how) {
     std::string err;
+    const cudaStream_t on = streams_[(size_t) how.stream];
     if (const auto it = graphs_.find(key); it != graphs_.end()) {
-        if (!it->second.launch(streams_[0], err)) throw Failure(err);
+        if (!it->second.launch(on, err)) throw Failure(err);
         return;
     }
-    if (seen_.insert(key).second) return run(build());
+    if (!how.at_once && seen_.insert(key).second) return run(build());
     const Program p = build();
     core::CapturedGraph g;
-    if (!g.begin(streams_[0], err)) throw Failure(err);
+    if (!g.begin(on, err)) throw Failure(err);
     run(p);
-    if (!g.end(streams_[0], err) || !g.launch(streams_[0], err)) throw Failure(err);
+    if (!g.end(on, err, priorities_) || !g.launch(on, err)) throw Failure(err);
     graphs_.emplace(key, std::move(g));
 }
 

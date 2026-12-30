@@ -43,10 +43,22 @@ private:
     bool host_ = false;
 };
 
+/// The streams and events a card has, by index.
+struct Lanes {
+    int streams = 1, events = 0;
+    std::set<int> urgent = {}, idle = {};   ///< streams whose waiting work goes before the others', and after it
+    bool in_graphs = false;                 ///< so also inside a recorded program
+};
+/// How a program is replayed: on which stream, and whether it is recorded before its first run. One the calling thread
+/// serves while it runs must be: launched step by step it could fill the launch queue before anyone answers it.
+struct Replay {
+    int stream = 0;
+    bool at_once = false;
+};
+
 class Device {
 public:
-    /// `streams` streams and `events` events by index; the streams of `urgent` run before the others' waiting work.
-    Device(int streams, int events, const std::set<int>& urgent = {});
+    explicit Device(Lanes lanes);
     ~Device();
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
@@ -55,7 +67,7 @@ public:
     void run(const Program& p);
     /// The program of `key`: launched step by step the first time, recorded as a graph the second, replayed after.
     /// `build` is called only for the first two.
-    void play(uint64_t key, const std::function<Program()>& build);
+    void play(uint64_t key, const std::function<Program()>& build, Replay how = {});
     /// Copies `bytes` of `from` to the card on stream 0, in order with its other work; `from` is free again on return.
     void upload(void* to, const void* from, size_t bytes);
     /// Waits until everything launched on the stream is done; throws what went wrong in it.
@@ -70,6 +82,7 @@ public:
 
 private:
     int card_ = 0;
+    bool priorities_ = false;
     std::vector<cudaStream_t> streams_;
     std::vector<cudaEvent_t> events_;
     std::map<uint64_t, core::CapturedGraph> graphs_;

@@ -22,18 +22,25 @@ template <auto Fn> constexpr std::string_view kernel_name() {
     return s.substr(s.rfind(':') + 1);
 }
 
-/// A kernel function's arguments before its stream, as values.
-template <class F> struct Args;
-template <class R, class... P> struct Args<R (*)(P...)> {
-    template <size_t... I> static auto pick(std::index_sequence<I...>)
-        -> std::tuple<std::decay_t<std::tuple_element_t<I, std::tuple<P...>>>...>;
-    using type = decltype(pick(std::make_index_sequence<sizeof...(P) - 1>{}));
+/// A kernel function's parameters.
+template <class F> struct Params;
+template <class R, class... P> struct Params<R (*)(P...)> {
+    static constexpr size_t count = sizeof...(P);
+    template <size_t I> using at = std::decay_t<std::tuple_element_t<I, std::tuple<P...>>>;
 };
 
-template <class T> struct Plain;
-template <class... T> struct Plain<std::tuple<T...>> {
-    static constexpr bool value = (std::is_trivially_copyable_v<T> && ...);
+/// What a step keeps of the arguments `A`: each as its parameter's type, a handle as it is.
+template <class F, class I, class... A> struct Kept;
+template <class F, size_t... I, class... A> struct Kept<F, std::index_sequence<I...>, A...> {
+    using type = std::tuple<std::conditional_t<std::is_same_v<std::decay_t<A>, Handle>, Handle, typename Params<F>::template at<I>>...>;
+    static constexpr bool plain =
+        (std::is_trivially_copyable_v<std::conditional_t<std::is_same_v<std::decay_t<A>, Handle>, Handle, typename Params<F>::template at<I>>> && ...);
 };
+
+template <class T> const T& given(const T& x, int, const Handles&) { return x; }
+inline void* given(const Handle& x, int stream, const Handles& h) {
+    return x.kind == Handle::Event ? h.events[x.index] : h.streams[x.kind == Handle::Here ? stream : x.index];
+}
 
 }  // namespace detail
 
@@ -45,16 +52,23 @@ public:
     /// The same stream, its launches starting as `start` says.
     On starting(Start start) const { return {p_, stream_, start}; }
 
-    /// `Fn(args..., stream)`.
+    /// `Fn(args...)`, the step's stream where kHere stands among them, or last.
     template <auto Fn, class... A> void launch(A&&... args) const {
-        using Tuple = typename detail::Args<decltype(Fn)>::type;
-        static_assert(sizeof(Tuple) <= kMaxArgs && alignof(Tuple) <= 16 && detail::Plain<Tuple>::value);
-        Step& s = add(Op::Launch, detail::kernel_name<Fn>());
-        std::memset(s.launch.args, 0, sizeof(Tuple));
-        new (s.launch.args) Tuple(std::forward<A>(args)...);
-        s.launch.call = [](const void* a, void* stream) {
-            std::apply([&](const auto&... x) { (void) Fn(x..., stream); }, *std::launder(static_cast<const Tuple*>(a)));
-        };
+        using F = decltype(Fn);
+        if constexpr (sizeof...(A) + 1 == detail::Params<F>::count) {
+            launch<Fn>(std::forward<A>(args)..., kHere);
+        } else {
+            static_assert(sizeof...(A) == detail::Params<F>::count, "every argument is given");
+            using Kept = detail::Kept<F, std::index_sequence_for<A...>, A...>;
+            using Tuple = typename Kept::type;
+            static_assert(sizeof(Tuple) <= kMaxArgs && alignof(Tuple) <= 16 && Kept::plain);
+            Step& s = add(Op::Launch, detail::kernel_name<Fn>());
+            std::memset(s.launch.args, 0, sizeof(Tuple));
+            new (s.launch.args) Tuple(std::forward<A>(args)...);
+            s.launch.call = [](const void* a, int stream, const Handles& h) {
+                std::apply([&](const auto&... x) { (void) Fn(detail::given(x, stream, h)...); }, *std::launder(static_cast<const Tuple*>(a)));
+            };
+        }
     }
     void copy(void* to, const void* from, size_t bytes, Way way = Way::CardToCard) const { copy2d(to, bytes, from, bytes, bytes, 1, way); }
     void copy2d(void* to, size_t to_pitch, const void* from, size_t from_pitch, size_t bytes, size_t rows,

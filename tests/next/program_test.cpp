@@ -30,6 +30,11 @@ bool second_kernel(int64_t n, void* stream) {
     return true;
 }
 
+void third_kernel(int n, void* stream, void* other, void* event) {
+    calls.push_back("third " + std::to_string(n) + " " + std::to_string((size_t) stream) + " " + std::to_string((size_t) other) + " " +
+                    std::to_string((size_t) event));
+}
+
 void programs() {
     Program p;
     {
@@ -43,7 +48,8 @@ void programs() {
     on(p).copy((void*) 8, (const void*) 16, 0);        // nothing to copy: no step
     on(p).copy2d((void*) 8, 100, (const void*) 16, 200, 10, 3, Way::HostToCard);
     on(p).fill((void*) 32, 1, 12);
-    check(p.size() == 6, "six steps");
+    on(p, 1).launch<&third_kernel>(6, kHere, stream_at(0), event_at(1));
+    check(p.size() == 7, "seven steps");
     check(p[0].name == "first_kernel" && p[2].name == "second_kernel" && p[1].name.empty(), "kernels carry their names");
     check(p[1].op == Op::Wait && p[1].event == 4 && p[1].stream == 2 && p[3].op == Op::Signal && p[3].event == 5, "events");
     const Copy& c = p[4].copy;
@@ -59,9 +65,12 @@ void programs() {
     check(q[0].start == Start::OverlapInner && q[1].start == Start::Overlap && q[1].stream == 1 && q[2].start == Start::After &&
               q[3].start == Start::After, "launches carry when they may start, and the stream they came from keeps its own");
     const Program moved = p;
+    void* const streams[] = {(void*) 70, (void*) 71, (void*) 72};
+    void* const events[] = {(void*) 80, (void*) 81};
     for (const Step& s : moved)
-        if (s.op == Op::Launch) s.launch.call(s.launch.args, (void*) 77);
-    check(calls == std::vector<std::string>{"first 64 5 3 2 77", "second 7 77"}, "a copied program launches with its values");
+        if (s.op == Op::Launch) s.launch.call(s.launch.args, s.stream, {streams, events});
+    check(calls == std::vector<std::string>{"first 64 5 3 2 70", "second 7 72", "third 6 71 70 81"},
+          "a copied program launches with its values, its streams and events by their handles");
 }
 
 void layouts() {

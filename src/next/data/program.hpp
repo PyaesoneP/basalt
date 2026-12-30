@@ -14,11 +14,25 @@ namespace basalt::next {
 enum class Op : uint8_t { Launch, Copy, Fill, Signal, Wait };
 enum class Way : uint8_t { CardToCard, HostToCard, CardToHost };
 
-constexpr size_t kMaxArgs = 320;
+constexpr size_t kMaxArgs = 1280;
 
-/// A kernel function and the bytes of its arguments but the stream.
+/// The card's streams and events by index, as the kernel functions take them.
+struct Handles {
+    void* const* streams;
+    void* const* events;
+};
+/// Among a kernel's arguments: the step's own stream, another one, or an event.
+struct Handle {
+    enum Kind : uint8_t { Here, Stream, Event } kind = Here;
+    uint16_t index = 0;
+};
+constexpr Handle kHere{};
+constexpr Handle stream_at(int i) { return {Handle::Stream, (uint16_t) i}; }
+constexpr Handle event_at(int i) { return {Handle::Event, (uint16_t) i}; }
+
+/// A kernel function and the bytes of its arguments.
 struct Launch {
-    void (*call)(const void* args, void* stream);
+    void (*call)(const void* args, int stream, const Handles& h);
     alignas(16) unsigned char args[kMaxArgs];
 };
 /// `rows` pieces of `bytes` each, their starts `to_pitch` and `from_pitch` apart.
