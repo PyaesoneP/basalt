@@ -7,6 +7,24 @@
 
 namespace basalt::mistral5 {
 
+/// Lays one tensor after another from `at`, named under a prefix, and lists them.
+struct Placer {
+    std::vector<Placed>& list;
+    next::Cursor& at;
+    std::string under;
+    bool in_ram = false;
+
+    void* put(const std::string& name, Format f, int64_t rows, int64_t cols) const;
+    const float* f32(const std::string& name, int64_t n) const { return (const float*) put(name, Format::F32, 1, n); }
+    Mx8 mx8(const std::string& name, int64_t rows, int64_t cols) const {
+        return {(const uint8_t*) put(name, Format::Mxfp8, rows, cols), rows, cols};
+    }
+    Bf16 bf16(const std::string& name, int64_t rows, int64_t cols) const {
+        return {(const uint16_t*) put(name, Format::Bf16, rows, cols), rows, cols};
+    }
+    Ports ports(const std::string& name) const;
+};
+
 /// The model's tensors laid out from `card` (and the embedding from `ram`), the drafter's among them when `drafts`.
 WeightPlan place_weights(const Pack& p, bool drafts, next::Cursor& card, next::Cursor& ram);
 

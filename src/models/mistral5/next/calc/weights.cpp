@@ -17,30 +17,6 @@ uint64_t bytes_of(Format f, int64_t rows, int64_t cols) {
     return 0;
 }
 
-/// Lays one tensor after another under a name prefix.
-struct Placer {
-    std::vector<Placed>& list;
-    next::Cursor& at;
-    std::string under;
-    bool in_ram = false;
-
-    void* put(const std::string& name, Format f, int64_t rows, int64_t cols) const {
-        void* to = next::take<uint8_t>(at, (int64_t) bytes_of(f, rows, cols));
-        list.push_back({under + name, f, rows, cols, to, in_ram});
-        return to;
-    }
-    const float* f32(const std::string& name, int64_t n) const { return (const float*) put(name, Format::F32, 1, n); }
-    Mx8 mx8(const std::string& name, int64_t rows, int64_t cols) const {
-        return {(const uint8_t*) put(name, Format::Mxfp8, rows, cols), rows, cols};
-    }
-    Bf16 bf16(const std::string& name, int64_t rows, int64_t cols) const {
-        return {(const uint16_t*) put(name, Format::Bf16, rows, cols), rows, cols};
-    }
-    Ports ports(const std::string& name) const {
-        return {f32(name + "_read", kStreams), f32(name + "_write", kStreams), f32(name + "_retain", kStreams)};
-    }
-};
-
 AttentionWeights attention(const Placer& p, const Spec& s) {
     const int64_t E = s.width;
     AttentionWeights a;
@@ -99,6 +75,16 @@ BlockWeights block(const Placer& p, const Pack& pack, const Block& b) {
 }
 
 }  // namespace
+
+void* Placer::put(const std::string& name, Format f, int64_t rows, int64_t cols) const {
+    void* to = next::take<uint8_t>(at, (int64_t) bytes_of(f, rows, cols));
+    list.push_back({under + name, f, rows, cols, to, in_ram});
+    return to;
+}
+
+Ports Placer::ports(const std::string& name) const {
+    return {f32(name + "_read", kStreams), f32(name + "_write", kStreams), f32(name + "_retain", kStreams)};
+}
 
 WeightPlan place_weights(const Pack& pack, bool drafts, next::Cursor& card, next::Cursor& ram) {
     const Spec& s = pack.spec;

@@ -1,5 +1,6 @@
 // tests/models/mistral5/next/calc_test.cpp - Mistral 5's calculations on a small pack: its metadata, where its weights and
 // buffers go, the memory a start plans, a prompt cut into chunks, and the order of the card's work.
+#include "models/mistral5/next/calc/vision.hpp"
 #include "models/mistral5/next/calc/conversation.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
 #include "models/mistral5/next/calc/memory.hpp"
@@ -337,6 +338,33 @@ void states() {
     }
 }
 
+void pictures() {
+    Spec s = tiny::whole().spec;
+    s.vision = {2, 256, 512, 2, 14, 1540, 2, 10000.f, 10, 12, 13};
+    const auto grid = [&](int w, int h) { return patch_grid(s.vision, w, h); };
+    check(grid(28, 29).x == 2 && grid(28, 29).y == 4, "a side takes whole merged tokens");
+    check(grid(3080, 770).x == 110 && grid(3080, 770).y == 28, "a large picture is scaled into the model's size first");
+
+    const PatchGrid g{4, 2};
+    next::Cursor from{1 << 20};
+    const TowerWork w = lay_tower(s, g, from);
+    const uint64_t bytes = next::measure([&](next::Cursor& c) { (void) lay_tower(s, g, c); });
+    check(from.at - (1 << 20) == bytes && w.layer[1].attn_norm > w.layer[0].attn_norm && (void*) w.scores == (void*) w.planar,
+          "the last three groups of buffers share their memory");
+    check(tower_tensors(s).size() == 2 * 6 + 6 && tower_tensors(s)[6].name == "v.blk.1.attn_norm", "the tower's tensors by name");
+    const auto writes = [](const next::Program& p) { return p.size(); };
+    check(writes(first_program(s, w, g, nullptr)) == 5 && writes(last_program(s, w, g, nullptr)) == 7, "the ends' steps");
+    check(writes(layer_program(s, w, g, 0, nullptr)) == 1 + 2 + 3 + 1 + 1 + 3, "a small picture's layer takes one chunk of each");
+
+    const next::Picture p = with_breaks({1, 2, 3, 4, 5, 6, 7, 8}, {4, 4}, {-1, -1}, {-2, -2});
+    check(p.nx == 3 && p.ny == 2 && (p.rows == std::vector<float>{1, 2, 3, 4, -1, -1, 5, 6, 7, 8, -2, -2}), "a break after each line, the end after the last");
+    vision::Image im{2, 1, {0, 100, 200, 0, 100, 200}};
+    over_white(im, {255, 0});
+    check((im.rgb == std::vector<uint8_t>{0, 100, 200, 255, 255, 255}), "a picture over white");
+    const std::vector<float> planes = planes_of({2, 1, {0, 0, 0, 255, 255, 255}});
+    check(planes[0] < 0 && planes[1] > 0 && planes[0] != planes[2], "a plane after the other, each normalized its own way");
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +378,7 @@ int main() {
     programs();
     inputs();
     states();
+    pictures();
     std::printf(failures ? "%d failures\n" : "mistral5_calc_test: ok\n", failures);
     return failures ? 1 : 0;
 }
