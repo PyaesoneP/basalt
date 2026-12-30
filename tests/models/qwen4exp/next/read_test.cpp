@@ -99,6 +99,7 @@ void sizes() {
             check(z.rows > 0 || tier < 1ull << 30, "chunks fit: " + at);
             if (z.rows == 0) continue;
             check(z.bytes() <= tier * 85 / 100, "what is lent stays within the tier's share: " + at);
+            check(z.ring % next::kAlign == 0, "the buffers after the ring are as aligned as it is: " + at);
             check(z.rows % 256 == 0 && z.group >= z.rows && z.group <= std::max<int64_t>(z.rows, set.read_group), "a chunk's and a group's rows: " + at);
             check(z.chunks == 1 || (z.ring >= layer && (int64_t) z.chunks * z.rows >= z.group), "a layer's experts stay for all of a group's chunks: " + at);
             check(z.buffers == next::measure([&](next::Cursor& c) { (void) lay_read(s, set, z.rows, z.group, z.chunks > 1, c); }), "the buffers' bytes: " + at);

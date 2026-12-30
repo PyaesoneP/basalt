@@ -81,7 +81,7 @@ public:
 
     /// The last `n` slots' addresses, for work between windows; their experts are off the card until take_back().
     std::vector<unsigned long long> lend(int n);
-    /// The same of as many as make `bytes` in one piece: its address.
+    /// The same of as many as make `bytes` in one piece from a multiple of kAlign on: its address.
     uint64_t lend_bytes(uint64_t bytes);
     /// The bytes all of the slots make.
     uint64_t slot_bytes() const { return tier_.slots > 0 ? tier_.at[(size_t) tier_.slots] : 0; }

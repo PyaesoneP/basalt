@@ -18,6 +18,9 @@ uint64_t buffers(const Spec& s, const Settings& set, int64_t rows, int64_t group
     return next::measure([&](next::Cursor& c) { (void) lay_read(s, set, (int) rows, group, several, c); });
 }
 
+/// Room for `n` experts, as aligned as the buffers after it have to be.
+uint64_t ring(const Spec& s, int n) { return next::round_up((uint64_t) n * s.max_blob, next::kAlign); }
+
 /// The most rows a chunk has room for beside a ring, on the grid, up to `most`. `together`: a group's, of several chunks.
 int64_t rows_within(const Spec& s, const Settings& set, uint64_t room, int64_t together, int64_t most) {
     int64_t fits = 0, tried = most / kGrid + 1;
@@ -31,12 +34,12 @@ int64_t rows_within(const Spec& s, const Settings& set, uint64_t room, int64_t t
 }  // namespace
 
 uint64_t least_tier(const Spec& s, const Settings& set) {
-    return (kPassing * s.max_blob + buffers(s, set, kGrid, kGrid, false)) / next::kLentPercent * 100 + 100;
+    return (ring(s, kPassing) + buffers(s, set, kGrid, kGrid, false)) / next::kLentPercent * 100 + 100;
 }
 
 ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier, bool in_ram) {
-    const uint64_t room = tier / 100 * next::kLentPercent, passing = kPassing * s.max_blob;
-    const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;   // (a blob's room is lost where the ring turns)
+    const uint64_t room = tier / 100 * next::kLentPercent, passing = ring(s, kPassing);
+    const uint64_t layer = ring(s, s.experts + 1);   // (a blob's room is lost where the ring turns)
     const auto rounded = [](int64_t rows) { return (int64_t) next::round_up((uint64_t) rows, kGrid); };
     const auto one_chunk = [&](int64_t rows) { return ReadSizes{(int) rows, 1, rows, passing, buffers(s, set, rows, rows, false)}; };
     if (set.read_rows == 0 || room <= passing) return {};

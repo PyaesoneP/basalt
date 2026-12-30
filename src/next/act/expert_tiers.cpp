@@ -187,9 +187,9 @@ std::vector<unsigned long long> ExpertTiers::lend(int n) {
 }
 
 uint64_t ExpertTiers::lend_bytes(uint64_t bytes) {
-    if (slot_bytes() < bytes)
+    if (slot_bytes() < bytes + kAlign)
         throw Failure("this needs " + std::to_string(bytes / kMiB) + " MiB of the card, the VRAM expert tier has " + std::to_string(slot_bytes() / kMiB), true);
-    return lend((int) slots_from_end(tier_, bytes)).front();
+    return round_up(lend((int) slots_from_end(tier_, bytes + kAlign)).front(), kAlign);
 }
 
 void ExpertTiers::take_back() {
