@@ -216,7 +216,7 @@ struct PleTable::Impl {
     std::vector<std::unique_ptr<basalt::ngram::PleReader>> fp8_readers;
     bool fp8_direct = false;
     float fp8_scale = 1.0f;
-    PleConsts fp8_consts{};
+    PleConsts consts = ple_artifact_consts();
     /// The mapped bytes of row `r` (FP8), or null when no segment holds it.
     const uint8_t* fp8_row(uint64_t r) const {
         for (const Fp8Seg& s : fp8)
@@ -262,6 +262,26 @@ struct PleTable::Impl {
 PleTable::PleTable() : impl_(new Impl) {}
 PleTable::~PleTable() { close(); delete impl_; }
 
+namespace {
+/// How the file's own metadata says its table is hashed: each model of the family has its own head sizes. Returns why it
+/// cannot be used, or nothing.
+std::string read_consts(const GgufFile& file, uint64_t rows, PleConsts& c) {
+    const MetaValue* const arch = file.get("general.architecture");
+    if (arch == nullptr) return {};   // (a shard with the table alone, as the original's second, says nothing of the model)
+    const auto numbers = [&](const char* name, uint64_t* to, size_t n) {
+        const MetaValue* const v = arch == nullptr ? nullptr : file.get(arch->s + ".ple." + name);
+        if (v == nullptr || v->items.size() != n) return false;
+        for (size_t i = 0; i < n; ++i) to[i] = v->items[i].u;
+        return true;
+    };
+    if (!numbers("layer_multipliers", c.mult, NGRAM_SIZE) || !numbers("head_vocab_sizes", c.vocab, PLE_N_HEADS) || !numbers("head_offsets", c.offset, PLE_N_HEADS))
+        return "the metadata does not say how the n-gram table is hashed (ple.layer_multipliers, ple.head_vocab_sizes, ple.head_offsets)";
+    for (int h = 0; h < PLE_N_HEADS; ++h)
+        if (c.vocab[h] == 0 || c.offset[h] + c.vocab[h] > rows) return "the n-gram table is shorter than its metadata says";
+    return {};
+}
+}  // namespace
+
 bool PleTable::open(const std::string& gguf_path, std::string& err) {
     return open(gguf_path, err, PleIoOptions{});
 }
@@ -301,6 +321,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
               : impl_->fmt == PleFormat::Q5_0 ? ple_row_bytes_q5_0()
               : impl_->fmt == PleFormat::Q5_1 ? ple_row_bytes_q5_1()
               : impl_->fmt == PleFormat::BF16 ? ple_row_bytes_bf16() : ple_row_bytes();
+    if (err = read_consts(*impl_->file, t->shape[1], impl_->consts); !err.empty()) {
+        close();
+        return false;
+    }
     // PleReader's row_bytes is a runtime parameter: every format's rows go through the same generic path
     // (ple_reader_test --selftest covers straddling, caching, in-flight tickets, keep-alive).
     impl_->n_rows = t->shape[1];
@@ -509,11 +533,11 @@ bool PleTable::open_fp8(const std::string& index_text, const std::string& source
     float scale = 0.f;
     std::memcpy(&scale, &bits, sizeof scale);
     impl_->fp8_scale = scale;
-    impl_->fp8_consts = PleConsts{};
-    for (int j = 0; j < 3; ++j) impl_->fp8_consts.mult[j] = (uint64_t) mult[j];
+    impl_->consts = PleConsts{};
+    for (int j = 0; j < 3; ++j) impl_->consts.mult[j] = (uint64_t) mult[j];
     for (int h = 0; h < PLE_N_HEADS; ++h) {
-        impl_->fp8_consts.vocab[h] = (uint64_t) vocab[h];
-        impl_->fp8_consts.offset[h] = (uint64_t) offs[h];
+        impl_->consts.vocab[h] = (uint64_t) vocab[h];
+        impl_->consts.offset[h] = (uint64_t) offs[h];
     }
     impl_->fmt = PleFormat::FP8;
     impl_->rb = (uint32_t) rb;
@@ -596,9 +620,7 @@ bool PleTable::open_fp8(const std::string& index_text, const std::string& source
     return true;
 }
 
-PleConsts PleTable::consts() const {
-    return impl_->fmt == PleFormat::FP8 ? impl_->fp8_consts : ple_artifact_consts();
-}
+PleConsts PleTable::consts() const { return impl_->consts; }
 
 void PleTable::wait_prefetches() {
     basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
@@ -668,7 +690,7 @@ void PleTable::close() {
     impl_->fp8_readers.clear();
     impl_->fp8_direct = false;
     impl_->fp8_scale = 1.0f;
-    impl_->fp8_consts = PleConsts{};
+    impl_->consts = ple_artifact_consts();
     std::memset(impl_->exl3_bias, 0, sizeof impl_->exl3_bias);
     std::memset(impl_->exl3_head0, 0, sizeof impl_->exl3_head0);
 }

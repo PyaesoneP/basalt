@@ -445,16 +445,23 @@ int bf16_decode_check() {
     return bad ? 1 : 0;
 }
 
-// A one-tensor GGUF holding the n-gram table as N Q8_0 rows of random values.
+// A one-tensor GGUF holding the n-gram table as N Q8_0 rows of random values, its heads N / 16 rows each.
 void write_q8_table(const std::string& path, uint32_t N, std::mt19937& rng) {
     std::vector<uint8_t> b;
     put<uint32_t>(b, 0x46554747u);   // "GGUF"
     put<uint32_t>(b, 3);
     put<uint64_t>(b, 1);             // tensors
-    put<uint64_t>(b, 0);             // metadata
-    const std::string name = "per_layer_token_embd.weight";
-    put<uint64_t>(b, name.size());
-    b.insert(b.end(), name.begin(), name.end());
+    put<uint64_t>(b, 4);             // metadata
+    const auto text = [&](const std::string& s) { put<uint64_t>(b, s.size()), b.insert(b.end(), s.begin(), s.end()); };
+    text("general.architecture"), put<uint32_t>(b, 8), text("test");
+    const auto numbers = [&](const char* key, int n, auto&& value) {
+        text(key), put<uint32_t>(b, 9), put<uint32_t>(b, 10), put<uint64_t>(b, (uint64_t) n);
+        for (int i = 0; i < n; ++i) put<uint64_t>(b, value(i));
+    };
+    numbers("test.ple.layer_multipliers", k::NGRAM_SIZE, [](int i) { return 3ull + 2 * (uint64_t) i; });
+    numbers("test.ple.head_vocab_sizes", k::PLE_N_HEADS, [&](int) { return (uint64_t) N / k::PLE_N_HEADS; });
+    numbers("test.ple.head_offsets", k::PLE_N_HEADS, [&](int h) { return (uint64_t) h * (N / k::PLE_N_HEADS); });
+    text("per_layer_token_embd.weight");
     put<uint32_t>(b, 2);
     put<uint64_t>(b, k::ple_head_dim());
     put<uint64_t>(b, N);
@@ -484,6 +491,8 @@ int warm_rows_check(const std::string& dir) {
     dopt.cache_rows = 1u << 16;
     CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
     CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
+    const k::PleConsts hash = direct.consts();
+    CHECK(hash.mult[2] == 7 && hash.vocab[15] == N / 16 && hash.offset[3] == 3 * (N / 16), "the hash is the metadata's");
     constexpr size_t T = 64;
     std::vector<uint32_t> warmed(T * k::PLE_N_HEADS), cold(T * k::PLE_N_HEADS);
     for (auto& r : warmed) r = rng() % (N / 2);
