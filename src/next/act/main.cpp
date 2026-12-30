@@ -7,8 +7,10 @@
 #include "basalt/program/gpu_select.hpp"
 #include "next/act/engine.hpp"
 #include "next/act/generate.hpp"
+#include "next/act/serve.hpp"
 #include "next/calc/options.hpp"
 #include "next/calc/vocabulary.hpp"
+#include "basalt_git.h"
 #include "program/cli/serve.hpp"
 
 #include <cuda_runtime.h>
@@ -118,6 +120,10 @@ int run(const std::vector<std::string>& args) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::unique_ptr<Engine> engine = model.entry.open(o);
     log::info(kTag, "started in %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (o.serve) {
+        Texts texts = load_texts(o, model.entry.traits, ids.eos, engine->facts().vocab);
+        return serve(*engine, o, ids, texts, std::string(BASALT_BENCH_GIT) + (BASALT_BENCH_DIRTY ? "-dirty" : ""));
+    }
     generate(*engine, o, prompt, ids.eos);
     engine->save_learned("the run's end");
     return 0;

@@ -8,6 +8,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/next/act/reader.hpp"
+#include "models/mistral5/next/act/tower.hpp"
 #include "models/mistral5/next/calc/conversation.hpp"
 
 #include <memory>
@@ -38,14 +39,15 @@ public:
     void finish_save() override;
     void load_state(int64_t pos, const uint8_t* from) override;
 
+    std::vector<next::Picture> encode(const std::vector<next::ImageFile>& files) override;
+
+    next::ExpertUse expert_use() const override;
     std::string work_line() override;
     void save_learned(const char* why) override { experts_->save_profile(why); }
 
+private:
     /// `bytes` of the card in one piece for `work`, taken from the VRAM tier's experts for the time.
     void borrow(uint64_t bytes, const std::function<void(uint8_t* at)>& work);
-    next::Device& device() { return card_; }
-
-private:
     Card card() const { return {s_, model_->weights(), work_.state, tables_, experts_->use()}; }
     void settle_at(int64_t pos);
     void back(int64_t cells, bool grow);
@@ -66,6 +68,7 @@ private:
     uint64_t tier_room_ = 0, keys_open_ = 0, granule_ = 0;
     std::unique_ptr<Experts> experts_;
     std::unique_ptr<Reader> reader_;
+    std::unique_ptr<Tower> tower_;   // --vision
     Conversation c_;
 
     // the last window's draws

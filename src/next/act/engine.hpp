@@ -7,6 +7,7 @@
 #include "next/act/failure.hpp"
 #include "next/data/engine.hpp"
 #include "next/data/options.hpp"
+#include "next/data/picture.hpp"
 #include "next/data/traits.hpp"
 
 #include <functional>
@@ -54,6 +55,10 @@ public:
     /// The conversation at `pos` with the state saved there; its caches still hold the rows below.
     virtual void load_state(int64_t pos, const uint8_t* from) = 0;
 
+    /// The pictures of these image files, as the model reads them; refused by a model that was started without them.
+    virtual std::vector<Picture> encode(const std::vector<ImageFile>& files) = 0;
+
+    virtual ExpertUse expert_use() const = 0;
     /// A line for the log on the work since the last one.
     virtual std::string work_line() = 0;
     /// What the run learned is written where the options say.

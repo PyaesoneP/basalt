@@ -1,6 +1,7 @@
 // src/next/act/bell.cpp - see bell.hpp.
 #include "next/act/bell.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "next/act/failure.hpp"
 
@@ -12,12 +13,19 @@ using Clock = std::chrono::steady_clock;
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 
 std::atomic_ref<uint32_t> word(uint32_t* w) { return std::atomic_ref<uint32_t>(*w); }
+std::atomic<uint32_t*> g_abort{nullptr};   // the open bell's, for a process that ends in the middle of a window
 }  // namespace
 
 Bell::Bell(const BellWords& words, std::function<void(int, int)> visit)
-    : words_(words), visit_(std::move(visit)), thread_([this] { listen(); }) {}
+    : words_(words), visit_(std::move(visit)), thread_([this] { listen(); }) {
+    g_abort = words_.abort;
+    core::release_gpu_fn() = [](std::FILE*) {
+        if (uint32_t* const w = g_abort.load()) word(w).store(1, std::memory_order_release);
+    };
+}
 
 Bell::~Bell() {
+    g_abort = nullptr;
     word(words_.abort).store(1, std::memory_order_release);
     stop_.store(true, std::memory_order_seq_cst);
     {

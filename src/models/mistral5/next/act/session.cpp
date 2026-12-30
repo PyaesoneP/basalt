@@ -102,6 +102,7 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
         reader_.reset();
         basalt::log::warn(kTag, "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
+    if (set_.vision) tower_ = std::make_unique<Tower>(card_, *model_);
 }
 
 Session::~Session() {
@@ -370,15 +371,36 @@ void Session::borrow(uint64_t bytes, const std::function<void(uint8_t*)>& work) 
     const uint64_t lent = slots.size() * (uint64_t) slot_stride(s_);
     try {
         if (bytes > lent)
-            throw Failure("it needs " + std::to_string(bytes / next::kMiB) + " MiB of the card, the expert tier lends " +
+            throw Failure("a picture's encode needs " + std::to_string(bytes / next::kMiB) + " MiB of the card, the expert tier lends " +
                           std::to_string(lent / next::kMiB), true);
         card_.finish(kMain);
         work((uint8_t*) slots.front());
     } catch (...) {
         failed = std::current_exception();
+        card_.finish_all();   // nothing writes the slots once they are the experts' again
     }
     experts_->take_back();
     if (failed) std::rethrow_exception(failed);
+}
+
+std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>& files) {
+    if (!tower_) throw Failure("this engine was started without --vision", true);
+    std::vector<vision::Image> pictures;
+    uint64_t room = 0;
+    for (const next::ImageFile& f : files) {
+        pictures.push_back(open_picture(f));
+        room = std::max(room, tower_->room(pictures.back()));
+    }
+    std::vector<next::Picture> out;
+    borrow(room, [&](uint8_t* memory) {
+        for (const vision::Image& p : pictures) out.push_back(tower_->encode(p, memory));
+    });
+    return out;
+}
+
+next::ExpertUse Session::expert_use() const {
+    const ExpertCounts n = experts_->counts();
+    return {n.card, n.card + n.staged + n.cpu};
 }
 
 std::string Session::work_line() {
