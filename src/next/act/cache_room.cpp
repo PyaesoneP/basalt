@@ -1,0 +1,74 @@
+// src/next/act/cache_room.cpp - see cache_room.hpp.
+#include "next/act/cache_room.hpp"
+
+#include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
+#include "next/data/memory.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+namespace basalt::next {
+
+void CacheRoom::open_on_card(const std::vector<uint64_t>& page_bytes, int64_t page, const std::vector<uint64_t>& past) {
+    std::string err;
+    if (!card_.open(page_bytes, (context_ + page - 1) / page, page, err, past)) throw Failure(err);
+    card_.set_extent_cells(steps_.step);
+}
+
+void CacheRoom::open_in_ram(const std::vector<uint64_t>& page_bytes, int64_t from) {
+    std::string err;
+    if (!ram_.open(page_bytes, context_ - from, 1, err, {}, core::vmm::Backing::Host)) throw Failure(err);
+    ram_.set_extent_cells(steps_.step);
+    ram_from_ = from;
+}
+
+CacheRoom::Share CacheRoom::share_with(ExpertTiers& tiers, uint64_t reserve) {
+    const uint64_t free = Device::free_bytes();
+    tiers_ = &tiers;
+    room_ = free - std::min(free, reserve);
+    taken_ = card_.mapped_bytes();
+    return {room_, std::min(room_, card_.grow_bytes(context_))};
+}
+
+void CacheRoom::back(int64_t cells, bool grow) {
+    std::string err;
+    const auto follow = [&](core::KvArena& a, int64_t n) {
+        if (a.valid() && !(grow ? a.map(n, err) : a.unmap(n, err))) throw Failure(err);
+    };
+    const auto slots = [&] {
+        if (tiers_ == nullptr) return;
+        const uint64_t want = card_.bytes_for(cells), more = want - std::min(taken_, want);
+        tiers_->resize(room_ - std::min(room_, more));
+    };
+    // on the card the one that shrinks goes first
+    if (grow) follow(ram_, std::max<int64_t>(0, cells - ram_from_)), slots(), follow(card_, cells);
+    else follow(card_, cells), slots(), follow(ram_, std::max<int64_t>(0, cells - ram_from_));
+}
+
+void CacheRoom::fit(int64_t pos, bool shrink) {
+    const int64_t want = cells_for(pos, context_, steps_), had = cells_;
+    if (want == had || (want < had && !shrink)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string what = "room for " + std::to_string(want) + " positions: ";
+    try {
+        back(want, want > had);
+    } catch (const std::exception& e) {
+        if (want < had || had == 0) throw Failure(what + e.what());
+        try {
+            back(had, false);
+        } catch (const std::exception& again) {
+            throw Failure(what + e.what() + "; then " + again.what());
+        }
+        throw Failure(what + e.what(), true);
+    }
+    cells_ = want;
+    if (had > 0)
+        basalt::log::info(tag_, "caches backed for %lld positions (%lld before) in %.0f ms: %.0f MiB on the card, %.2f GiB in RAM, %lld "
+                          "expert slots", (long long) want, (long long) had,
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                          (double) card_.mapped_bytes() / (double) kMiB, (double) ram_.mapped_bytes() / (double) kGiB,
+                          (long long) (tiers_ != nullptr ? tiers_->slots() : 0));
+}
+
+}  // namespace basalt::next

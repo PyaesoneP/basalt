@@ -15,6 +15,12 @@ void check(cudaError_t e, const char* what) {
     throw Failure(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+int card_in_use() {
+    int card = 0;
+    check(cudaGetDevice(&card), "no card");
+    return card;
+}
+
 Region Region::on_card(uint64_t bytes, const char* what) {
     Region r;
     if (bytes == 0) return r;
@@ -44,8 +50,7 @@ Region::~Region() {
 }
 
 Device::Device(Lanes lanes)
-    : priorities_(lanes.in_graphs), streams_((size_t) lanes.streams, nullptr), events_((size_t) lanes.events, nullptr) {
-    check(cudaGetDevice(&card_), "no card");
+    : card_(card_in_use()), priorities_(lanes.in_graphs), streams_((size_t) lanes.streams, nullptr), events_((size_t) lanes.events, nullptr) {
     int least = 0, greatest = 0;
     check(cudaDeviceGetStreamPriorityRange(&least, &greatest), "the card's stream priorities");
     for (int i = 0; i < lanes.streams; ++i)
@@ -127,6 +132,12 @@ void Device::upload(void* to, const void* from, size_t bytes) {
 }
 
 void Device::finish(int stream) { check(cudaStreamSynchronize(streams_[(size_t) stream]), "the card's work failed"); }
+
+bool Device::busy(int stream) const {
+    const cudaError_t e = cudaStreamQuery(streams_[(size_t) stream]);
+    if (e != cudaErrorNotReady) check(e, "the card's work failed");
+    return e == cudaErrorNotReady;
+}
 
 void Device::finish_all() {
     for (size_t i = 0; i < streams_.size(); ++i) finish((int) i);

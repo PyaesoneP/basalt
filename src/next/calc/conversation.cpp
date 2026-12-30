@@ -1,6 +1,8 @@
 // src/next/calc/conversation.cpp - see conversation.hpp.
 #include "next/calc/conversation.hpp"
 
+#include <algorithm>
+
 namespace basalt::next {
 
 Settling settle(const Conversation& c, int64_t to) {
@@ -15,6 +17,10 @@ Settling settle(const Conversation& c, int64_t to) {
 Conversation settled(Conversation c, int64_t to) {
     c.pos = to, c.rows = 0;
     return c;
+}
+
+int64_t cells_for(int64_t pos, int64_t context, const CacheSteps& s) {
+    return std::min(context, std::max(s.least, (pos + s.ahead + s.step - 1) / s.step * s.step));
 }
 
 }  // namespace basalt::next

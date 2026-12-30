@@ -86,7 +86,7 @@ void Experts::learn() {
     log_rows_ = log_drafts_ = 0;
     card_pairs_ += std::count_if(routed.begin(), routed.end(), [&](int32_t i) { return tier.slot_of[(size_t) i] >= 0; });
     tiers_->count(routed);
-    if (!tiers_->ranked()) tiers_->admit(routed, kAdmit);
+    if (tiers_->ranking().empty()) tiers_->admit(routed, kAdmit);
 }
 
 // ---- the tiers

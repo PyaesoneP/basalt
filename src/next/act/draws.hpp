@@ -18,8 +18,10 @@ public:
 
     /// Added to the logits of the windows that follow, [vocab]; null: nothing.
     void set_bias(const float* bias);
-    /// Draws the rows of `logits`, launched behind the window: the picks are there once the stream is done.
-    const int32_t* draw(const float* logits, int rows, const Drawing& d);
+    /// How the next window's `rows` rows are drawn: before its launch, since this may wait for the card.
+    void prepare(int rows, const Drawing& d);
+    /// Draws them from `logits`, launched behind the window: the picks are there once the stream is done.
+    const int32_t* draw(const float* logits);
     /// The last window has no logits to ask for.
     void clear() { rows_ = 0; }
 
@@ -39,7 +41,7 @@ private:
     float* chances_ = nullptr;
     bool biased_ = false;
     const float* logits_ = nullptr;
-    int rows_ = 0;
+    int rows_ = 0, asked_rows_ = 0;
     kernels::SamplerParams how_;
 };
 

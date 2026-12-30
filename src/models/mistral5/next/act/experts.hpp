@@ -33,8 +33,7 @@ public:
     /// The VRAM tier in `room` bytes of the card, `elastic` of which may be asked back; then the RAM copy of the next
     /// experts (--resident-budget-gib).
     void open_tier(uint64_t room, uint64_t elastic);
-    /// The VRAM tier keeps to `room` bytes.
-    void resize(uint64_t room) { tiers_->resize(room); }
+    next::ExpertTiers& tiers() { return *tiers_; }
     int64_t slots() const { return tiers_->slots(); }
     /// The slots within `room` bytes.
     int64_t slots_in(uint64_t room) const { return next::slots_within(tiers_->tier().at, tiers_->usable(room)); }

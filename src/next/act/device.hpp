@@ -20,6 +20,8 @@ namespace basalt::next {
 
 /// Throws a Failure naming `what` when a CUDA call failed.
 void check(cudaError_t e, const char* what);
+/// The calling thread's card.
+int card_in_use();
 
 enum class Host { Pinned, Mapped };
 
@@ -73,6 +75,8 @@ public:
     /// Waits until everything launched on the stream is done; throws what went wrong in it.
     void finish(int stream);
     void finish_all();
+    /// Whether the stream still has work, which is on its way to the card from then on; throws what went wrong in it.
+    bool busy(int stream) const;
     /// Waits until the last Signal of the event is reached.
     void reach(int event);
     cudaStream_t stream(int i) const { return streams_[(size_t) i]; }

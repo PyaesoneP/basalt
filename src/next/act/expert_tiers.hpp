@@ -69,7 +69,7 @@ public:
     const std::vector<unsigned long long>& card_at() const { return card_at_; }
     const std::vector<unsigned long long>& ram_at() const { return ram_at_; }
     bool off_card() const { return off_card_; }
-    bool ranked() const { return !ranking_.empty(); }
+    const Ranked& ranking() const { return ranking_; }
     /// The ranking with what was routed since, into a profile.
     void save_profile(const std::string& path, const char* why) const;
 

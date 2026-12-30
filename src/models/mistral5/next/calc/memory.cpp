@@ -18,7 +18,6 @@ using next::Cursor;
 using next::kMiB;
 using next::take;
 
-constexpr int64_t kStep = 65536, kAhead = 1024;       // the caches' backing grows by kStep, kAhead past the end at least
 constexpr int64_t kChunkScores = 32ll << 20;          // floats of attention scores a prompt chunk holds at once
 constexpr uint64_t kGraphs = 128 * kMiB;              // the recorded windows
 constexpr uint64_t kBlas = 256 * kMiB;                // beside a prompt path of its own
@@ -197,13 +196,6 @@ MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, boo
 int64_t tier_slots(const Spec& s, const Settings& set, uint64_t room) {
     const int64_t live = (int64_t) (s.moe_layers + (set.drafts > 0 ? 1 : 0)) * s.experts;
     return std::min((int64_t) (room / next::round_up(s.blob_bytes, next::kAlign)), set.expert_slots > 0 ? std::min(set.expert_slots, live) : live);
-}
-
-int64_t cells_for(int64_t pos, int64_t context) { return std::min(context, (pos + kAhead + kStep - 1) / kStep * kStep); }
-
-int64_t room_from(int64_t pos, int64_t context) {
-    const int64_t cells = cells_for(pos, context);
-    return cells >= context ? INT32_MAX : cells - kAhead - pos + 1;
 }
 
 int64_t keys_bound(int64_t last, int64_t context) {

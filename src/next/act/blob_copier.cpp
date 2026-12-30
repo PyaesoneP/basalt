@@ -19,6 +19,7 @@ prefill::Stager::Job BlobCopier::job(const Blob& b) {
     int fd = -1;
     uint64_t off = 0;
     const bool in_file = src_.file_extent(b.layer, b.expert, fd, off);
+    if (prefill::Stager::Job pieces; !in_file && prefill::make_piece_job(src_, b.layer, b.expert, pieces)) return pieces;
     const uint8_t* const at = in_file ? src_.mapped_blob(b.layer, b.expert) : src_.blob(b.layer, b.expert);
     if (at == nullptr) throw Failure("expert " + std::to_string(b.layer) + "/" + std::to_string(b.expert) + " cannot be read");
     prefill::Stager::Job j = prefill::make_job(src_, b.layer, b.expert, at, (size_t) bytes);

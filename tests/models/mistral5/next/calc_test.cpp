@@ -9,7 +9,6 @@
 #include "tiny.hpp"
 
 #include <algorithm>
-#include <climits>
 #include <cstdio>
 #include <random>
 #include <set>
@@ -159,10 +158,6 @@ void memory() {
 void positions() {
     for (int64_t context : {1000ll, 65536ll, 200000ll})
         for (int64_t pos = 0; pos < context; pos += 97) {
-            const int64_t cells = cells_for(pos, context), room = room_from(pos, context);
-            check(cells <= context && (cells == context || cells >= pos + 1024), "the backing is ahead of the position");
-            check(room >= 1 && (room == INT_MAX || (cells_for(pos + room - 1, context) == cells && cells_for(pos + room, context) > cells)),
-                  "room_from ends where the backing grows");
             check(keys_bound(pos, context) > pos && keys_bound(pos, context) <= context, "keys_bound covers the row's own");
         }
 }

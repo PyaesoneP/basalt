@@ -27,12 +27,6 @@ Pack open_pack(core::ModelFile& file, const std::string& path) {
     return p;
 }
 
-int card_in_use() {
-    int card = 0;
-    next::check(cudaGetDevice(&card), "no card");
-    return card;
-}
-
 }  // namespace
 
 Model::Model(const std::string& path, const Flags& flags) : pack_(open_pack(file_, path)), settings_(read_flags(flags, pack_.spec)) {
@@ -49,7 +43,7 @@ Model::Model(const std::string& path, const Flags& flags) : pack_(open_pack(file
     if (fd_ < 0) throw Failure("cannot open " + path);
     std::string err;
     core::Loader loader;
-    if (!loader.prepare({card_in_use()}, err) || !core::place_start(loader, weight_reads(pack_, plan_.tensors, fd_, card_in_use(), true), err))
+    if (!loader.prepare({next::card_in_use()}, err) || !core::place_start(loader, weight_reads(pack_, plan_.tensors, fd_, next::card_in_use(), true), err))
         throw Failure(err);
     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, the embedding's %.2f GiB in RAM, read in %.1f s",
                       (double) card_.bytes() / (double) next::kGiB, (double) ram_.bytes() / (double) next::kGiB,
@@ -68,7 +62,7 @@ void Model::head_back(next::Device& card) {
     std::copy_if(plan_.tensors.begin(), plan_.tensors.end(), std::back_inserter(head), [](const Placed& t) { return t.name == "output"; });
     std::string err;
     core::Loader loader;
-    if (!loader.run(weight_reads(pack_, head, fd_, card_in_use(), false), err)) throw Failure("reading the head back: " + err);
+    if (!loader.run(weight_reads(pack_, head, fd_, next::card_in_use(), false), err)) throw Failure("reading the head back: " + err);
     head_lent_ = false;
     basalt::log::info("basalt mistral5", "the head read back from the pack in %.2f s",
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

@@ -12,7 +12,13 @@ struct Conversation {
     int64_t pos = 0;
     int rows = 0;
     bool known = true;    ///< false from a call's start until it succeeds
-    int64_t cells = 0;    ///< positions the caches have memory for
+};
+
+/// How the caches' memory follows a conversation, in positions.
+struct CacheSteps {
+    int64_t least = 0;    ///< always there
+    int64_t ahead = 0;    ///< there past the conversation's own
+    int64_t step = 1;     ///< a growth is a multiple of
 };
 
 /// What brings a conversation to a call's position.

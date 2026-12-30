@@ -219,6 +219,9 @@ static void moves() {
     CHECK(d.pos == 12 && d.rows == 0 && settle(d, 12).what == Settling::Nothing && settle(d, 11).what == Settling::Refused);
     c.known = false;
     CHECK(settle(c, 12).what == Settling::Refused && settle(c, 0).what == Settling::Reset);   // after a failed call: only from the start
+    const CacheSteps steps{300, 10, 100};
+    CHECK(cells_for(0, 1000, steps) == 300 && cells_for(290, 1000, steps) == 300 && cells_for(291, 1000, steps) == 400);
+    CHECK(cells_for(995, 1000, steps) == 1000 && cells_for(0, 200, steps) == 200);   // the context at most
 }
 
 int main() {

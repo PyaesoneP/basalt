@@ -7,8 +7,8 @@
 
 #include "models/mistral5/next/act/reader.hpp"
 #include "models/mistral5/next/act/tower.hpp"
+#include "next/act/cache_room.hpp"
 #include "next/act/draws.hpp"
-#include "next/calc/conversation.hpp"
 
 #include <memory>
 
@@ -20,7 +20,7 @@ public:
     ~Session() override;
 
     const next::EngineFacts& facts() const override { return facts_; }
-    void fit(int64_t pos, bool shrink) override;
+    void fit(int64_t pos, bool shrink) override { caches_.fit(pos, shrink); }
     bool reads_layers(int64_t n) const override;
     void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<Overlay>& pictures,
               const next::Stops& stops, const next::ReadWatch& watch) override;
@@ -52,7 +52,6 @@ private:
     void borrow(uint64_t bytes, const std::function<void(uint8_t* at)>& work);
     Card card() const { return {s_, model_->weights(), work_.state, tables_, experts_->use()}; }
     void settle_at(int64_t pos);
-    void back(int64_t cells, bool grow);
     void forward(const int32_t* tokens, int rows, int64_t pos, int heads, const std::vector<Overlay>& pictures);
     void draft_step(int step);
 
@@ -65,8 +64,7 @@ private:
     next::Region region_, mapped_, results_;
     Work work_;
     ExpertTables tables_;
-    core::KvArena rows_, keys_;   // the attention rows in RAM (--kv-resident), the indexer's keys on the card
-    uint64_t tier_room_ = 0, keys_open_ = 0;
+    next::CacheRoom caches_;      // the indexer's keys on the card, the attention rows in RAM (--kv-resident)
     std::unique_ptr<Experts> experts_;
     std::unique_ptr<Reader> reader_;
     std::unique_ptr<Tower> tower_;   // --vision

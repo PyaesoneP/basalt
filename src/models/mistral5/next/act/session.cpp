@@ -1,14 +1,12 @@
 // src/models/mistral5/next/act/session.cpp - see session.hpp.
 #include "models/mistral5/next/act/session.hpp"
 
-#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/log.hpp"
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -25,17 +23,14 @@ using next::Way;
 namespace {
 constexpr const char* kTag = "basalt mistral5";
 constexpr int64_t kLayersFrom = 256;   // a read's rows from which copying whole layers of experts beats windows
-constexpr int64_t kStep = 65536;       // a mapping of the caches' ranges
-double ms_since(std::chrono::steady_clock::time_point t) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-}
 }  // namespace
 
 Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
       facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.drafts + 1, running_layout(s_, set_.drafts > 0).bytes(),
              set_.kv == KvFmt::Fp8 ? "kv=fp8" : "kv=int8"},
-      card_({kStreamCount, kPart0 + expert_parts(s_), {kStage}}), draws_(card_, (int) s_.vocab, kRows) {
+      card_({kStreamCount, kPart0 + expert_parts(s_), {kStage}}), draws_(card_, (int) s_.vocab, kRows),
+      caches_(kTag, set_.context, kCacheSteps) {
     if (set_.vision) tower_ = std::make_unique<Tower>(card_, *model_);   // before the plan: cuBLAS takes some of the card
     const bool ranked = !start.options.ranking.empty();
     const MemoryPlan plan = plan_memory(s_, model_->weights(), set_, ranked, next::Device::free_bytes());
@@ -74,21 +69,18 @@ Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
 
 /// The caches' address ranges; fit() puts memory behind them.
 void Session::open_caches() {
-    std::string err;
     std::vector<SdsaCache*> caches;
     for (SdsaCache& k : work_.state.caches) caches.push_back(&k);
     if (set_.drafts > 0) caches.push_back(&work_.state.draft_cache);
     if (splits_kv(set_)) {
         std::vector<uint64_t> row;
         for (const SdsaCache* k : caches) row.push_back(kv_row_bytes(k->fmt));
-        if (!rows_.open(row, set_.context - set_.kv_on_card, 1, err, {}, core::vmm::Backing::Host)) throw Failure(err);
-        rows_.set_extent_cells(kStep);
+        caches_.open_in_ram(row, set_.kv_on_card);
     }
-    if (!keys_.open(std::vector<uint64_t>(caches.size(), kIdxRowBytes), set_.context, 1, err)) throw Failure(err);
-    keys_.set_extent_cells(kStep);
+    caches_.open_on_card(std::vector<uint64_t>(caches.size(), kIdxRowBytes));
     for (size_t i = 0; i < caches.size(); ++i) {
-        caches[i]->idx = keys_.array(i);
-        if (rows_.valid()) caches[i]->kv_host = rows_.array(i);
+        caches[i]->idx = caches_.on_card().array(i);
+        if (caches_.in_ram().valid()) caches[i]->kv_host = caches_.in_ram().array(i);
     }
 }
 
@@ -107,12 +99,9 @@ void Session::open_reader(const MemoryPlan& plan) {
 /// The VRAM tier in what is left of the card; its last slots go to the indexer's keys as they grow.
 void Session::open_tier() {
     card_.finish_all();
-    const uint64_t free = next::Device::free_bytes();
-    tier_room_ = free - std::min(free, set_.reserve);
-    keys_open_ = keys_.mapped_bytes();
-    const uint64_t elastic = std::min(tier_room_, keys_.grow_bytes(set_.context));
-    experts_->open_tier(tier_room_, elastic);
-    if (reader_ && experts_->slots_in(tier_room_ - elastic) < s_.experts) {
+    const next::CacheRoom::Share share = caches_.share_with(experts_->tiers(), set_.reserve);
+    experts_->open_tier(share.room, share.elastic);
+    if (reader_ && experts_->slots_in(share.room - share.elastic) < s_.experts) {
         reader_.reset();
         basalt::log::warn(kTag, "the VRAM tier holds less than a layer of experts: prompts read in windows");
     }
@@ -124,52 +113,6 @@ Session::~Session() {
     } catch (const std::exception& e) {
         basalt::log::warn(kTag, "at the end: %s", e.what());
     }
-}
-
-// ---- the caches' memory
-
-void Session::back(int64_t cells, bool grow) {
-    std::string err;
-    const auto ok = [&](bool done) {
-        if (!done) throw Failure(err);
-    };
-    const auto rows = [&] {
-        const int64_t in_ram = std::max<int64_t>(0, cells - set_.kv_on_card);
-        if (rows_.valid()) ok(grow ? rows_.map(in_ram, err) : rows_.unmap(in_ram, err));
-    };
-    const auto keys = [&] { ok(grow ? keys_.map(cells, err) : keys_.unmap(cells, err)); };
-    const auto slots = [&] {   // no tier yet: the first step, before it opens
-        if (tier_room_ == 0) return;
-        const uint64_t more = keys_.bytes_for(cells) - std::min(keys_open_, keys_.bytes_for(cells));
-        experts_->resize(tier_room_ - std::min(tier_room_, more));
-    };
-    // the keys and the tier share one room: the one that shrinks goes first
-    if (grow) rows(), slots(), keys();
-    else keys(), slots(), rows();
-}
-
-void Session::fit(int64_t pos, bool shrink) {
-    const int64_t want = cells_for(pos, set_.context), had = c_.cells;
-    if (want == had || (want < had && !shrink)) return;
-    const auto t0 = std::chrono::steady_clock::now();
-    const std::string what = "mistral5: room for " + std::to_string(want) + " positions: ";
-    try {
-        back(want, want > had);
-    } catch (const std::exception& e) {
-        if (want < had || had == 0) throw Failure(what + e.what());
-        try {
-            back(had, false);
-        } catch (const std::exception& again) {
-            throw Failure(what + e.what() + "; then " + again.what());
-        }
-        throw Failure(what + e.what(), true);   // the conversation keeps what it had
-    }
-    c_.cells = want;
-    if (had > 0)
-        basalt::log::info(kTag, "caches backed for %lld positions (%lld before) in %.0f ms: %.2f GiB of rows in RAM, %.0f MiB of "
-                          "indexer keys, %lld expert slots", (long long) want, (long long) had, ms_since(t0),
-                          (double) rows_.mapped_bytes() / (double) next::kGiB, (double) keys_.mapped_bytes() / (double) next::kMiB,
-                          (long long) experts_->slots());
 }
 
 // ---- windows
@@ -198,15 +141,16 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos, int heads, c
     experts_->end_window(rows, logged_);
     logged_ = 0;
     draws_.clear();
-    c_ = {pos, rows, true, c_.cells};
+    c_ = {pos, rows, true};
 }
 
 const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, const next::Drawing& d) {
     if (rows < 1 || rows > kRows) throw Failure("mistral5: a window of " + std::to_string(rows) + " rows");
     if (pos + rows > set_.context) throw Failure("mistral5: the window runs past the context", true);
     fit(pos, false);
+    draws_.prepare(rows, d);
     forward(tokens, rows, pos, rows, {});
-    const int32_t* const picks = draws_.draw(work_.state.logits, rows, d);
+    const int32_t* const picks = draws_.draw(work_.state.logits);
     card_.finish(kMain);
     experts_->check();
     return picks;
@@ -272,7 +216,7 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
         settle_at(pos);
         c_.known = false;
         reader_->read(card(), work_.draft.s, groups, tokens, pictures, stops.to, watch);
-        c_ = {pos + n, 0, true, c_.cells};
+        c_ = {pos + n, 0, true};
         return experts_->check();
     }
     constexpr int64_t kReport = 8 * kRows;
@@ -303,7 +247,7 @@ void Session::save_state(int64_t pos, uint8_t* to) {
 void Session::load_state(int64_t pos, const uint8_t* from) {
     card_.run(state_program(card(), const_cast<uint8_t*>(from), set_.drafts > 0, false));
     card_.finish(kMain);
-    c_ = {pos, 0, true, c_.cells};
+    c_ = {pos, 0, true};
 }
 
 void Session::finish_save() { card_.finish(kMain); }

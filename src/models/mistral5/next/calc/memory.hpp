@@ -3,6 +3,7 @@
 
 #include "models/mistral5/next/data/plan.hpp"
 #include "models/mistral5/next/data/weights.hpp"
+#include "next/data/conversation.hpp"
 #include "next/data/memory.hpp"
 
 namespace basalt::mistral5 {
@@ -41,10 +42,8 @@ MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, boo
 /// The slots a tier in `room` bytes has.
 int64_t tier_slots(const Spec& s, const Settings& set, uint64_t room);
 
-/// The positions backed for a conversation at `pos`: steps of a fixed size, with room for the windows ahead.
-int64_t cells_for(int64_t pos, int64_t context);
-/// The positions from `pos` on that run at the backing of `pos`, so at one expert placement however windows are cut.
-int64_t room_from(int64_t pos, int64_t context);
+/// The caches' memory: large steps, with room for the windows ahead.
+constexpr next::CacheSteps kCacheSteps{0, 1024, 65536};
 /// The bound on the keys a row at `last` reads, one of few so that few graphs are recorded.
 int64_t keys_bound(int64_t last, int64_t context);
 

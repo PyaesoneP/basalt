@@ -1,0 +1,48 @@
+// src/next/act/cache_room.hpp - the memory behind a conversation's caches, which follows its length. What the caches take on
+// the card comes out of the last slots of the expert tier, and goes back to them.
+//
+// Threads: the one that drives the card, between windows.
+#pragma once
+
+#include "basalt/core/kv_arena.hpp"
+#include "next/act/expert_tiers.hpp"
+#include "next/calc/conversation.hpp"
+
+namespace basalt::next {
+
+class CacheRoom {
+public:
+    /// Nothing has memory before the first fit().
+    CacheRoom(const char* tag, int64_t context, const CacheSteps& steps) : tag_(tag), context_(context), steps_(steps) {}
+
+    /// Address ranges for `context` positions in pages of `page` positions, page_bytes[i] a page of array i and past[i] bytes
+    /// behind its last page. In RAM: for the positions from `from` on.
+    void open_on_card(const std::vector<uint64_t>& page_bytes, int64_t page = 1, const std::vector<uint64_t>& past = {});
+    void open_in_ram(const std::vector<uint64_t>& page_bytes, int64_t from);
+    core::KvArena& on_card() { return card_; }
+    core::KvArena& in_ram() { return ram_; }
+
+    /// Room for a conversation at `pos`; what it has past that is given back when `shrink`. A failure marked refused left
+    /// everything as it was.
+    void fit(int64_t pos, bool shrink);
+
+    /// The bytes of the card a tier may take, and those of them the caches may ask back.
+    struct Share {
+        uint64_t room = 0, elastic = 0;
+    };
+    /// From now on `tiers` shares with the caches what the card has left but for `reserve`.
+    Share share_with(ExpertTiers& tiers, uint64_t reserve);
+
+private:
+    void back(int64_t cells, bool grow);
+
+    const char* tag_;
+    int64_t context_;
+    CacheSteps steps_;
+    core::KvArena card_, ram_;
+    int64_t ram_from_ = 0, cells_ = 0;
+    ExpertTiers* tiers_ = nullptr;
+    uint64_t room_ = 0, taken_ = 0;   // the shared bytes, and those the caches had before
+};
+
+}  // namespace basalt::next
