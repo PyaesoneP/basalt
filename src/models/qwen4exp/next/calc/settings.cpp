@@ -111,7 +111,7 @@ std::vector<next::Option> own_options() {
         {"--ple-row-cache", &O::ple_row_cache, "N", "rows of it kept, of 90 bytes (default 1048576, 0 = none)"},
         {"--ple-inflight", &O::ple_inflight, "N", "reads of it at once (default 256)", 1, 1024},
         {"--adapt-swaps", &O::adapt_swaps, "N", "experts a round exchanges at most, those windows route lately for those they do not:\n"
-                                                "faster, and a reply then depends on the ones before it (default 96, 0 = none)", 0, 4096},
+                                                "faster, and a reply then depends on the ones before it (default 8, 0 = none)", 0, 4096},
         {"--adapt-every", &O::adapt_every, "N", "a round of it every N windows (default 1)", 1, 1 << 20},
         {"--adapt-decay", &O::adapt_decay, "F", "what a round leaves of the counts it went by, 0 .. 1 (default 0.85)", 0, 1},
         {"--read-ahead", &O::read_ahead, "off|gpu", "with --direct-cache-gib: while the CPU computes a layer's experts, a guess made on the\n"
@@ -140,8 +140,8 @@ Settings read_flags(const Flags& f, const Spec& s) {
     if (set.refusal.empty() && f.routes.kept >= s.used)
         set.refusal = "--route-tail-skip " + std::to_string(f.routes.kept) + ": this model routes " + std::to_string(s.used) + " experts a row";
     if (const NamedForm* form = form_named(f.kv)) set.kv = form->form;
-    if (f.spec >= 2) {
-        const int rows = std::min(f.spec, bk::kVerifyMaxT), drafted = f.mtp_max_t > 0 ? std::min(f.mtp_max_t, rows) : rows;
+    if (const int spec = f.spec >= 0 ? f.spec : s.draft_experts > 0 ? kDraftedRows : 0; spec >= 2) {
+        const int rows = std::min(spec, bk::kVerifyMaxT), drafted = f.mtp_max_t > 0 ? std::min(f.mtp_max_t, rows) : rows;
         set.drafts = s.draft_experts > 0 ? drafted - 1 : 0;
         set.rows = f.suffix_draft > 0 && f.mtp_max_t == 0 ? std::min(rows + kLookedUp, bk::kVerifyMaxT) : rows;
     }

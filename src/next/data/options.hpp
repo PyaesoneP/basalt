@@ -26,13 +26,13 @@ struct Options {
     std::string expert_profile, expert_profile_save;
     int64_t expert_profile_save_every = 10;
     double resident_budget_gib = 0, direct_cache_gib = 0;
-    int64_t adapt_every = 1, adapt_swaps = 96;
+    int64_t adapt_every = 1, adapt_swaps = 8;
     double adapt_decay = 0.85;
     int64_t pool_workers = 0;
     std::string pool_affinity = "auto";
 
     // prompts and windows
-    int64_t spec = 0, suffix_draft = 3, mtp_window = 32768, mtp_max_t = 0;
+    int64_t spec = -1, suffix_draft = 3, mtp_window = 32768, mtp_max_t = 0;
     std::string read_ahead = "off";
     std::string prefill = "auto";       ///< the rows of a prompt chunk, for a model that takes words for them
     int64_t prefill_chunk = -1, prefill_layer_major = 32768, short_read = 64;

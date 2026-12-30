@@ -131,6 +131,14 @@ Settings given(int spec, int suffix, const char* kv = "int8") {
 void settings() {
     check(given(0, 3).rows == 1 && given(0, 3).drafts == 0, "no speculation: windows of one row");
     check(given(2, 0).rows == 2 && given(2, 0).drafts == 1, "a window holds the last token and the drafts");
+    check(given(-1, 3).rows == 8 && given(-1, 3).drafts == 7, "without a word about it the pack's drafter is used");
+    {
+        Spec bare = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+        bare.draft_experts = 0;
+        Flags f;
+        f.max_context = 131071, f.kv = "int8", f.spec = -1, f.suffix_draft = 3;
+        check(read_flags(f, bare).rows == 1, "and nothing is drafted without one");
+    }
     {
         Flags f;
         f.max_context = 131071, f.spec = 4, f.suffix_draft = 3, f.mtp_max_t = 2;

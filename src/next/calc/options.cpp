@@ -30,7 +30,8 @@ const std::vector<Option> kTable = {
     {"--gpu-plan", &O::gpu_plan, "", "print the GPU choice as one JSON line and exit"},
     {"--serve", &O::serve, "", "stay resident and take requests on stdin (the server's mode)"},
 
-    {"--spec", &O::spec, "N", "windows of at most N tokens: the last accepted one and up to N - 1 drafts (0 or 1 = no drafts)", 0, 64},
+    {"--spec", &O::spec, "N", "windows of at most N tokens: the last accepted one and up to N - 1 drafts, 0 or 1 = no drafts\n"
+                              "(default: the model's own where the pack has a drafter, else 0)", 0, 64},
     {"--suffix-draft", &O::suffix_draft, "N", "draft from an earlier repeat of the last N or more tokens when it pays (default 3, 0 = off)"},
     {"--kv-resident", &O::kv_resident, "N", "the attention rows of the first N positions stay in VRAM, the others in page-locked RAM\n"
                                             "(default 0: all in VRAM)"},

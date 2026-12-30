@@ -38,12 +38,15 @@ struct RopeFlags {
     double scale = 0, freq_base = 0, freq_scale = 0, trained = 0, ext_factor = -1, attn_factor = 1, beta_fast = 32, beta_slow = 1;
 };
 
+/// The rows of a window at most where --spec says nothing and the pack has a drafter.
+constexpr int kDraftedRows = 8;
+
 struct Flags {
     int64_t max_context = 0;
     std::string kv;                    ///< --kv
     int64_t kv_resident = 0;           ///< --kv-resident
     RopeFlags rope;
-    int spec = 0;                      ///< --spec
+    int spec = 0;                      ///< --spec (below 0: not given)
     int suffix_draft = 0;              ///< --suffix-draft
     int64_t mtp_window = 0;            ///< --mtp-window
     int mtp_max_t = 0;                 ///< --mtp-max-t

@@ -25,6 +25,7 @@ struct ModelTraits {
     std::string pretokenizer;          ///< its name in the pack's tokenizer.json
     void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;   ///< the text into the pieces BPE merges
     std::vector<Option> options;       ///< the command line's options that only this model takes
+    int spec = 0;                      ///< --spec where the command line has none and the pack a drafter
     bool whole_pieces = false;         ///< a piece that is a vocabulary entry is that token
 };
 
