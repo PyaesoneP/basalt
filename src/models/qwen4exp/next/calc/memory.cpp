@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
+#include "models/qwen4exp/next/calc/expert_rows.hpp"
 #include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "next/calc/memory.hpp"
 
@@ -211,8 +213,18 @@ ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group
         o.shared_gate = take<float>(r, R * s.ff), o.shared_up = take<float>(r, R * s.ff), o.shared_hidden = take<uint16_t>(r, R * s.ff);
         o.shared = take<float>(r, R * E), o.shared_weight = take<float>(r, R), o.pairs = take<float>(r, P * E);
         const int64_t B = o.batch_pairs = (int) std::min(P, std::max<int64_t>(R, kBatchPairs));
-        o.inputs = take<uint16_t>(r, B * E), o.ups = take<float>(r, B * 2 * s.ff), o.hidden = take<uint16_t>(r, B * s.ff);
-        o.expert_up = take<uint16_t>(r, 2ll * s.ff * E), o.expert_down = take<uint16_t>(r, E * s.ff);
+        o.hidden = take<uint16_t>(r, B * s.ff);
+        namespace fp4 = prefill::fp4;
+        if (!on_fp4_cores(s)) {
+            o.inputs = take<uint16_t>(r, B * E), o.ups = take<float>(r, B * 2 * s.ff);
+            o.expert_up = take<uint16_t>(r, 2ll * s.ff * E), o.expert_down = take<uint16_t>(r, E * s.ff);
+            return;
+        }
+        o.first_pair = take<int32_t>(r, s.experts + 1), o.blob_at = take<unsigned long long>(r, s.experts);
+        o.input_codes = take<uint8_t>(r, (int64_t) fp4::token_bytes(R, 2 * E)), o.input_scales = take<float>(r, R);
+        for (int32_t** at : {&o.batch_pair, &o.batch_tile, &o.batch_block}) *at = take<int32_t>(r, kExpertsTogether + 1);
+        o.hidden_codes = take<uint8_t>(r, (int64_t) fp4::a4_bytes(B, 2 * s.ff, kExpertsTogether));
+        o.hidden_scales = take<float>(r, (int64_t) fp4::scale_count(B, kExpertsTogether));
     });
     step([&](Cursor& r) { (void) take<uint8_t>(r, (int64_t) ngram_row_bytes(s) + 4096); });   // (a row at least)
     o.region = reinterpret_cast<uint8_t*>(start.at), o.region_bytes = end - start.at;
@@ -224,6 +236,7 @@ ReadExchange lay_read_exchange(const Spec& s, int rows, Cursor& m) {
     const int64_t P = (int64_t) rows * s.used;
     ReadExchange x;
     x.ids = take<int32_t>(m, P), x.pair_at = take<int32_t>(m, P), x.row_of = take<int32_t>(m, P);
+    x.first_pair = take<int32_t>(m, s.experts + 1), x.blob_at = take<unsigned long long>(m, s.experts);
     return x;
 }
 

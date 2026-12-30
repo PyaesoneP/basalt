@@ -17,8 +17,6 @@ namespace basalt::qwen4exp {
 using next::Failure;
 
 namespace {
-constexpr int kTogether = 16;   // experts whose launches go out at once
-
 std::vector<uint64_t> blob_bytes(const Spec& s) {
     std::vector<uint64_t> bytes;
     for (const bk::cpu::NativeFmt& f : s.expert_fmt) bytes.push_back(f.bytes);
@@ -195,7 +193,6 @@ void Reader::run_experts(const Pass& g, int layer, const ChunkAt& at, bool last)
     card_.reach(kRouted);
     const std::vector<ExpertRows> list = rows_by_expert(io_.ids, at.rows, s_.used, s_.experts, io_.pair_at, io_.row_of);
     if (list.empty()) throw Failure("qwen4exp: a chunk's routing names no expert");
-    card_.run(order_program(s_, b_, io_, at.rows));
     for (const ExpertRows& e : list) routed_[(size_t) layer * (size_t) s_.experts + (size_t) e.expert] += (uint32_t) e.count;
     if (!g.whole) {
         std::vector<int> routed;
@@ -208,18 +205,20 @@ void Reader::run_experts(const Pass& g, int layer, const ChunkAt& at, bool last)
     const bool in_order = last && (g.whole || g.g.chunks.size() == 1);   // each batch's entries come after the last one's
     const next::VramTier& tier = experts_.tiers().tier();
     const int32_t* const slots = experts_.slots_of(layer);
-    for (const ExpertBatch& batch : expert_batches(list, b_.batch_pairs, kTogether)) {
-        std::vector<uint64_t> blobs;
-        int64_t upto = 0;
-        for (size_t i = batch.first; i < batch.last; ++i) {
-            const int e = list[i].expert;
-            const int64_t entry = entry_of_[(size_t) layer * (size_t) s_.experts + (size_t) e];
-            blobs.push_back(entry >= 0 ? stream_.address(entry) : (uint64_t) experts_.tiers().base() + tier.at[(size_t) slots[e]]);
-            upto = std::max(upto, entry + 1);
-        }
-        stream_.take(upto);
-        card_.run(batch_program(g.c, b_, layer, list, batch, blobs));
-        if (in_order && upto > 0) stream_.release(upto);
+    std::vector<uint64_t> blobs;
+    std::vector<int64_t> upto;   // [list] the entries that have to be in the ring for it
+    for (const ExpertRows& e : list) {
+        const int64_t entry = entry_of_[(size_t) layer * (size_t) s_.experts + (size_t) e.expert];
+        blobs.push_back(entry >= 0 ? stream_.address(entry) : (uint64_t) experts_.tiers().base() + tier.at[(size_t) slots[e.expert]]);
+        upto.push_back(entry + 1);
+    }
+    write_list(list, blobs, io_.first_pair, io_.blob_at);
+    card_.run(order_program(s_, b_, io_, at.rows, (int) list.size()));
+    for (const ExpertBatch& batch : expert_batches(list, b_.batch_pairs, kExpertsTogether)) {
+        const int64_t need = *std::max_element(upto.begin() + (ptrdiff_t) batch.first, upto.begin() + (ptrdiff_t) batch.last);
+        stream_.take(need);
+        card_.run(batch_program(g.c, b_, layer, at.rows, list, batch, blobs));
+        if (in_order && need > 0) stream_.release(need);
     }
     if (last) stream_.release(end);   // (and those no row asked for)
 }

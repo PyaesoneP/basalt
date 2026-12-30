@@ -111,15 +111,26 @@ struct ReadBuffers {
     uint16_t* shared_hidden = nullptr;                             ///< [ff]
     float *shared = nullptr, *shared_weight = nullptr;             ///< [width], [1]
     float* pairs = nullptr;                                        ///< [used][width]
-    int batch_pairs = 0;                                           ///< pairs whose rows the next four hold
+    int batch_pairs = 0;                                           ///< pairs whose rows a batch's buffers hold
+    uint16_t* hidden = nullptr;                                    ///< [batch_pairs][ff]
+    // experts widened to 16 bits
     uint16_t* inputs = nullptr;                                    ///< [batch_pairs][width]
     float* ups = nullptr;                                          ///< [batch_pairs][2 ff] gate and up in turn
-    uint16_t* hidden = nullptr;                                    ///< [batch_pairs][ff]
     uint16_t *expert_up = nullptr, *expert_down = nullptr;         ///< an expert's [2 ff][width] and [width][ff]
+    // experts on the FP4 tensor cores (moe_fp4.hpp), their inputs as two FP4 terms with a scale
+    int32_t* first_pair = nullptr;                                 ///< [experts + 1] of the layer's list
+    unsigned long long* blob_at = nullptr;                         ///< [experts] the same experts' addresses
+    void* input_codes = nullptr;                                   ///< [2 width]
+    float* input_scales = nullptr;                                 ///< [1]
+    int32_t *batch_pair = nullptr, *batch_tile = nullptr, *batch_block = nullptr;   ///< [kExpertsTogether + 1] where a batch's experts start
+    void* hidden_codes = nullptr;                                  ///< of a batch's hidden values, and their scales
+    float* hidden_scales = nullptr;
 };
-/// What a chunk's programs and the host hand each other, in mapped RAM: [rows][used] each.
+/// What a chunk's programs and the host hand each other, in mapped RAM: [rows][used] each, then as in ReadBuffers.
 struct ReadExchange {
     int32_t *ids = nullptr, *pair_at = nullptr, *row_of = nullptr;
+    int32_t* first_pair = nullptr;
+    unsigned long long* blob_at = nullptr;
 };
 
 /// An attention layer's cache. Positions lie in pages of bk::QsaShapes::page_size.

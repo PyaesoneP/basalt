@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/next/read_test.cpp - how the Qwen4 family reads a prompt in chunks: the sizes it is cut into, a
 // chunk's rows sorted by expert, its buffers, the order of its programs, and the pictures among its rows.
+#include "basalt/ggml/ggml.h"
 #include "models/qwen4exp/next/calc/expert_rows.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/calc/pictures.hpp"
@@ -173,8 +174,17 @@ void programs() {
     check(seen.size() == plain.size() + 1 && row != seen.end() && row->copy.to == b.update + 100 * s.width && row->copy.from == px &&
               row->copy.bytes == (size_t) 60 * s.width * 4 && row + 2 == seen.end(), "a picture's rows take the place of its tokens' before the streams part");
     const std::vector<ExpertRows> list{{3, 0, 700}, {9, 700, 300}, {17, 1000, 24}};
-    const next::Program two = batch_program(c, b, 5, list, {1, 3, 700, 324}, {4096, 8192});
+    const next::Program two = batch_program(c, b, 5, 1000, list, {1, 3, 700, 324}, {4096, 8192, 12288});
     check(order(two, kMain).launches == 1 + 2 * 4, "a batch gathers its rows, then each expert is widened and multiplied");
+    check(order_program(s, b, io, 1000, 3).size() == 2, "its rows' order goes to the card first");
+    Spec fp4 = s;
+    for (bk::cpu::NativeFmt& f : fp4.expert_fmt) f.gu_type = f.up_type = f.d_type = GGML_TYPE_NVFP4, f.tail = 16;
+    check(on_fp4_cores(fp4) && !on_fp4_cores(s), "NVFP4 experts run as they are");
+    const ReadBuffers coded = lay_read(fp4, set, 1024, 3000, true, lent);
+    check(coded.inputs == nullptr && coded.input_codes != nullptr && b.input_codes == nullptr, "and each way has its own buffers");
+    const Card as_fp4{fp4, w, o.state, o.records, t, x, set.rope, set.routes, 46, false};
+    check(order(batch_program(as_fp4, coded, 5, 1000, list, {1, 3, 700, 324}, {4096, 8192, 12288}), kMain).launches == 2 + 3, "a batch of these is one launch a product");
+    check(order(order_program(fp4, coded, io, 1000, 3), kMain).copies == 2, "which read on the card where each expert is");
 
     float* const waits = (float*) (1ull << 43);
     const Order in = order(rows_in_program(s, b, here, waits), kRowsIn), on_main = order(rows_in_program(s, b, here, waits), kMain);

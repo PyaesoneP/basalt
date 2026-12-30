@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "models/qwen4exp/next/calc/parts.hpp"
 #include "models/qwen4exp/next/calc/state.hpp"
 #include "next/calc/memory.hpp"
@@ -80,17 +81,17 @@ struct Reading {
         product(b.wide, x, y, rows, rows_of_m, cols, 0, f16() ? bk::W16::F16 : bk::W16::Bf16);
     }
 
-    /// A half's input and inject weights from `from`'s rows.
-    void read(const Read& r, float* from, int rows, bool normed, uint16_t* norms, float* low, uint16_t* low16, float* gates) const {
+    /// A half's input and inject weights from `from`'s rows; `whole`: the input unrounded too, or null.
+    void read(const Read& r, float* from, int rows, bool normed, uint16_t* norms, float* low, uint16_t* low16, float* gates, float* whole = nullptr) const {
         const int hyper = (int) c.spec.hyper();
         if (!normed) main().launch<&pk::gr_norm_rs>(from, r.norm, kEps, b.rms, norms, f16(), rows, kHere, nullptr);
         product(r.down, c.spec.rank, hyper, norms, low, rows);
         main().launch<&pk::gr_silu>(low, low16, f16(), rows, kHere, nullptr);
         product(r.up, hyper, c.spec.rank, low16, gates, rows);
-        main().launch<&pk::gr_mix_r>(from, b.rms, r.norm, gates, nullptr, b.mixed_bf16, rows, kHere, b.mixed, nullptr);
+        main().launch<&pk::gr_mix_r>(from, b.rms, r.norm, gates, whole, b.mixed_bf16, rows, kHere, b.mixed, nullptr);
         if (r.inject_whole.w != nullptr) product(r.inject_whole, norms, b.inject, rows);
     }
-    void read(const Read& r, bool normed) const { read(r, streams(), at.rows, normed, b.normed, b.low, b.low16, b.gates); }
+    void read(const Read& r, bool normed, float* whole = nullptr) const { read(r, streams(), at.rows, normed, b.normed, b.low, b.low16, b.gates, whole); }
     /// The half's update into the streams, with the norm of the read after it where nothing comes between.
     void write(const Read* next) const {
         if (next == nullptr) return main().launch<&pk::gr_write>(streams(), b.update, b.inject, kStreams, at.rows);
@@ -275,7 +276,12 @@ Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& i
     if (w.layer.mixer == Mixer::DeltaNet) r.delta_net(w, layer);
     else r.attention(w, layer);
     r.write(&w.ffn_read);
-    r.read(w.ffn_read, true);
+    if (on_fp4_cores(c.spec)) {   // (the update's rows are free until the experts are through)
+        r.read(w.ffn_read, true, b.update);
+        r.main().launch<&pk::fp4::quantize_tokens>(b.update, at.rows, c.spec.width, c.spec.width, b.input_codes, b.input_scales, kHere, true);
+    } else {
+        r.read(w.ffn_read, true);
+    }
     const int64_t pairs = (int64_t) at.rows * c.spec.used;
     r.product(w.ffn.router, r.mixed(w.ffn.router), b.route, at.rows);
     r.main().launch<&pk::route>(b.route, b.ids, b.share, at.rows, c.spec.experts);
@@ -303,14 +309,45 @@ Program cache_rows_program(const Card& c, const ReadBuffers& b, int layer, int64
     return p;
 }
 
-Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows) {
+Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows, int experts) {
     Program p;
     on(p, kMain).launch<&pk::copy_i32>(b.pair_at, io.pair_at, (int64_t) rows * s.used);
     on(p, kMain).launch<&pk::copy_i32>(b.row_of, io.row_of, (int64_t) rows * s.used);
+    if (!on_fp4_cores(s)) return p;
+    on(p, kMain).copy(b.first_pair, io.first_pair, (size_t) (experts + 1) * 4, Way::HostToCard);
+    on(p, kMain).copy(b.blob_at, io.blob_at, (size_t) experts * 8, Way::HostToCard);
     return p;
 }
 
-Program batch_program(const Card& c, const ReadBuffers& b, int layer, const std::vector<ExpertRows>& list, const ExpertBatch& batch,
+namespace {
+
+/// The batch's experts in one launch a product, read where they are.
+Program fp4_batch(const Card& c, const ReadBuffers& b, int layer, int rows, const ExpertBatch& batch) {
+    Program p;
+    const next::On main = on(p, kMain);
+    const Spec& s = c.spec;
+    const bk::cpu::NativeFmt& f = s.expert_fmt[(size_t) layer];
+    const int n = (int) (batch.last - batch.first);
+    main.launch<&pk::fp4::rebase>(b.first_pair + batch.first, n, b.batch_pair);
+    main.launch<&pk::fp4::plan_blocks>(b.batch_pair, n, b.batch_tile, b.batch_block);
+    pk::fp4::Product up;
+    up.n = n, up.blobs = b.blob_at + batch.first, up.blk_off = b.batch_block, up.blocks = pk::fp4::max_blocks(batch.pairs, n), up.two = true;
+    up.bounds = b.batch_pair, up.tail_off = f.bytes - f.tail;
+    pk::fp4::Product down = up;
+    up.w_rows = 2 * s.ff, up.w_cols = s.width, up.swiglu = true;
+    up.a4 = b.input_codes, up.gs = b.input_scales, up.ids = b.row_of + batch.first_pair, up.tokens = rows;
+    up.dst_f16 = b.hidden, up.ld_dst = s.ff;
+    main.launch<&pk::fp4::run>(up);
+    main.launch<&pk::fp4::quantize_f16>(b.hidden, b.batch_pair, b.batch_tile, n, b.hidden_codes, b.hidden_scales, s.ff, s.ff, batch.pairs);
+    down.w_off = f.down_off, down.w_rows = s.width, down.w_cols = s.ff;
+    down.a4 = b.hidden_codes, down.gs = b.hidden_scales, down.tile_off = b.batch_tile;
+    down.dst = b.pairs + (int64_t) batch.first_pair * s.width, down.ld_dst = s.width;
+    main.launch<&pk::fp4::run>(down);
+    return p;
+}
+
+/// The batch's experts one after another, each widened to F16.
+Program widened_batch(const Card& c, const ReadBuffers& b, int layer, const std::vector<ExpertRows>& list, const ExpertBatch& batch,
                       const std::vector<uint64_t>& blobs) {
     Program p;
     const ChunkAt all{batch.pairs, 0, 0, 0};
@@ -322,12 +359,19 @@ Program batch_program(const Card& c, const ReadBuffers& b, int layer, const std:
         const int64_t from = e.first - batch.first_pair;
         float* const ups = b.ups + from * 2 * s.ff;
         uint16_t* const hidden = b.hidden + from * s.ff;
-        r.expert(s.expert_fmt[(size_t) layer], reinterpret_cast<const uint8_t*>(blobs[i - batch.first]));
+        r.expert(s.expert_fmt[(size_t) layer], reinterpret_cast<const uint8_t*>(blobs[i]));
         r.product(b.expert_up, b.inputs + from * s.width, ups, e.count, 2 * s.ff, s.width);
         r.main().launch<&pk::swiglu_interleaved>(ups, hidden, e.count);
         r.product(b.expert_down, hidden, b.pairs + (int64_t) e.first * s.width, e.count, s.width, s.ff);
     }
     return p;
+}
+
+}  // namespace
+
+Program batch_program(const Card& c, const ReadBuffers& b, int layer, int rows, const std::vector<ExpertRows>& list, const ExpertBatch& batch,
+                      const std::vector<uint64_t>& blobs) {
+    return on_fp4_cores(c.spec) ? fp4_batch(c, b, layer, rows, batch) : widened_batch(c, b, layer, list, batch, blobs);
 }
 
 bool norms_next(const Weights& w, int layer) {

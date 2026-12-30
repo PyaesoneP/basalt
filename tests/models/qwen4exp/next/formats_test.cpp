@@ -313,12 +313,12 @@ public:
             card_.run(mixer_program(c, read_, read_io_, at, l, l > 0 && norms_next(m_.plan.at, l - 1)));
             card_.reach(kRouted);
             const std::vector<ExpertRows> list = rows_by_expert(read_io_.ids, rows, s_.used, s_.experts, read_io_.pair_at, read_io_.row_of);
-            card_.run(order_program(s_, read_, read_io_, rows));
-            for (const ExpertBatch& batch : expert_batches(list, read_.batch_pairs, 16)) {
-                std::vector<uint64_t> blobs;
-                for (size_t i = batch.first; i < batch.last; ++i) blobs.push_back(m_.blobs.at() + m_.blob_at[(size_t) (list[i].expert % kBlobs)]);
-                card_.run(batch_program(c, read_, l, list, batch, blobs));
-            }
+            std::vector<uint64_t> blobs;
+            for (const ExpertRows& e : list) blobs.push_back(m_.blobs.at() + m_.blob_at[(size_t) (e.expert % kBlobs)]);
+            write_list(list, blobs, read_io_.first_pair, read_io_.blob_at);
+            card_.run(order_program(s_, read_, read_io_, rows, (int) list.size()));
+            for (const ExpertBatch& batch : expert_batches(list, read_.batch_pairs, kExpertsTogether))
+                card_.run(batch_program(c, read_, l, rows, list, batch, blobs));
             card_.run(update_program(c, read_, at, l, norms_next(m_.plan.at, l)));
             card_.finish_all();
         }

@@ -1,8 +1,8 @@
 // src/models/qwen4exp/next/calc/read.hpp - a chunk of a prompt as programs, a layer at a time.
 //
-// A layer is a program up to its routing, which the host waits for to sort the rows by expert; then its experts, each
-// widened to F16 once for all of its rows; then their sum into the streams. The products are plain 16-bit ones over the
-// whole chunk, each by one algorithm for every number of rows.
+// A layer is a program up to its routing, which the host waits for to sort the rows by expert; then its experts, on the
+// FP4 tensor cores or each widened to F16 once for all of its rows; then their sum into the streams. The other products are
+// plain 16-bit ones over the whole chunk, each by one algorithm for every number of rows.
 #pragma once
 
 #include "models/qwen4exp/next/calc/expert_rows.hpp"
@@ -42,10 +42,10 @@ next::Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExcha
 /// Where RAM holds rows of the caches: an attention layer's of positions [from, to) between its cache and the whole copy a group
 /// reads and writes, to that (`in`) before its first chunk and back after its last. Empty for the other layers.
 next::Program cache_rows_program(const Card& c, const ReadBuffers& b, int layer, int64_t from, int64_t to, bool in);
-/// The pairs' order from ReadExchange to the card.
-next::Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows);
-/// A batch of the routed experts, `blobs` [batch] their addresses.
-next::Program batch_program(const Card& c, const ReadBuffers& b, int layer, const std::vector<ExpertRows>& list, const ExpertBatch& batch,
+/// The pairs' order from ReadExchange to the card, and where the `experts` of the layer's list are.
+next::Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows, int experts);
+/// A batch of the layer's list of routed experts, `blobs` [list] their addresses.
+next::Program batch_program(const Card& c, const ReadBuffers& b, int layer, int rows, const std::vector<ExpertRows>& list, const ExpertBatch& batch,
                             const std::vector<uint64_t>& blobs);
 /// The layer's update into the streams; `norm_next`: with the norm of the next layer's first read.
 next::Program update_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int layer, bool norm_next);

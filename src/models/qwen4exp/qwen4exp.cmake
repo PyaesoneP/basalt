@@ -231,7 +231,7 @@ add_library(qwen4exp_calc STATIC
     src/models/qwen4exp/next/calc/state.cpp src/models/qwen4exp/next/calc/ngrams.cpp
     src/models/qwen4exp/next/calc/read.cpp src/models/qwen4exp/next/calc/read_sizes.cpp src/models/qwen4exp/next/calc/expert_rows.cpp
     src/models/qwen4exp/next/calc/ahead.cpp src/models/qwen4exp/next/calc/warm.cpp src/models/qwen4exp/next/calc/pictures.cpp)
-target_link_libraries(qwen4exp_calc PUBLIC next_calc vision_core model_qwen4exp_kernels model_qwen4exp_prompt_kernels kernels kernels_blas kernels_cpu core)
+target_link_libraries(qwen4exp_calc PUBLIC next_calc vision_core model_qwen4exp_kernels model_qwen4exp_prompt_kernels prefill_fp4 kernels kernels_blas kernels_cpu core)
 add_library(qwen4exp_act STATIC src/models/qwen4exp/next/act/model.cpp src/models/qwen4exp/next/act/ngrams.cpp src/models/qwen4exp/next/act/vector_file.cpp
     src/models/qwen4exp/next/act/ahead.cpp src/models/qwen4exp/next/act/warm.cpp src/models/qwen4exp/next/act/tower.cpp
     src/models/qwen4exp/next/act/experts.cpp src/models/qwen4exp/next/act/reader.cpp src/models/qwen4exp/next/act/ngram_slices.cpp src/models/qwen4exp/next/act/session.cpp src/models/qwen4exp/next/act/entry.cpp)
