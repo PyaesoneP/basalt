@@ -11,8 +11,8 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
+#include <format>
 #include <string>
 
 namespace basalt::program::serve {
@@ -23,15 +23,12 @@ constexpr int kMaxTopLogprobs = basalt::kernels::kLogprobMaxTop;
 inline std::string logprob_fields(const float* row, int32_t tok, int top) {
     if (top > kMaxTopLogprobs) top = kMaxTopLogprobs;
     auto lp = [](float v) { return std::isfinite(v) ? (double) v : -9999.0; };   // a masked logit: OpenAI's floor
-    char buf[48];
-    std::snprintf(buf, sizeof buf, " %d %.6f", (int) tok, lp(row[0]));
-    std::string out = buf;
+    std::string out = std::format(" {} {:.6f}", tok, lp(row[0]));
     for (int k = 0; k < top; ++k) {
         int32_t id = 0;
         std::memcpy(&id, &row[2 + 2 * k], sizeof id);
         if (id < 0) break;   // a row with fewer tokens than asked
-        std::snprintf(buf, sizeof buf, " %d:%.6f", (int) id, lp(row[3 + 2 * k]));
-        out += buf;
+        out += std::format(" {}:{:.6f}", id, lp(row[3 + 2 * k]));
     }
     return out;
 }
