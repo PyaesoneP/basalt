@@ -27,6 +27,7 @@ struct Mix {
 struct Read {
     const float* norm = nullptr;
     Mix down, up, inject;
+    Matrix inject_whole;             ///< [kStreams][hyper] as the pack stores it, for prompt chunks (the trunk's layers)
 };
 struct DeltaNetWeights {
     Matrix qkv, z, out, alpha, beta;

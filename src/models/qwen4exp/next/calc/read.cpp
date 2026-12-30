@@ -1,0 +1,334 @@
+// src/models/qwen4exp/next/calc/read.cpp - see read.hpp.
+#include "models/qwen4exp/next/calc/read.hpp"
+
+#include "basalt/kernels/exl3_native.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "models/qwen4exp/next/calc/parts.hpp"
+#include "next/calc/memory.hpp"
+
+#include <algorithm>
+
+namespace basalt::qwen4exp {
+
+namespace pk = basalt::prefill;
+using next::kHere;
+using next::on;
+using next::Program;
+using next::Way;
+
+namespace {
+
+constexpr auto kDeltaConvolution = static_cast<void (*)(float*, const float*, const float*, float*, int64_t, void*, int)>(&bk::gdn_conv);
+constexpr int kMixGroup = 32;   // codes of an 8-bit matrix with one scale
+
+/// Steps over the rows of a chunk, appended to `p`.
+struct Reading {
+    const Card& c;
+    const ReadBuffers& b;
+    const ChunkAt& at;
+    Program& p;
+
+    next::On main() const { return on(p, kMain); }
+    float* streams() const { return b.streams[at.half]; }
+
+    void product(const uint16_t* w, const uint16_t* x, float* y, int64_t rows, int64_t n, int64_t k, int64_t ldy = 0) const {
+        main().launch<&bk::row_product>(b.blas, bk::RowProduct{x, w, y, rows, n, k, ldy, bk::W16::F16, 0.f});
+    }
+    /// y [rows][m.rows] = x [rows][m.cols] . m^T, an EXL3 matrix a slice of its rows at a time.
+    void product(const Matrix& m, const uint16_t* x, float* y, int64_t rows, int64_t ldy = 0) const {
+        if (m.type == kTypeF16) return product(m.w16(), x, y, rows, m.rows, m.cols, ldy);
+        const int64_t slice = b.wide_values / m.cols / 128 * 128;   // (EXL3's rotations span 128 rows)
+        for (int64_t r = 0; r < m.rows; r += slice) {
+            const int64_t n = std::min(slice, m.rows - r);
+            main().launch<&bk::exl3n::dequant_rows>(m.type, m.w, b.wide, false, (int) m.cols, (int) m.rows, (int) r, (int) n);
+            product(b.wide, x, y + r, rows, n, m.cols, ldy > 0 ? ldy : m.rows);
+        }
+    }
+    void product(const Mix& m, int rows_of_m, int cols, const uint16_t* x, float* y, int64_t rows) const {
+        bk::Hc8View v;
+        v.q = m.codes, v.s = m.scales, v.rows = rows_of_m, v.cols = cols, v.srow = (int) next::round_up((uint64_t) (cols / kMixGroup), 8);
+        v.bytes = m.bytes, v.owned = true;
+        main().launch<&bk::hc8_dequant_f16>(v, 0, rows_of_m, b.wide);
+        product(b.wide, x, y, rows, rows_of_m, cols);
+    }
+
+    /// A half's input and inject weights from `from`'s rows.
+    void read(const Read& r, float* from, int rows, bool normed, uint16_t* norms, float* low, uint16_t* low16, float* gates) const {
+        const int hyper = (int) c.spec.hyper();
+        if (!normed) main().launch<&pk::gr_norm_rs>(from, r.norm, kEps, b.rms, norms, true, rows, kHere, nullptr);
+        product(r.down, c.spec.rank, hyper, norms, low, rows);
+        main().launch<&pk::gr_silu>(low, low16, true, rows, kHere, nullptr);
+        product(r.up, hyper, c.spec.rank, low16, gates, rows);
+        main().launch<&pk::gr_mix_r>(from, b.rms, r.norm, gates, nullptr, nullptr, rows, kHere, b.mixed, nullptr);
+        if (r.inject_whole.w != nullptr) product(r.inject_whole, norms, b.inject, rows);
+    }
+    void read(const Read& r, bool normed) const { read(r, streams(), at.rows, normed, b.normed, b.low, b.low16, b.gates); }
+    /// The half's update into the streams, with the norm of the read after it where nothing comes between.
+    void write(const Read* next) const {
+        if (next == nullptr) return main().launch<&pk::gr_write>(streams(), b.update, b.inject, kStreams, at.rows);
+        main().launch<&pk::gr_write_norm_rs>(streams(), b.update, b.inject, kStreams, next->norm, kEps, b.rms, b.normed, true, at.rows, kHere, nullptr);
+    }
+
+    void delta_net(const DeltaNetWeights& w, int index) const {
+        const Spec& s = c.spec;
+        const int heads = s.delta_heads;
+        float* const state = c.state.delta + index * s.delta_floats();
+        product(w.qkv, b.mixed, b.qkv, at.rows);
+        product(w.z, b.mixed, b.z, at.rows);
+        product(w.alpha, b.mixed, b.alpha_beta, at.rows, 2 * heads);
+        product(w.beta, b.mixed, b.alpha_beta + heads, at.rows, 2 * heads);
+        main().launch<&bk::gdn_gates>(b.alpha_beta, w.dt, w.a, b.gate, b.beta, at.rows, kHere, heads);
+        main().launch<kDeltaConvolution>(state + s.delta_state(), b.qkv, w.conv, b.conv, at.rows, kHere, heads);
+        // (the convolution's input is the recurrence's scratch)
+        main().launch<&bk::gdn_recurrence>(state, b.conv, b.gate, b.beta, b.z, w.norm, kEps, b.qkv, b.value, b.value16, at.rows, kHere,
+                                           bk::GdnGate::Sigmoid, nullptr, nullptr, nullptr, heads);
+        product(w.out, b.value16, b.update, at.rows);
+    }
+
+    void keys_in(const float* k, const float* v, int64_t rows, int64_t pos, const KvCache& to) const {
+        main().launch<&pk::kv_append>(k, v, rows, pos, c.state.pages, attention_shapes(c.spec).page_size, to.k, to.v, to.k_codes, to.v_codes,
+                                      to.k_scales, to.v_scales, kHere, nullptr, nullptr);
+    }
+    void attention(const AttentionWeights& w, const KvCache& cache) const {
+        const Spec& s = c.spec;
+        const bk::QsaShapes a = attention_shapes(s);
+        const int64_t T = at.rows;
+        product(w.k, b.mixed, b.k, T);
+        product(w.v, b.mixed, b.v, T);
+        product(w.q, b.mixed, b.q_gate, T);
+        product(w.idx_k, b.mixed, b.idx_k, T);
+        product(w.idx_q, b.mixed, b.idx_q, T);
+        main().launch<&pk::rms_rows>(b.k, w.k_norm, T * kKvHeads, kHeadDim, kHeadDim, kEps);
+        main().launch<&pk::rope>(b.k, T, kKvHeads, kHeadDim, s.kv_cols(), at.pos, c.rope);
+        keys_in(b.k, b.v, T, at.pos, cache);
+        main().launch<&pk::split_q>(b.q_gate, b.q, T);
+        main().launch<&pk::rms_rows>(b.q, w.q_norm, T * s.heads, kHeadDim, kHeadDim, kEps);
+        main().launch<&pk::rope>(b.q, T, s.heads, kHeadDim, s.q_cols(), at.pos, c.rope);
+        main().launch<&pk::rms_rows>(b.idx_q, w.idx_q_norm, T * kIdxHeads, kIdxDim, kIdxDim, kEps);
+        main().launch<&pk::rope>(b.idx_q, T, kIdxHeads, kIdxDim, (int64_t) kIdxHeads * kIdxDim, at.pos, c.rope);
+        const bk::QsaIndexerBuffers index{cache.tail, cache.dead, cache.pooled, cache.block_pos};
+        main().launch<&bk::native_qsa_indexer_append_batch>(b.idx_k, T, at.pos, 0, w.idx_k_norm, kEps, index, a, c.state.cells, c.rope);
+        select(cache, a);
+        const int32_t* const step = b.step + at.row * bk::kStepCount;
+        main().launch<&bk::qsa_prompt_attn_batch>(b.q, pools(c.state, cache), b.chosen, step, b.chosen_cells, a, b.attended, T);
+        main().launch<&pk::gate_attn>(b.attended, b.q_gate, b.gated, T);
+        product(w.out, b.gated, b.update, T);
+    }
+    /// The cells each row attends to. From two_pass::kMinBlocks blocks on their scores are bounded first, and only those near
+    /// the cut-off computed in full; the choice is the same.
+    void select(const KvCache& cache, const bk::QsaShapes& a) const {
+        const auto blocks = [&](int64_t row) { return (at.pos + row + 1) / a.idx_block; };   // completed at that row
+        const int64_t last = blocks(at.rows - 1);
+        const bool bounded = last + 1 >= bk::two_pass::kMinBlocks;
+        if (bounded) main().launch<&bk::qsa_two_pass_keys>(cache.pooled, last, kSelectRows, b.idx_blocks, b.attended, b.attended_bytes);
+        for (int64_t r = 0; r < at.rows; r += kSelectRows) {
+            const int64_t n = std::min<int64_t>(kSelectRows, at.rows - r), active = blocks(r + n - 1) + 1;
+            const int32_t* const step = b.step + (at.row + r) * bk::kStepCount;
+            const float* const q = b.idx_q + r * kIdxHeads * kIdxDim;
+            if (bounded && active >= bk::two_pass::kMinBlocks)
+                main().launch<&bk::qsa_block_scores_two_pass>(cache.pooled, cache.dead, q, step, n, kSelectRows, b.idx_blocks, a, b.scores, b.attended,
+                                                              b.attended_bytes, kHere, active);
+            else
+                main().launch<&bk::qsa_block_scores_tc>(cache.pooled, cache.dead, q, step, n, b.idx_blocks, a, b.scores, kHere, active);
+            main().launch<&bk::qsa_block_topk>(b.scores, step, n, b.idx_blocks, b.chosen_cells, a, b.chosen + r * b.chosen_cells, kHere, active);
+        }
+    }
+
+    void shared_expert(const FfnWeights& w) const {
+        product(w.gate, b.mixed, b.shared_gate, at.rows);
+        product(w.up, b.mixed, b.shared_up, at.rows);
+        main().launch<&pk::swiglu_pair>(b.shared_gate, b.shared_up, b.shared_hidden, at.rows);
+        product(w.down, b.shared_hidden, b.shared, at.rows);
+        product(w.shared_gate, b.mixed, b.shared_weight, at.rows);
+    }
+};
+
+}  // namespace
+
+std::string read_refusal(const Spec& s, const Weights& w) {
+    const auto wide = [](const Matrix& m) { return m.type == kTypeF16 || bk::exl3n::is_type(m.type); };
+    const std::string form = " is of a format this engine's prompt chunks do not take";
+    if (s.heads != 24) return "prompt chunks take attentions of 24 heads";
+    for (const bk::cpu::NativeFmt& f : s.expert_fmt)
+        if (!f.exl3) return "an expert" + form;
+    if (w.ngram.key.type != kTypeF16 || w.ngram.value.type != kTypeF16) return "the n-gram projection" + form;
+    for (const LayerWeights& l : w.layers) {
+        const DeltaNetWeights& d = l.delta;
+        const AttentionWeights& a = l.attn;
+        const FfnWeights& f = l.ffn;
+        for (const Matrix* m : l.layer.mixer == Mixer::DeltaNet ? std::vector{&d.qkv, &d.z, &d.out, &d.alpha, &d.beta}
+                                                               : std::vector{&a.q, &a.k, &a.v, &a.out, &a.idx_q, &a.idx_k})
+            if (!wide(*m)) return "a mixer's matrix" + form;
+        for (const Matrix* m : {&f.router, &f.shared_gate, &f.gate, &f.up, &f.down})
+            if (!wide(*m)) return "a feed-forward matrix" + form;
+        if (l.mixer_read.inject_whole.type != kTypeF16 || l.ffn_read.inject_whole.type != kTypeF16) return "an inject matrix" + form;
+    }
+    return {};
+}
+
+ReadInputs read_inputs(const Spec& s, const int32_t* tokens, int64_t rows, int32_t next, int64_t pos) {
+    const bk::QsaShapes a = attention_shapes(s);
+    ReadInputs in{{tokens, tokens + rows}, std::vector<int32_t>((size_t) (rows * bk::kStepCount))};
+    in.tokens.push_back(next);
+    for (int64_t r = 0; r < rows; ++r) bk::qsa_step_fill(in.step.data() + r * bk::kStepCount, pos + r, a);
+    return in;
+}
+
+Program embed_program(const Card& c, const ReadBuffers& b, const ChunkAt& at) {
+    Program p;
+    const EmbeddingWeights& e = c.w.embedding;
+    on(p, kMain).wait(kRowsOut0 + at.half);   // the buffer's last rows are out
+    on(p, kMain).launch<&bk::iq_embed_rows>(e.type, e.rows, e.row_bytes, b.tokens + at.row, at.rows, c.spec.width, b.update, kHere, e.first, e.n_first);
+    on(p, kMain).launch<&pk::gr_broadcast>(b.update, b.streams[at.half], at.rows);
+    return p;
+}
+
+Program ngram_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int first, int rows, const float* from) {
+    Program p;
+    const Reading r{c, b, at, p};
+    const Spec& s = c.spec;
+    float* const values = b.update + (int64_t) first * s.width;
+    r.main().copy(values, from, (size_t) rows * s.width * 4, Way::HostToCard);
+    const auto most = (int) std::max<uint64_t>(1, (b.region_bytes - 4096) / ngram_row_bytes(s));
+    for (int i = 0; i < rows; i += most) {
+        const int n = std::min(most, rows - i);
+        next::Cursor work{(uint64_t) b.region};
+        float *const key = next::take<float>(work, n * s.hyper()), *const query = next::take<float>(work, n * s.hyper());
+        float *const gated = next::take<float>(work, n * s.hyper()), *const value = next::take<float>(work, (int64_t) n * s.width);
+        float* const gate = next::take<float>(work, (int64_t) n * kStreams);
+        uint16_t* const half = next::take<uint16_t>(work, (int64_t) n * s.width);
+        r.main().launch<&pk::to_f16>(values + (int64_t) i * s.width, half, (int64_t) n * s.width);
+        r.product(c.w.ngram.key, half, key, n);
+        r.product(c.w.ngram.value, half, value, n);
+        r.main().launch<&bk::native_ple_postops_batch>(key, r.streams() + (first + i) * s.hyper(), value, c.state.ngram, ngram_weights(c.w.ngram), query,
+                                                       gated, gate, n);
+    }
+    return p;
+}
+
+Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& io, const ChunkAt& at, int layer, bool normed) {
+    Program p;
+    const Reading r{c, b, at, p};
+    const LayerWeights& w = c.w.layers[(size_t) layer];
+    r.read(w.mixer_read, normed);
+    if (w.layer.mixer == Mixer::DeltaNet) r.delta_net(w.delta, w.layer.state);
+    else r.attention(w.attn, c.state.kv[(size_t) w.layer.state]);
+    r.write(&w.ffn_read);
+    r.read(w.ffn_read, true);
+    const int64_t pairs = (int64_t) at.rows * c.spec.used;
+    r.product(w.ffn.router, b.mixed, b.route, at.rows);
+    r.main().launch<&pk::route>(b.route, b.ids, b.share, at.rows, c.spec.experts);
+    r.main().launch<&pk::copy_i32>(io.ids, b.ids, pairs);
+    r.main().signal(kRouted);
+    r.shared_expert(w.ffn);   // (while the host sorts the rows)
+    return p;
+}
+
+Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows) {
+    Program p;
+    on(p, kMain).launch<&pk::copy_i32>(b.pair_at, io.pair_at, (int64_t) rows * s.used);
+    on(p, kMain).launch<&pk::copy_i32>(b.row_of, io.row_of, (int64_t) rows * s.used);
+    return p;
+}
+
+Program batch_program(const Card& c, const ReadBuffers& b, int layer, const std::vector<ExpertRows>& list, const ExpertBatch& batch,
+                      const std::vector<uint64_t>& blobs) {
+    Program p;
+    const ChunkAt all{batch.pairs, 0, 0, 0};
+    const Reading r{c, b, all, p};
+    const Spec& s = c.spec;
+    const bk::cpu::NativeFmt& f = s.expert_fmt[(size_t) layer];
+    bk::exl3n::ExpertParts parts;
+    std::copy_n(f.x3_suh, 3, parts.suh), std::copy_n(f.x3_svh, 3, parts.svh), std::copy_n(f.x3_tr, 3, parts.tr);
+    r.main().launch<&pk::gather_rows16>(b.mixed, b.row_of + batch.first_pair, b.inputs, batch.pairs, s.width);
+    for (size_t i = batch.first; i < batch.last; ++i) {
+        const ExpertRows& e = list[i];
+        const int64_t from = e.first - batch.first_pair;
+        float* const ups = b.ups + from * 2 * s.ff;
+        uint16_t* const hidden = b.hidden + from * s.ff;
+        r.main().launch<&bk::exl3n::dequant_expert>(f.gu_type, parts, reinterpret_cast<const void*>(blobs[i - batch.first]), s.width, s.ff, b.expert_up,
+                                                   b.expert_down);
+        r.product(b.expert_up, b.inputs + from * s.width, ups, e.count, 2 * s.ff, s.width);
+        r.main().launch<&pk::swiglu_interleaved>(ups, hidden, e.count);
+        r.product(b.expert_down, hidden, b.pairs + (int64_t) e.first * s.width, e.count, s.width, s.ff);
+    }
+    return p;
+}
+
+bool norms_next(const Spec& s, int layer) { return layer + 1 < (int) s.layers.size() && !s.layers[(size_t) layer + 1].ngram; }
+
+Program update_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int layer, bool norm_next) {
+    Program p;
+    const Reading r{c, b, at, p};
+    r.main().launch<&pk::moe_combine>(b.pairs, b.pair_at, b.share, b.shared, b.shared_weight, b.update, at.rows);
+    r.write(norm_next ? &c.w.layers[(size_t) layer + 1].mixer_read : nullptr);
+    return p;
+}
+
+Program rows_in_program(const Spec& s, const ReadBuffers& b, const ChunkAt& at, const float* from) {
+    Program p;
+    on(p, kRowsIn).wait(kRowsOut0 + at.half);   // the buffer's last rows are out
+    on(p, kRowsIn).copy(b.streams[at.half], from, (size_t) (at.rows * s.hyper()) * 4, Way::HostToCard);
+    on(p, kRowsIn).signal(kRowsIn0 + at.half);
+    on(p, kMain).wait(kRowsIn0 + at.half);
+    return p;
+}
+
+Program rows_out_program(const Spec& s, const ReadBuffers& b, const ChunkAt& at, float* to) {
+    Program p;
+    on(p, kMain).signal(kComputed0 + at.half);
+    on(p, kRowsOut).wait(kComputed0 + at.half);
+    on(p, kRowsOut).copy(to, b.streams[at.half], (size_t) (at.rows * s.hyper()) * 4, Way::CardToHost);
+    on(p, kRowsOut).signal(kRowsOut0 + at.half);
+    return p;
+}
+
+Program draft_rows_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int first, int rows) {
+    Program p;
+    const Spec& s = c.spec;
+    const DraftWeights& w = c.w.draft;
+    const EmbeddingWeights& e = c.w.embedding;
+    const Reading r{c, b, at, p};
+    const int64_t E = s.width, H = s.hyper();
+    const auto lay = [&](next::Cursor& work, int64_t n) {
+        struct {
+            float *side, *across, *low, *gates, *k, *v;
+            uint16_t *half, *norms, *low16;
+        } o;
+        o.side = next::take<float>(work, n * E), o.across = next::take<float>(work, n * H), o.low = next::take<float>(work, n * s.rank);
+        o.gates = next::take<float>(work, n * H), o.k = next::take<float>(work, n * s.kv_cols()), o.v = next::take<float>(work, n * s.kv_cols());
+        o.half = next::take<uint16_t>(work, n * E), o.norms = next::take<uint16_t>(work, n * H), o.low16 = next::take<uint16_t>(work, n * s.rank);
+        return o;
+    };
+    const uint64_t one = next::measure([&](next::Cursor& work) { (void) lay(work, 64); });
+    const int most = (int) (b.region_bytes / one) * 64;
+    for (int i = first; i < first + rows; i += most) {
+        const int n = std::min(most, first + rows - i);
+        next::Cursor work{(uint64_t) b.region};
+        const auto o = lay(work, n);
+        float *const streams = r.streams() + i * H, *const embedded = b.update;
+        r.main().launch<&bk::iq_embed_rows>(e.type, e.rows, e.row_bytes, b.tokens + at.row + i + 1, n, s.width, embedded, kHere, e.first, e.n_first);
+        r.main().launch<&pk::rms_rows>(embedded, w.embedding_norm, n, E, E, kEps);
+        r.main().launch<&pk::to_f16>(embedded, o.half, n * E);
+        r.product(w.from_embedding, o.half, o.side, n);
+        r.main().launch<&pk::rms_rows>(streams, w.streams_norm, n, H, H, kEps);
+        r.main().launch<&pk::to_f16>(streams, o.norms, n * H);
+        r.product(w.from_streams, o.norms, o.across, (int64_t) n * kStreams);
+        r.main().launch<&bk::add_streams_broadcast>(o.across, o.side, streams, E, kStreams, n);
+        r.read(w.layer.mixer_read, streams, n, false, o.norms, o.low, o.low16, o.gates);
+        r.product(w.layer.attn.k, b.mixed, o.k, n);
+        r.product(w.layer.attn.v, b.mixed, o.v, n);
+        r.main().launch<&pk::rms_rows>(o.k, w.layer.attn.k_norm, (int64_t) n * kKvHeads, kHeadDim, kHeadDim, kEps);
+        r.main().launch<&pk::rope>(o.k, n, kKvHeads, kHeadDim, s.kv_cols(), at.pos + i, c.rope);
+        r.keys_in(o.k, o.v, n, at.pos + i, c.state.draft_kv);
+    }
+    return p;
+}
+
+}  // namespace basalt::qwen4exp

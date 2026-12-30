@@ -24,6 +24,10 @@ std::vector<next::Option> own_options() {
     return {
         {"--kv", &O::kv, "fp16|int8", "how the attention rows are kept (default fp16)"},
         {"--mtp-window", &O::mtp_window, "N", "the positions before its own a draft attends to (default 32768, 0 = all)", 0, 1ull << 40},
+        {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk (default -1: chosen; 0: prompts read in windows)", -1, 32768},
+        {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
+                                                                "experts are read once a group (default 32768, 0 = a chunk at a time)"},
+        {"--short-read", &O::short_read, "N", "read up to N rows in windows (default 64)"},
         {"--read-ahead", &O::read_ahead, "off|gpu", "with --direct-cache-gib: while the CPU computes a layer's experts, a guess made on the\n"
                                                     "GPU at those a later layer wants is read into that cache (default off)"},
     };
@@ -46,6 +50,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     set.ram_budget = f.resident_budget, set.ram_fits = f.resident_fits;
     set.reserve = (uint64_t) std::max<int64_t>(f.reserve_mib, 0) * next::kMiB;
     set.read_ahead = f.read_ahead;
+    set.read_rows = (int) f.prefill_chunk, set.read_group = f.prefill_layer_major, set.short_read = f.short_read;
     return set;
 }
 

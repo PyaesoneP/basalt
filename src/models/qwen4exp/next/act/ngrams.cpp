@@ -28,4 +28,9 @@ void Ngrams::finish(float* to) {
     if (!table_.gather_batch(rows_.data(), rows_.size() / (size_t) kNgramHeads, to, err)) throw next::Failure("the n-gram table: " + err);
 }
 
+void Ngrams::gather(const std::vector<int32_t>& tokens, const Past& past, float* to) {
+    std::string err;
+    if (!table_.gather_rows(ngram_rows_of(tokens, past, consts_).data(), tokens.size(), to, err)) throw next::Failure("the n-gram table: " + err);
+}
+
 }  // namespace basalt::qwen4exp

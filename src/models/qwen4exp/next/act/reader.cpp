@@ -1,0 +1,226 @@
+// src/models/qwen4exp/next/act/reader.cpp - see reader.hpp.
+#include "models/qwen4exp/next/act/reader.hpp"
+
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
+#include "models/qwen4exp/next/calc/state.hpp"
+#include "models/qwen4exp/next/data/streams.hpp"
+#include "next/calc/memory.hpp"
+#include "next/calc/program.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <numeric>
+
+namespace basalt::qwen4exp {
+using next::Failure;
+
+namespace {
+constexpr int kTogether = 16;   // experts whose launches go out at once
+
+std::vector<uint64_t> blob_bytes(const Spec& s) {
+    std::vector<uint64_t> bytes;
+    for (const bk::cpu::NativeFmt& f : s.expert_fmt) bytes.push_back(f.bytes);
+    return bytes;
+}
+}  // namespace
+
+/// A group on its way through the layers.
+struct Reader::Pass {
+    const Card& c;
+    const Job& job;
+    const next::Stops& stops;
+    const next::ReadGroup& g;
+    const next::ReadGroup* after;   ///< the next one, or null
+    bool whole;                     ///< the layers' experts are fed ahead of their routing
+    float* waiting;                 ///< the chunks' streams between two layers (null: one chunk, on the card)
+    std::vector<int> first_slice;   ///< [chunk] of the n-gram rows
+    int64_t offset() const { return g.pos - job.pos; }
+    ChunkAt at(size_t i) const { return {g.chunks[i].rows, g.pos + g.chunks[i].row, g.chunks[i].row, waiting != nullptr ? (int) (i & 1) : 0}; }
+};
+
+Reader::Reader(next::Device& card, Experts& experts, Ngrams& ngrams, const Model& model)
+    : card_(card), experts_(experts), model_(model), s_(model.spec()),
+      stream_(card, experts.copier(), blob_bytes(s_), {kFill, kMain, kExpertsIn0, kExpertsUsed0, kExpertsUsed0 - kExpertsIn0}),
+      waiting_(experts.source()), slices_(card, ngrams, s_.width, kNgramsIn0) {
+    std::string err;
+    if (!bk::row_blas_open(blas_, err)) throw Failure(err);
+    mapped_ = next::Region::on_host(next::measure([&](next::Cursor& m) { (void) lay_read_exchange(s_, kMostReadRows, m); }), next::Host::Mapped,
+                                    "cannot page-lock what a prompt's chunks exchange with the host");
+    next::Cursor m{mapped_.at()};
+    io_ = lay_read_exchange(s_, kMostReadRows, m);
+}
+
+Reader::~Reader() { bk::row_blas_close(blas_); }
+
+void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const next::ReadWatch& watch) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const next::BlobCopier::Totals before = experts_.copier().totals();
+    const auto cuts = std::count_if(stops.at.begin(), stops.at.end(), [&](int64_t at) { return at > job.pos && at < job.pos + job.rows; });
+    const ReadSizes sizes = this->sizes(job.rows, (int) cuts);
+    const std::vector<next::ReadGroup> groups = next::plan_read(job.pos, job.rows, stops.at, sizes.rows, sizes.chunks, sizes.group);
+    const bool several = std::any_of(groups.begin(), groups.end(), [](const next::ReadGroup& g) { return g.chunks.size() > 1; });
+    for (size_t i = 0; i < stops.at.size(); ++i) *past_in(s_, stops.to[i]) = past_after(job.past, job.tokens, stops.at[i] - job.pos);
+    std::exception_ptr failed;
+    try {
+        float* const waiting = several ? static_cast<float*>(waiting_.open((uint64_t) (sizes.group * s_.hyper()) * 4)) : nullptr;
+        experts_.begin_window();
+        next::Cursor lent{experts_.tiers().lend_bytes(sizes.bytes())};
+        stream_.open(lent.at, sizes.ring);
+        lent.at += sizes.ring;
+        b_ = lay_read(s_, model_.settings(), sizes.rows, sizes.group, sizes.chunks > 1, lent);
+        bk::row_blas_work(blas_, b_.blas.work, b_.blas.work_bytes);
+        b_.blas = blas_;
+        entry_of_.assign(s_.layers.size() * (size_t) s_.experts, -1), layer_end_.assign(s_.layers.size(), 0);
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const next::ReadGroup& g = groups[i];
+            const bool whole = g.rows >= kWholeLayers;
+            if (i == 0 && whole) feed_whole();
+            if (!whole) std::fill(entry_of_.begin(), entry_of_.end(), -1);
+            run_group({c, job, stops, g, i + 1 < groups.size() ? &groups[i + 1] : nullptr, whole, waiting, {}});
+            if (watch.progress) watch.progress(g.pos + g.rows - job.pos);
+            if (i + 1 < groups.size() && watch.stop && watch.stop()) throw Failure("qwen4exp: the read was stopped");
+        }
+    } catch (...) {
+        failed = std::current_exception();
+    }
+    try {   // the slots go back on every way out
+        close();
+    } catch (...) {
+        if (!failed) failed = std::current_exception();
+    }
+    if (failed) std::rethrow_exception(failed);
+    const next::BlobCopier::Totals now = experts_.copier().totals();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info("basalt qwen4exp", "prompt: %lld rows in %.2f s (%.0f rows/s), %d a chunk, %d chunks a group; %.1f GiB of experts into the card, "
+                      "%.2f s of that waiting on the drive", (long long) job.rows, s, (double) job.rows / std::max(s, 1e-9), sizes.rows, sizes.chunks,
+                      (double) (now.bytes - before.bytes) / (double) next::kGiB, now.wait_s - before.wait_s);
+}
+
+void Reader::close() {
+    stream_.close();
+    slices_.close();
+    card_.finish_all();
+    waiting_.close();
+    experts_.tiers().take_back();
+}
+
+// ---- the experts' way into the card
+
+/// The experts of a layer that neither a slot nor the ring holds, behind `blobs`; the entry after them.
+int64_t Reader::feed(int layer, const std::vector<int>& experts, std::vector<next::Blob>& blobs) {
+    const int32_t* const slots = experts_.slots_of(layer);
+    for (const int e : experts) {
+        int64_t& entry = entry_of_[(size_t) layer * (size_t) s_.experts + (size_t) e];
+        if (slots[e] >= 0 || entry >= 0) continue;
+        entry = stream_.fed() + (int64_t) blobs.size();
+        blobs.push_back({layer, e});
+    }
+    return layer_end_[(size_t) layer] = stream_.fed() + (int64_t) blobs.size();
+}
+
+void Reader::feed_whole() {
+    std::fill(entry_of_.begin(), entry_of_.end(), -1);
+    std::vector<int> all((size_t) s_.experts);
+    std::iota(all.begin(), all.end(), 0);
+    std::vector<next::Blob> blobs;
+    for (int l = 0; l < (int) s_.layers.size(); ++l) (void) feed(l, all, blobs);
+    stream_.feed(blobs);
+}
+
+// ---- a group
+
+void Reader::run_group(const Pass& group) {
+    Pass g = group;
+    const int32_t* const tokens = g.job.tokens + g.offset();
+    const bool more = g.offset() + g.g.rows < g.job.rows;
+    const ReadInputs in = read_inputs(s_, tokens, g.g.rows, more ? tokens[g.g.rows] : 0, g.g.pos);
+    card_.upload(b_.tokens, in.tokens.data(), in.tokens.size() * 4);
+    card_.upload(b_.step, in.step.data(), in.step.size() * 4);
+    std::vector<NgramSlice> slices;
+    for (const next::Chunk& ch : g.g.chunks) {
+        g.first_slice.push_back((int) slices.size());
+        for (int r = 0; r < ch.rows; r += NgramSlices::kSliceRows) slices.push_back({ch.row + r, std::min(NgramSlices::kSliceRows, ch.rows - r)});
+    }
+    g.first_slice.push_back((int) slices.size());
+    slices_.open({tokens, tokens + g.g.rows}, past_after(g.job.past, g.job.tokens, g.offset()), std::move(slices));
+    normed_ = false;
+    for (int l = 0; l < (int) s_.layers.size(); ++l) {
+        core::progress_beat();
+        core::progress_tick();
+        for (size_t i = 0; i < g.g.chunks.size(); ++i) run_layer(g, l, i);
+    }
+    card_.finish(kMain);
+}
+
+void Reader::run_layer(const Pass& g, int layer, size_t chunk) {
+    const ChunkAt at = g.at(chunk);
+    float* const waits = g.waiting != nullptr ? g.waiting + at.row * s_.hyper() : nullptr;
+    const bool last_layer = layer + 1 == (int) s_.layers.size();
+    if (layer == 0) card_.run(embed_program(g.c, b_, at));
+    else if (waits != nullptr) card_.run(rows_in_program(s_, b_, at, waits));
+    if (s_.layers[(size_t) layer].ngram)
+        for (int i = g.first_slice[chunk], first = 0; i < g.first_slice[chunk + 1]; ++i) {
+            const int rows = std::min(NgramSlices::kSliceRows, at.rows - first);
+            next::Program p = ngram_program(g.c, b_, at, first, rows, slices_.take(i));
+            next::on(p, kMain).signal(slices_.event_of(i));
+            card_.run(p);
+            slices_.copied(i);
+            first += rows;
+        }
+    card_.run(mixer_program(g.c, b_, io_, at, layer, normed_));
+    run_experts(g, layer, at, chunk + 1 == g.g.chunks.size());
+    normed_ = waits == nullptr && norms_next(s_, layer);
+    card_.run(update_program(g.c, b_, at, layer, normed_));
+    if (const int stop = g.g.chunks[chunk].stop; stop >= 0) card_.run(state_program(s_, g.c.state, g.stops.to[(size_t) stop], true, layer));
+    if (last_layer && g.job.last != nullptr) run_drafter(g, at);
+    else if (!last_layer && waits != nullptr) card_.run(rows_out_program(s_, b_, at, waits));
+    if (last_layer && chunk + 1 == g.g.chunks.size() && g.after != nullptr && g.after->rows >= kWholeLayers) feed_whole();
+}
+
+void Reader::run_experts(const Pass& g, int layer, const ChunkAt& at, bool last) {
+    card_.reach(kRouted);
+    const std::vector<ExpertRows> list = rows_by_expert(io_.ids, at.rows, s_.used, s_.experts, io_.pair_at, io_.row_of);
+    if (list.empty()) throw Failure("qwen4exp: a chunk's routing names no expert");
+    card_.run(order_program(s_, b_, io_, at.rows));
+    if (!g.whole) {
+        std::vector<int> routed;
+        for (const ExpertRows& e : list) routed.push_back(e.expert);
+        std::vector<next::Blob> blobs;
+        (void) feed(layer, routed, blobs);
+        stream_.feed(blobs);
+    }
+    const int64_t end = layer_end_[(size_t) layer];
+    const bool in_order = last && (g.whole || g.g.chunks.size() == 1);   // each batch's entries come after the last one's
+    const next::VramTier& tier = experts_.tiers().tier();
+    const int32_t* const slots = experts_.slots_of(layer);
+    for (const ExpertBatch& batch : expert_batches(list, b_.batch_pairs, kTogether)) {
+        std::vector<uint64_t> blobs;
+        int64_t upto = 0;
+        for (size_t i = batch.first; i < batch.last; ++i) {
+            const int e = list[i].expert;
+            const int64_t entry = entry_of_[(size_t) layer * (size_t) s_.experts + (size_t) e];
+            blobs.push_back(entry >= 0 ? stream_.address(entry) : (uint64_t) experts_.tiers().base() + tier.at[(size_t) slots[e]]);
+            upto = std::max(upto, entry + 1);
+        }
+        stream_.take(upto);
+        card_.run(batch_program(g.c, b_, layer, list, batch, blobs));
+        if (in_order && upto > 0) stream_.release(upto);
+    }
+    if (last) stream_.release(end);   // (and those no row asked for)
+}
+
+/// The rows a draft can attend to go into the drafter's cache, but the read's last: its next token is not known here.
+void Reader::run_drafter(const Pass& g, const ChunkAt& at) {
+    const int64_t end = g.job.pos + g.job.rows;
+    int rows = at.rows;
+    if (at.pos + at.rows == end) {
+        next::Program p;
+        next::on(p, kMain).copy(g.job.last, b_.streams[at.half] + (int64_t) --rows * s_.hyper(), (size_t) s_.hyper() * 4);
+        card_.run(p);
+    }
+    const int first = (int) std::clamp<int64_t>(g.job.drafted_from - at.pos, 0, rows);
+    if (first < rows) card_.run(draft_rows_program(g.c, b_, at, first, rows - first));
+}
+
+}  // namespace basalt::qwen4exp

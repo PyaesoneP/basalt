@@ -1,0 +1,27 @@
+// src/models/qwen4exp/next/calc/read_sizes.hpp - how a prompt is cut for the memory the VRAM tier can lend.
+#pragma once
+
+#include "models/qwen4exp/next/data/settings.hpp"
+#include "models/qwen4exp/next/data/spec.hpp"
+
+namespace basalt::qwen4exp {
+
+struct ReadSizes {
+    int rows = 0;                ///< a chunk's (0: the prompt is read in windows)
+    int chunks = 1;              ///< a group's at most
+    int64_t group = 0;           ///< a group's rows at most
+    uint64_t ring = 0;           ///< bytes for the experts on their way through the card
+    uint64_t buffers = 0;        ///< and for a chunk's buffers
+    uint64_t bytes() const { return ring + buffers; }
+};
+
+/// A chunk's rows at most.
+constexpr int kMostReadRows = 32768;
+/// From here on a group reads its layers' experts whole and ahead of their routing: nearly all of them are routed.
+constexpr int64_t kWholeLayers = 2048;
+
+/// `n` rows, a chunk ending at `cuts` places inside them, with a tier of `tier` bytes to borrow from: in one chunk where it
+/// fits, for an expert is widened once for each chunk; else in groups of chunks that each find a layer's experts in the ring.
+ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, int cuts, uint64_t tier);
+
+}  // namespace basalt::qwen4exp

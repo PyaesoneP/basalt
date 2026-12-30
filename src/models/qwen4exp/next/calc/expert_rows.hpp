@@ -1,0 +1,25 @@
+// src/models/qwen4exp/next/calc/expert_rows.hpp - a chunk's (row, expert) pairs by expert.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace basalt::qwen4exp {
+
+/// An expert's pairs among those of a chunk, the experts in the order of their ids.
+struct ExpertRows {
+    int expert = 0, first = 0, count = 0;
+};
+/// Experts [first, last) of such a list that run together, with `pairs` pairs from `first_pair` on.
+struct ExpertBatch {
+    size_t first = 0, last = 0;
+    int first_pair = 0, pairs = 0;
+};
+
+/// The experts that `ids` [rows][used] names. pair_at [rows][used]: the place of each pair; row_of [rows * used]: the row of
+/// the pair in each place. Empty when an id is not an expert's.
+std::vector<ExpertRows> rows_by_expert(const int32_t* ids, int rows, int used, int experts, int32_t* pair_at, int32_t* row_of);
+/// The list in batches of at most `pairs` pairs (no expert has more) and `experts` experts.
+std::vector<ExpertBatch> expert_batches(const std::vector<ExpertRows>& list, int pairs, int experts);
+
+}  // namespace basalt::qwen4exp

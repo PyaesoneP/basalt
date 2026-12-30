@@ -10,8 +10,8 @@ namespace basalt::qwen4exp {
 
 /// The bytes of a saved state; the two tokens before its position are the last ones.
 size_t state_bytes(const Spec& s);
-/// The state copied into `host` (save) or back from it, but for those tokens.
-next::Program state_program(const Spec& s, const State& st, uint8_t* host, bool save);
+/// The state copied into `host` (save) or back from it, but for those tokens; `layer`: only what that layer leaves (-1: all).
+next::Program state_program(const Spec& s, const State& st, uint8_t* host, bool save, int layer = -1);
 
 /// Where a saved state has them.
 inline Past* past_in(const Spec& s, uint8_t* host) { return reinterpret_cast<Past*>(host + state_bytes(s) - sizeof(Past)); }

@@ -128,7 +128,7 @@ void Draft::attention(const void* blocks) const {
     then(main()).launch<&bk::qsa_dec_q_post>(q, rows, a, c.rope);
     then(main()).launch<&bk::window_ids>(const_cast<int32_t*>(step()), rows, (int) s.chosen_cells, d.cells, s.chosen_cells);
     join();
-    start(main()).launch<&bk::qsa_dec_attn>(s.q, pools(k), d.cells, step(), s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
+    start(main()).launch<&bk::qsa_dec_attn>(s.q, pools(c.state, k), d.cells, step(), s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
                                             s.q_gate, s.gated, s.blocks, nullptr);
     product(then(main()), w.out, s.blocks, s.update);
 }

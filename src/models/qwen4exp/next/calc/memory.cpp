@@ -6,6 +6,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "next/calc/memory.hpp"
 
 #include <algorithm>
@@ -150,6 +151,67 @@ Exchange lay_exchange(const Spec& s, const Settings& set, Cursor& m) {
     x.inputs = take<float>(m, L * R * E), x.input_blocks = take<uint8_t>(m, L * blocks_of(R, E));
     x.picks = take<int32_t>(m, R), x.chances = take<float>(m, R);
     x.drafted = take<int32_t>(m, set.drafts), x.draft_chances = take<float>(m, set.drafts);
+    return x;
+}
+
+ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group, bool several, Cursor& c) {
+    constexpr int kBatchPairs = 16384;
+    const int64_t R = rows, E = s.width, V = s.value_cols(), P = R * s.used;
+    const bk::QsaShapes a = attention_shapes(s);
+    ReadBuffers o;
+    o.rows = rows;
+    o.tokens = take<int32_t>(c, group + 1), o.step = take<int32_t>(c, group * bk::kStepCount);
+    o.streams[0] = take<float>(c, R * s.hyper());
+    if (several) o.streams[1] = take<float>(c, R * s.hyper());
+    o.rms = take<float>(c, R * kStreams), o.mixed = take<uint16_t>(c, R * E), o.update = take<float>(c, R * E), o.inject = take<float>(c, R * kStreams);
+    o.wide_values = 32ll << 20, o.wide = take<uint16_t>(c, o.wide_values);
+    o.blas.work = take<uint8_t>(c, (int64_t) kProductWork), o.blas.work_bytes = kProductWork;
+
+    uint64_t end = c.at;
+    const Cursor start = c;
+    const auto step = [&](auto&& lay) {
+        Cursor at = start;
+        lay(at);
+        end = std::max(end, at.at);
+    };
+    step([&](Cursor& r) {
+        o.normed = take<uint16_t>(r, R * s.hyper());
+        o.low = take<float>(r, R * s.rank), o.low16 = take<uint16_t>(r, R * s.rank), o.gates = take<float>(r, R * s.hyper());
+    });
+    step([&](Cursor& r) {
+        o.qkv = take<float>(r, R * s.conv_cols()), o.z = take<float>(r, R * V), o.alpha_beta = take<float>(r, 2 * R * s.delta_heads);
+        o.gate = take<float>(r, R * s.delta_heads), o.beta = take<float>(r, R * s.delta_heads);
+        o.conv = take<float>(r, R * s.conv_cols()), o.value = take<float>(r, R * V), o.value16 = take<uint16_t>(r, R * V);
+    });
+    step([&](Cursor& r) {
+        o.q_gate = take<float>(r, 2 * R * s.q_cols()), o.q = take<float>(r, R * s.q_cols());
+        o.k = take<float>(r, R * s.kv_cols()), o.v = take<float>(r, R * s.kv_cols());
+        o.idx_k = take<float>(r, R * kIdxDim), o.idx_q = take<float>(r, R * kIdxHeads * kIdxDim);
+        o.idx_blocks = cache_cells(s, set) / a.idx_block + 2, o.chosen_cells = bk::qsa_selection_width(bk::kTopkMaxCells, a);
+        o.scores = take<float>(r, kSelectRows * o.idx_blocks), o.chosen = take<int32_t>(r, R * o.chosen_cells);
+        o.attended_bytes = std::max((uint64_t) (R * s.q_cols()) * 4, bk::two_pass::layout(kSelectRows, o.idx_blocks).total);
+        o.attended = reinterpret_cast<float*>(take<uint8_t>(r, (int64_t) o.attended_bytes));
+        o.gated = take<uint16_t>(r, R * s.q_cols());
+    });
+    step([&](Cursor& r) {
+        o.route = take<float>(r, R * s.experts), o.share = take<float>(r, P);
+        o.ids = take<int32_t>(r, P), o.pair_at = take<int32_t>(r, P), o.row_of = take<int32_t>(r, P);
+        o.shared_gate = take<float>(r, R * s.ff), o.shared_up = take<float>(r, R * s.ff), o.shared_hidden = take<uint16_t>(r, R * s.ff);
+        o.shared = take<float>(r, R * E), o.shared_weight = take<float>(r, R), o.pairs = take<float>(r, P * E);
+        const int64_t B = o.batch_pairs = (int) std::min(P, std::max<int64_t>(R, kBatchPairs));
+        o.inputs = take<uint16_t>(r, B * E), o.ups = take<float>(r, B * 2 * s.ff), o.hidden = take<uint16_t>(r, B * s.ff);
+        o.expert_up = take<uint16_t>(r, 2ll * s.ff * E), o.expert_down = take<uint16_t>(r, E * s.ff);
+    });
+    step([&](Cursor& r) { (void) take<uint8_t>(r, (int64_t) ngram_row_bytes(s) + 4096); });   // (a row at least)
+    o.region = reinterpret_cast<uint8_t*>(start.at), o.region_bytes = end - start.at;
+    c.at = end;
+    return o;
+}
+
+ReadExchange lay_read_exchange(const Spec& s, int rows, Cursor& m) {
+    const int64_t P = (int64_t) rows * s.used;
+    ReadExchange x;
+    x.ids = take<int32_t>(m, P), x.pair_at = take<int32_t>(m, P), x.row_of = take<int32_t>(m, P);
     return x;
 }
 

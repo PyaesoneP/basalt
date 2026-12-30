@@ -45,7 +45,8 @@ Experts::Experts(next::Device& card, const Spec& spec, const Settings& set, cons
     : card_(card), spec_(spec), set_(set), t_(tables), io_(io), save_to_(std::move(start.save_to)) {
     const int layers = (int) spec.layers.size();
     std::string err;
-    if (start.direct_cache > 0) src_.set_direct_cache(start.direct_cache);
+    // the rows of a long prompt borrow a segment of the application cache, which holds experts between prompts
+    if (start.direct_cache > 0) src_.set_direct_cache(start.direct_cache, (uint64_t) (std::min(set.read_group, set.context) * spec.hyper()) * 4);
     if (!src_.open(blobs, layers, spec.experts, err)) throw Failure(err);
     cpu_ = std::make_unique<next::CpuExperts>(src_, start.pool, set.rows);
     warm_ = std::make_unique<Warm>(cpu_->pool(), src_, spec, weights, set.rows);

@@ -18,6 +18,8 @@ public:
     void start(const std::vector<int32_t>& tokens, const Past& past);
     /// [token][width] what start() asked for.
     void finish(float* to);
+    /// [token][width] of many tokens at once, on any thread while nothing else is asked for.
+    void gather(const std::vector<int32_t>& tokens, const Past& past, float* to);
     /// The drive is kept awake from now on for a while.
     void stay_awake() { table_.rearm_keepalive(); }
 

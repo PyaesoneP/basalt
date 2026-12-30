@@ -11,6 +11,7 @@
 #include "models/qwen4exp/next/act/experts.hpp"
 #include "models/qwen4exp/next/act/model.hpp"
 #include "models/qwen4exp/next/act/ngrams.hpp"
+#include "models/qwen4exp/next/act/reader.hpp"
 #include "models/qwen4exp/next/calc/ahead.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
@@ -65,6 +66,7 @@ private:
     const int32_t* launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     void draft_step(int step);
     void save_state(int64_t pos, uint8_t* to);
+    void read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const next::Stops& stops, const next::ReadWatch& watch);
 
     std::unique_ptr<Model> model_;
     const Spec& s_;
@@ -82,6 +84,7 @@ private:
     next::CacheRoom caches_;
     std::unique_ptr<Experts> experts_;
     std::unique_ptr<Ahead> ahead_;    // --read-ahead gpu
+    std::unique_ptr<Reader> reader_;
 
     next::Conversation c_;
     Past past_ = kNoPast;             // the two tokens before c_.pos

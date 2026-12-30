@@ -1,6 +1,7 @@
 // src/models/qwen4exp/next/data/buffers.hpp - the card's working memory: every buffer's address, by who uses it.
 #pragma once
 
+#include "basalt/kernels/blas.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "models/qwen4exp/next/data/spec.hpp"
@@ -58,6 +59,57 @@ struct DraftScratch {
     int32_t *group_start = nullptr, *group_counts = nullptr, *group_dst = nullptr, *group_row = nullptr;
     int32_t* picked = nullptr;
     float* chance = nullptr;
+};
+
+/// The scratch of a prompt's chunk of up to `rows` rows; a buffer is [rows][...] unless it says otherwise. Those from
+/// `normed` on lie in one region that the steps of a layer have in turn, so none outlives its step.
+struct ReadBuffers {
+    int rows = 0;
+    int32_t *tokens = nullptr, *step = nullptr;                    ///< [group + 1], [group][bk::kStepCount]: a whole group's
+    float* streams[2] = {};                                        ///< [hyper]; the second for groups of several chunks
+    float* rms = nullptr;                                          ///< [kStreams]
+    uint16_t* mixed = nullptr;                                     ///< [width] a half's input, F16
+    float *update = nullptr, *inject = nullptr;                    ///< [width], [kStreams]
+    uint16_t* wide = nullptr;                                      ///< [wide_values] rows of a matrix as F16
+    int64_t wide_values = 0;
+    bk::RowBlas blas;
+    uint8_t* region = nullptr;
+    uint64_t region_bytes = 0;
+    // the streams' read
+    uint16_t* normed = nullptr;                                    ///< [hyper]
+    float* low = nullptr;                                          ///< [rank]
+    uint16_t* low16 = nullptr;                                     ///< [rank]
+    float* gates = nullptr;                                        ///< [hyper]
+    // a DeltaNet's
+    float *qkv = nullptr, *z = nullptr, *alpha_beta = nullptr;     ///< [conv_cols], [value_cols], [2 delta_heads]
+    float *gate = nullptr, *beta = nullptr;                        ///< [delta_heads]
+    float *conv = nullptr, *value = nullptr;                       ///< [conv_cols], [value_cols]
+    uint16_t* value16 = nullptr;                                   ///< [value_cols]
+    // an attention's
+    float *q_gate = nullptr, *q = nullptr, *k = nullptr, *v = nullptr;   ///< as in Scratch
+    float *idx_k = nullptr, *idx_q = nullptr;                      ///< [kIdxDim], [kIdxHeads][kIdxDim]
+    float* scores = nullptr;                                       ///< [kSelectRows][idx_blocks]
+    int64_t idx_blocks = 0, chosen_cells = 0;
+    int32_t* chosen = nullptr;                                     ///< [chosen_cells]
+    float* attended = nullptr;                                     ///< [q_cols], and before it is written the selection's scratch
+    uint64_t attended_bytes = 0;
+    uint16_t* gated = nullptr;                                     ///< [q_cols]
+    // the experts'
+    float *route = nullptr, *share = nullptr;                      ///< [experts], [used]
+    int32_t *ids = nullptr, *pair_at = nullptr, *row_of = nullptr; ///< [used]: the pair's place in the experts' order; a place's row
+    float *shared_gate = nullptr, *shared_up = nullptr;            ///< [ff]
+    uint16_t* shared_hidden = nullptr;                             ///< [ff]
+    float *shared = nullptr, *shared_weight = nullptr;             ///< [width], [1]
+    float* pairs = nullptr;                                        ///< [used][width]
+    int batch_pairs = 0;                                           ///< pairs whose rows the next four hold
+    uint16_t* inputs = nullptr;                                    ///< [batch_pairs][width]
+    float* ups = nullptr;                                          ///< [batch_pairs][2 ff] gate and up in turn
+    uint16_t* hidden = nullptr;                                    ///< [batch_pairs][ff]
+    uint16_t *expert_up = nullptr, *expert_down = nullptr;         ///< an expert's [2 ff][width] and [width][ff]
+};
+/// What a chunk's programs and the host hand each other, in mapped RAM: [rows][used] each.
+struct ReadExchange {
+    int32_t *ids = nullptr, *pair_at = nullptr, *row_of = nullptr;
 };
 
 /// An attention layer's cache. Positions lie in pages of bk::QsaShapes::page_size.

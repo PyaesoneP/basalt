@@ -73,7 +73,9 @@ Read read(const Placer& p, const Spec& s, const std::string& norm, const std::st
     return r;
 }
 Read read(const Placer& p, const Spec& s, const std::string& half, bool writes) {
-    return read(p, s, half + "norm.weight", half + "down.weight", half + "up.weight", writes ? half + "inject.weight" : "");
+    Read r = read(p, s, half + "norm.weight", half + "down.weight", half + "up.weight", writes ? half + "inject.weight" : "");
+    if (writes) r.inject_whole = p.matrix(half + "inject.weight", kStreams, s.hyper(), true);
+    return r;
 }
 
 DeltaNetWeights delta_net(const Placer& p, const Spec& s) {

@@ -103,11 +103,7 @@ void Window::ngram_join(const NgramWeights& w) const {
     a.key = s.ngram_key, a.value = s.ngram_value;
     a.history = c.state.ngram, a.hist_snap = c.records.ngram;
     a.scratch = s.ngram_work, a.T = rows;
-    bk::PleWeights by;
-    by.norm_key = w.norm_key, by.norm_query = w.norm_query, by.norm_conv = w.norm_conv;
-    if (w.conv_f16) by.conv1d_f16 = static_cast<const uint16_t*>(w.conv);
-    else by.conv1d_f32 = static_cast<const float*>(w.conv);
-    main().launch<&bk::native_ple_window>(a, by);
+    main().launch<&bk::native_ple_window>(a, ngram_weights(w));
 }
 
 void Window::mixer(int l) const {
@@ -182,7 +178,7 @@ void Window::attention(const AttentionWeights& w, int index) const {
     main().wait(kIndexed);
     overlapping().launch<&bk::qsa_block_scores>(k.pooled, k.dead, s.idx_q, s.step, rows, s.idx_blocks, a, s.scores, kHere, -1, true);
     overlapping().launch<&bk::qsa_block_topk>(s.scores, s.step, rows, s.idx_blocks, s.chosen_cells, a, s.chosen, kHere, -1);
-    overlapping().launch<&bk::qsa_dec_attn>(s.q, pools(k), s.chosen, s.step, s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
+    overlapping().launch<&bk::qsa_dec_attn>(s.q, pools(c.state, k), s.chosen, s.step, s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
                                             s.q_gate, s.gated, s.blocks, nullptr);
     product(overlapping(), w.out, s.blocks, s.update);
 }

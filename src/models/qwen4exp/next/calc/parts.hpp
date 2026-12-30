@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
@@ -13,6 +14,23 @@
 namespace basalt::qwen4exp {
 
 inline bk::W16 plain_format(const Matrix& m) { return m.type == kTypeF16 ? bk::W16::F16 : bk::W16::Bf16; }
+
+/// The n-gram rows' join as its kernels take it, its projections apart.
+inline bk::PleWeights ngram_weights(const NgramWeights& w) {
+    bk::PleWeights by;
+    by.norm_key = w.norm_key, by.norm_query = w.norm_query, by.norm_conv = w.norm_conv;
+    if (w.conv_f16) by.conv1d_f16 = static_cast<const uint16_t*>(w.conv);
+    else by.conv1d_f32 = static_cast<const float*>(w.conv);
+    return by;
+}
+
+/// A cache as the attention kernels take it.
+inline bk::QsaAttnPools pools(const State& st, const KvCache& k) {
+    bk::QsaAttnPools a;
+    a.k_pool = k.k, a.v_pool = k.v, a.k_q = k.k_codes, a.v_q = k.v_codes;
+    a.k_scale = k.k_scales, a.v_scale = k.v_scales, a.page_table = st.pages;
+    return a;
+}
 
 /// A program under construction over `rows` rows of the scratch: each function appends one part of it to `p`.
 struct Parts {
@@ -72,12 +90,6 @@ struct Parts {
         q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = at.pos, q.q_norm = w.q_norm;
         q.q_idx = s.idx_q, q.pos_i = at.pos_i, q.idx_q_norm = w.idx_q_norm, q.eps = kEps;
         return q;
-    }
-    bk::QsaAttnPools pools(const KvCache& k) const {
-        bk::QsaAttnPools a;
-        a.k_pool = k.k, a.v_pool = k.v, a.k_q = k.k_codes, a.v_q = k.v_codes;
-        a.k_scale = k.k_scales, a.v_scale = k.v_scales, a.page_table = c.state.pages;
-        return a;
     }
     void shared_expert(next::On to, const FfnWeights& w) const {
         bk::NativeSharedWeights by;

@@ -268,7 +268,7 @@ void state() {
     const Work w = lay_work(s, set, at);
     std::vector<uint8_t> host(state_bytes(s));
     const next::Program save = state_program(s, w.state, host.data(), true), load = state_program(s, w.state, host.data(), false);
-    check(save.size() == 2 + 3 * 12 && load.size() == save.size(), "every part of the state is copied");
+    check(save.size() == 36 + 1 + 3 * 12 && load.size() == save.size(), "every part of the state is copied");
     const uint8_t* end = host.data();
     bool mirrored = true;
     for (size_t i = 0; i < save.size(); ++i) {

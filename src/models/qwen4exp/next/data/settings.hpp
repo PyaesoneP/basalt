@@ -24,6 +24,9 @@ struct Flags {
     int64_t reserve_mib = 0;           ///< --vram-reserve-mib
     bool read_ahead = false;           ///< --read-ahead gpu
     uint64_t direct_cache = 0;         ///< --direct-cache-gib, in bytes
+    int64_t prefill_chunk = -1;        ///< --prefill-chunk
+    int64_t prefill_layer_major = 0;   ///< --prefill-layer-major
+    int64_t short_read = 0;            ///< --short-read
 };
 
 struct Settings {
@@ -38,6 +41,9 @@ struct Settings {
     bool ram_fits = false;       ///< it takes what fits instead
     uint64_t reserve = 0;        ///< left free on the card
     bool read_ahead = false;     ///< the experts later layers will likely want are read from the drive ahead of them
+    int read_rows = -1;          ///< a prompt chunk's (-1: chosen for each prompt, 0: prompts are read in windows)
+    int64_t read_group = 0;      ///< rows read together layer by layer at most
+    int64_t short_read = 0;      ///< up to so many rows are read in windows
     std::string refusal;         ///< why the pack does not run with these flags
 };
 

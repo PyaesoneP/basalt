@@ -25,6 +25,7 @@ inline bk::cpu::ExpertLayout experts(int layers = 48) {
     for (int i = 0; i < layers; ++i) {
         bk::cpu::NativeFmt f;
         f.bytes = i % 2 ? 2476800 : 1864704;
+        f.exl3 = true, f.gu_type = f.d_type = kX3;
         l.max_blob = std::max<uint64_t>(l.max_blob, f.bytes);
         l.fmt.push_back(f);
     }
@@ -78,6 +79,7 @@ inline Source whole() {
     for (int l = 0; l < 48; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         half(p + "hc_attn_"), half(p + "hc_ffn_");
+        s.tensor(p + "hc_attn_inject.weight", kTypeF16, 10240, 4), s.tensor(p + "hc_ffn_inject.weight", kTypeF16, 10240, 4);
         s.tensor(p + "ffn_gate_inp.weight", kTypeF16, 2560, 512), s.tensor(p + "ffn_gate_inp_shexp.weight", kTypeF16, 2560);
         s.tensor(p + "ffn_gate_shexp.weight", kX3, 2560, 640), s.tensor(p + "ffn_up_shexp.weight", kX3, 2560, 640);
         s.tensor(p + "ffn_down_shexp.weight", kX3, 640, 2560);

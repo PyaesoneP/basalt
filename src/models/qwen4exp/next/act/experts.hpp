@@ -28,6 +28,9 @@ public:
 
     next::ExpertTiers& tiers() { return *tiers_; }
     core::FileExpertSource& source() { return src_; }
+    next::BlobCopier& copier() { return *copier_; }
+    /// [expert] the slots of a layer's experts, -1 without one.
+    const int32_t* slots_of(int layer) const { return tiers_->tier().slot_of.data() + (int64_t) layer * spec_.experts; }
     int workers() const { return cpu_->pool().workers(); }
     /// The RAM copy's bytes: the budget given, else what fits.
     uint64_t ram_copy() const;
@@ -47,7 +50,6 @@ public:
     void save_profile(const char* why) const;
 
 private:
-    const int32_t* slots_of(int layer) const { return tiers_->tier().slot_of.data() + (int64_t) layer * spec_.experts; }
     uint64_t headroom() const;
     void await(int layer) const;
     void compute(int layer, int rows);

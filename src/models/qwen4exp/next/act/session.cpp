@@ -37,6 +37,7 @@ using next::Region;
 namespace {
 constexpr const char* kTag = "basalt qwen4exp";
 constexpr next::CacheSteps kCacheSteps{32768, 64, 16384};
+constexpr int64_t kReachSlack = 64;   // positions a reply's first drafts may reach before the prompt's end's own
 constexpr std::chrono::microseconds kCommitSoon{500};   // a commit launched before this has usually begun
 
 /// The recorded programs by key.
@@ -71,6 +72,8 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     const next::PoolStart pool = start.pool;
     experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, io_, model_->file().range("experts"), std::move(start), model_->weights());
     if (set_.read_ahead) open_ahead();
+    if (const std::string why = read_refusal(s_, model_->weights()); why.empty()) reader_ = std::make_unique<Reader>(card_, *experts_, ngrams_, *model_);
+    else basalt::log::warn(kTag, "prompts are read in windows: %s", why.c_str());
     fit(0, true);
     card_.finish_all();
     experts_->open_tier(caches_.share_with(experts_->tiers(), beside_tier(set_, experts_->ram_copy())));
@@ -259,6 +262,7 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
     if (!pictures.empty()) throw Failure("qwen4exp: this engine was started without --vision", true);
     fit(pos + std::max(n, total), true);
     draws_.clear();
+    if (reader_ && n > set_.short_read && reader_->sizes(n).rows > 0) return read_layers(tokens, n, pos, total, stops, watch);
     for (const next::ReadGroup& g : next::plan_read(pos, n, stops.at, set_.rows, 1)) {
         const int64_t first = g.pos - pos, read = first + g.rows;
         forward({tokens + first, tokens + read}, g.pos, false);
@@ -267,6 +271,19 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
         if (watch.progress) watch.progress(read);
     }
     if (!stops.at.empty()) card_.finish(kMain);   // the saved states have landed
+}
+
+void Session::read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const next::Stops& stops, const next::ReadWatch& watch) {
+    settle_at(pos);
+    finish_commit();
+    catch_up(tokens[0]);
+    c_.known = false;
+    Reader::Job job{tokens, n, pos, pos + std::max(n, total) - set_.draft_reach - kReachSlack, past_, set_.drafts > 0 ? work_.window.streams : nullptr};
+    reader_->read(card(), job, stops, watch);
+    past_ = past_after(past_, tokens, n);
+    if (set_.drafts > 0) behind_ = {pos + n - 1, {}, 1};
+    last_.clear();
+    c_ = {pos + n, 0, true};
 }
 
 // ---- the drafter

@@ -1,0 +1,180 @@
+// tests/models/qwen4exp/next/read_test.cpp - how the Qwen4 family reads a prompt in chunks: the sizes it is cut into, a
+// chunk's rows sorted by expert, its buffers, and the order of its programs.
+#include "models/qwen4exp/next/calc/expert_rows.hpp"
+#include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/read.hpp"
+#include "models/qwen4exp/next/calc/read_sizes.hpp"
+#include "models/qwen4exp/next/calc/settings.hpp"
+#include "models/qwen4exp/next/calc/state.hpp"
+#include "models/qwen4exp/next/calc/weights.hpp"
+#include "models/qwen4exp/next/data/streams.hpp"
+#include "next/calc/memory.hpp"
+#include "tiny.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+using namespace basalt::qwen4exp;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok && ++failures <= 30) std::printf("FAIL %s\n", what.c_str());
+}
+
+Settings given(int64_t chunk = -1, int64_t group = 65536) {
+    Flags f;
+    f.max_context = 131072, f.kv = "int8", f.spec = 2, f.prefill_chunk = chunk, f.prefill_layer_major = group;
+    return read_flags(f, tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec);
+}
+
+void sorting() {
+    std::mt19937 rng(11);
+    const int used = 10, experts = 64;
+    for (int round = 0; round < 50; ++round) {
+        const int rows = 1 + (int) (rng() % 300);
+        std::vector<int32_t> ids, some((size_t) experts);
+        std::iota(some.begin(), some.end(), 0);
+        for (int r = 0; r < rows; ++r) {
+            std::shuffle(some.begin(), some.end(), rng);
+            ids.insert(ids.end(), some.begin(), some.begin() + used);
+        }
+        std::vector<int32_t> pair_at(ids.size()), row_of(ids.size());
+        const std::vector<ExpertRows> list = rows_by_expert(ids.data(), rows, used, experts, pair_at.data(), row_of.data());
+        int at = 0, before = -1;
+        for (const ExpertRows& e : list) {
+            check(e.expert > before && e.first == at && e.count > 0 && e.count <= rows, "the experts in order, their pairs one after another");
+            before = e.expert, at += e.count;
+        }
+        check(at == rows * used, "every pair has a place");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto e = std::find_if(list.begin(), list.end(), [&](const ExpertRows& x) { return x.expert == ids[i]; });
+            check(e != list.end() && pair_at[i] >= e->first && pair_at[i] < e->first + e->count && row_of[(size_t) pair_at[i]] == (int) i / used,
+                  "a pair lies among its expert's, its row there");
+        }
+        const int most = rows + (int) (rng() % 500);
+        size_t next = 0;
+        for (const ExpertBatch& b : expert_batches(list, most, 16)) {
+            int pairs = 0;
+            for (size_t i = b.first; i < b.last; ++i) pairs += list[i].count;
+            check(b.first == next && b.last > b.first && b.last - b.first <= 16 && b.pairs == pairs && pairs <= most && b.first_pair == list[b.first].first,
+                  "a batch follows the one before, within its bounds");
+            next = b.last;
+        }
+        check(next == list.size(), "every expert is in a batch");
+        ids.back() = experts;
+        check(rows_by_expert(ids.data(), rows, used, experts, pair_at.data(), row_of.data()).empty(), "an id that is no expert's");
+    }
+}
+
+void sizes() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const Settings set = given();
+    const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;
+    for (const uint64_t tier : {0ull, 600ull << 20, 2ull << 30, 4ull << 30, 8ull << 30})
+        for (const int64_t n : {65, 300, 2000, 5000, 20000, 60000, 130000})
+            for (const int cuts : {0, 2}) {
+                const ReadSizes z = read_sizes(s, set, n, cuts, tier);
+                const std::string at = std::to_string(n) + " rows, " + std::to_string(cuts) + " cuts, " + std::to_string(tier >> 20) + " MiB";
+                check(z.rows > 0 || tier < 1ull << 30, "chunks fit: " + at);
+                if (z.rows == 0) continue;
+                check(z.bytes() <= tier * 85 / 100, "what is lent stays within the tier's share: " + at);
+                check(z.rows % 256 == 0 && z.group >= z.rows && z.group <= std::max<int64_t>(z.rows, set.read_group), "a chunk's and a group's rows: " + at);
+                check(z.chunks == 1 || (z.ring >= layer && (int64_t) z.chunks * z.rows >= z.group), "a layer's experts stay for all of a group's chunks: " + at);
+                check(z.buffers == next::measure([&](next::Cursor& c) { (void) lay_read(s, set, z.rows, z.group, z.chunks > 1, c); }), "the buffers' bytes: " + at);
+            }
+    check(read_sizes(s, set, 300, 0, 4ull << 30).chunks == 1 && read_sizes(s, set, 300, 0, 4ull << 30).rows == 512, "a short prompt is one chunk of its own size");
+    check(read_sizes(s, set, 60000, 0, 4ull << 30).chunks > 1, "a long one is several");
+    check(read_sizes(s, given(0), 5000, 0, 4ull << 30).rows == 0, "--prefill-chunk 0: none");
+    check(read_sizes(s, given(1000), 5000, 0, 4ull << 30).rows == 1000 && read_sizes(s, given(1000), 5000, 0, 4ull << 30).chunks == 5, "--prefill-chunk N: chunks of N");
+    check(read_sizes(s, given(-1, 0), 60000, 0, 4ull << 30).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
+}
+
+struct Order {
+    std::vector<int> signals, waits;
+    int launches = 0, copies = 0;
+};
+Order order(const next::Program& p, int stream) {
+    Order o;
+    for (const next::Step& s : p) {
+        if (s.stream != stream) continue;
+        if (s.op == next::Op::Signal) o.signals.push_back(s.event);
+        if (s.op == next::Op::Wait) o.waits.push_back(s.event);
+        o.launches += s.op == next::Op::Launch, o.copies += s.op == next::Op::Copy;
+    }
+    return o;
+}
+int64_t launches_of(const next::Program& p, const std::string& name) {
+    return std::count_if(p.begin(), p.end(), [&](const next::Step& s) { return s.op == next::Op::Launch && name == s.name; });
+}
+
+void programs() {
+    const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
+    const Spec& s = pack.spec;
+    const Settings set = given();
+    next::Cursor at{1 << 20}, ram{1ull << 40}, mapped{1ull << 41}, lent{1ull << 42};
+    const Weights w = place_weights(pack, true, at, ram).at;
+    const Work o = lay_work(s, set, at);
+    const ExpertTables t = lay_tables(s, set, 100, 0, at);
+    const Exchange x = lay_exchange(s, set, mapped);
+    const Card c{s, w, o.state, o.records, t, x, {}, 46, false};
+    check(read_refusal(s, w).empty(), "the pack's prompts are read in chunks: " + read_refusal(s, w));
+    Weights other = w;
+    other.layers[3].attn.q.type = 14;
+    check(!read_refusal(s, other).empty(), "a matrix of another format is refused");
+
+    const ReadBuffers b = lay_read(s, set, 1024, 3000, true, lent);
+    const ReadExchange io = lay_read_exchange(s, 1024, mapped);
+    check(b.streams[0] != nullptr && b.streams[1] != nullptr && b.batch_pairs >= 1024, "two sets of streams, and an expert that every row asks for");
+    const ChunkAt here{1000, 2048, 1024, 1};
+    for (int l = 0; l < (int) s.layers.size(); ++l) {
+        const next::Program p = mixer_program(c, b, io, here, l, false), normed = mixer_program(c, b, io, here, l, true);
+        const Order main = order(p, kMain);
+        check(main.signals == std::vector<int>{kRouted} && main.waits.empty() && p.size() == normed.size() + 1, "a layer up to its routing tells the host once");
+        check(launches_of(p, "gdn_recurrence") == (s.layers[(size_t) l].mixer == Mixer::DeltaNet) &&
+                  launches_of(p, "qsa_prompt_attn_batch") == (s.layers[(size_t) l].mixer == Mixer::Attention), "a layer's own mixer");
+        check(norms_next(s, l) == (l + 1 < (int) s.layers.size() && !s.layers[(size_t) l + 1].ngram), "the n-gram rows come before the next norm");
+        check(update_program(c, b, here, l, false).size() == 2, "the experts' sum, and its way into the streams");
+    }
+    const std::vector<ExpertRows> list{{3, 0, 700}, {9, 700, 300}, {17, 1000, 24}};
+    const next::Program two = batch_program(c, b, 5, list, {1, 3, 700, 324}, {4096, 8192});
+    check(order(two, kMain).launches == 1 + 2 * 4, "a batch gathers its rows, then each expert is widened and multiplied");
+
+    float* const waits = (float*) (1ull << 43);
+    const Order in = order(rows_in_program(s, b, here, waits), kRowsIn), on_main = order(rows_in_program(s, b, here, waits), kMain);
+    check(in.waits == std::vector<int>{kRowsOut0 + 1} && in.signals == std::vector<int>{kRowsIn0 + 1} && on_main.waits == in.signals && in.copies == 1,
+          "rows come in once the buffer's last ones are out");
+    const Order out = order(rows_out_program(s, b, here, waits), kRowsOut), told = order(rows_out_program(s, b, here, waits), kMain);
+    check(told.signals == std::vector<int>{kComputed0 + 1} && out.waits == told.signals && out.signals == std::vector<int>{kRowsOut0 + 1}, "and go out once computed");
+    const next::Program draft = draft_rows_program(c, b, here, 100, 900);
+    check(launches_of(draft, "kv_append") >= 1 && order(draft, kMain).launches == (int) draft.size(), "the drafter's rows end in its cache");
+    check(launches_of(draft, "gr_write") + launches_of(draft, "gr_write_norm_rs") == 0, "and nothing is written back");
+
+    std::vector<uint8_t> host(state_bytes(s));
+    std::vector<const void*> whole, parts;
+    for (const next::Step& i : state_program(s, o.state, host.data(), true)) whole.push_back(i.copy.to);
+    for (int l = 0; l < (int) s.layers.size(); ++l)
+        for (const next::Step& i : state_program(s, o.state, host.data(), true, l)) parts.push_back(i.copy.to);
+    std::sort(whole.begin(), whole.end()), std::sort(parts.begin(), parts.end());
+    check(whole == parts, "the layers' parts of the running state are the whole of it");
+
+    const std::vector<int32_t> tokens{5, 6, 7};
+    const ReadInputs i = read_inputs(s, tokens.data(), 3, 8, 5000);
+    check(i.tokens == std::vector<int32_t>{5, 6, 7, 8} && i.step.size() == 12 && i.step[0] == 5000 && i.step[4] == 5001, "a group's tokens, the one after them, its steps");
+}
+
+}  // namespace
+
+int main() {
+    sorting();
+    sizes();
+    programs();
+    if (failures == 0) std::printf("ok\n");
+    return failures == 0 ? 0 : 1;
+}

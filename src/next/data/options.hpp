@@ -31,7 +31,7 @@ struct Options {
     // prompts and windows
     int64_t spec = 0, suffix_draft = 3, mtp_window = 32768;
     std::string read_ahead = "off";
-    int64_t prefill_chunk = -1, prefill_layer_major = 32768;
+    int64_t prefill_chunk = -1, prefill_layer_major = 32768, short_read = 64;
 
     // serving
     int64_t batch = 0;

@@ -31,6 +31,14 @@ Work lay_work(const Spec& s, const Settings& set, next::Cursor& c);
 ExpertTables lay_tables(const Spec& s, const Settings& set, int64_t slots, int staging, next::Cursor& c);
 /// What windows and the CPU hand each other, in mapped RAM.
 Exchange lay_exchange(const Spec& s, const Settings& set, next::Cursor& mapped);
+/// A chunk's buffers for groups of up to `group` rows, with two sets of streams for groups of several chunks.
+ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group, bool several, next::Cursor& c);
+ReadExchange lay_read_exchange(const Spec& s, int rows, next::Cursor& mapped);
+constexpr int kSelectRows = 256;                       ///< queries whose cells are chosen together
+constexpr uint64_t kProductWork = 32 * next::kMiB;     ///< cuBLAS's own memory
+/// The scratch floats and F16 values a row of the n-gram rows' join takes.
+inline uint64_t ngram_row_bytes(const Spec& s) { return (uint64_t) (3 * s.hyper() + s.width + kStreams) * 4 + (uint64_t) s.width * 2; }
+
 /// Where a layer's input rows are in 8-bit blocks, in an exchange for windows of up to `most_rows`.
 uint8_t* blocks_of_inputs(const Spec& s, const Exchange& io, int most_rows, int layer);
 

@@ -70,7 +70,7 @@ void Ahead::attention(const AttentionWeights& w, int index) const {
     here().launch<&bk::qsa_dec_q_post>(queries(w, window), rows, q, c.rope);
     here().launch<&bk::qsa_block_scores>(k.pooled, k.dead, s.idx_q, window.step, rows, s.idx_blocks, q, s.scores, kHere, -1, true);
     here().launch<&bk::qsa_block_topk_ref>(s.scores, window.step, rows, s.idx_blocks, s.chosen_cells, q, s.chosen);
-    here().launch<&bk::qsa_dec_attn>(s.q, pools(k), s.chosen, window.step, s.chosen_cells, q, s.attn_work, s.attended, rows, kHere,
+    here().launch<&bk::qsa_dec_attn>(s.q, pools(c.state, k), s.chosen, window.step, s.chosen_cells, q, s.attn_work, s.attended, rows, kHere,
                                      s.q_gate, s.gated, nullptr, nullptr);
     here().launch<&bk::native_quantize_q8_1>(s.gated, s.blocks, (int) c.spec.q_cols(), rows);
     product(here(), w.out, s.blocks, s.update);

@@ -531,3 +531,6 @@ basalt_test(ple_q5_1_parity cpu
 # the layered engine's calculations on a small pack
 basalt_test(qwen4exp_calc_test cpu SOURCES tests/models/qwen4exp/next/calc_test.cpp INCLUDES tests/models/qwen4exp/next
             LIBS qwen4exp_calc)
+# a prompt read in chunks: their sizes, the rows by expert, the buffers, the programs
+basalt_test(qwen4exp_read_test cpu SOURCES tests/models/qwen4exp/next/read_test.cpp INCLUDES tests/models/qwen4exp/next
+            LIBS qwen4exp_calc)
