@@ -47,7 +47,6 @@ std::string refusal(const Options& o, const ModelTraits& m, const TokenIds& ids)
     if (o.batch > 0 && m.max_slots == 1) return "--batch: " + m.arch + " serves one conversation at a time";
     if (o.batch > m.max_slots && !m.arch.empty())
         return "--batch " + std::to_string(o.batch) + ": " + m.arch + " batches at most " + std::to_string(m.max_slots) + " slots";
-    if (o.kv_pool == "off" && o.batch <= 1) return "--kv-pool off takes --batch 2 or more";
     if (ids.eos.empty() && (o.has("--eos-ids") || (!m.arch.empty() && (o.serve || o.stop_eos) && !o.gpu_plan)))
         return "no end-of-turn token: give --eos-ids";
     return {};

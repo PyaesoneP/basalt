@@ -43,11 +43,11 @@ std::string start_lines(const EngineFacts& f, const ExpertMemory& m, uint64_t fr
     std::string ids, caches;
     for (const int32_t id : ends) ids += (ids.empty() ? "" : ",") + std::to_string(id);
     for (const std::vector<int>& g : l3) caches += (caches.empty() ? "" : ";") + ranges(g);
-    return (f.chosen.empty() ? "" : "auto flags: " + f.chosen + "\n") + "INFO logit_bias=" + std::to_string(f.vocab) + " context=" + std::to_string(f.context) + " spec=" + std::to_string(o.spec) +
+    return (f.chosen.empty() ? "" : "auto flags: " + f.chosen + "\n") + "INFO logit_bias=" + std::to_string(f.vocab) + " context=" + std::to_string(f.context) + " spec=" + std::to_string(o.spec < 0 ? f.drafts.most + (f.drafts.most > 0) : o.spec) +
            " mtp_max=" + std::to_string(f.drafts.most) + " lookup=" + std::to_string(f.drafts.repeats ? o.suffix_draft : 0) + " engine=" + version + "\n" +
            std::format("INFO expert_slots={} expert_cache_mib={} ram_experts_mib={} vram_free_mib={} vram_elastic=1\n", m.slots, m.card / kMiB, m.ram / kMiB,
                        free / kMiB) +
-           "INFO eos_ids=" + ids + "\n" + (takes_text ? "INFO text_prompt=1\n" : "") +
+           (o.batch > 0 ? "INFO batch_slots=" + std::to_string(o.batch) + "\n" : "") + "INFO eos_ids=" + ids + "\n" + (takes_text ? "INFO text_prompt=1\n" : "") +
            "INFO commit=" + commit + (caches.empty() ? "" : " cpu_l3=" + caches) + "\n" +
            (o.lossy.empty() ? "" : "INFO lossy=" + o.lossy + "\n") +
            (f.info.empty() ? "" : "INFO " + f.info + (f.steering.empty() ? "" : " cvec=" + f.steering) + "\n");

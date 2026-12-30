@@ -5,6 +5,7 @@
 #include "basalt/protocol.hpp"
 #include "next/calc/options.hpp"
 #include "next/calc/request.hpp"
+#include "next/calc/turns.hpp"
 
 #include <cerrno>
 #include <utility>
@@ -47,7 +48,7 @@ bool Pipe::take_line(std::string& line) {
 
 Command Pipe::take_text(const std::string& line) {
     const TextHeader h = read_text_header(line);
-    Command c{h.command + " @", true, {}, h.error};
+    Command c{h.command + " @", true, {}, h.error, 0};
     if (!c.error.empty()) return c;
     while (rest_.size() < (size_t) h.bytes)
         if (!fill()) return c.error = "the prompt text was cut short", c;
@@ -75,6 +76,7 @@ void Pipe::hold(std::vector<int32_t> ids) {
 
 void Pipe::queue(Command c) {
     const std::lock_guard lock(mu_);
+    c.number = ++queued_;
     commands_.push_back(std::move(c));
     came_.notify_one();
 }
@@ -84,14 +86,17 @@ void Pipe::listen() {
     while (take_line(line)) {
         Command c;
         if (line == "STOP") {
-            stop_ = true;
+            stop_ = queued_;
+        } else if (line.starts_with("BYIELD ")) {
+            yield_ = slot_named(line), yield_at_ = queued_;
         } else if (line.starts_with("PROMPTI")) {
             const size_t from = line.starts_with("PROMPTI img") ? 11 : 7;   // img: its pictures come with the request
             c.ids = read_ids(line.substr(from), c.error);
             if (c.error.empty()) hold(std::move(c.ids));
             else protocol::emit_text("PROMPT ERR bad request: " + c.error + "\n");
         } else if (!has_text(line)) {
-            queue({line, false, {}, {}});
+            c.line = line;
+            queue(std::move(c));
         } else {
             c = take_text(line);
             if (!line.starts_with("PROMPT ")) queue(std::move(c));
@@ -110,6 +115,7 @@ bool Pipe::next(Command& out) {
     if (commands_.empty()) return false;
     out = std::move(commands_.front());
     commands_.pop_front();
+    current_ = out.number;
     return true;
 }
 

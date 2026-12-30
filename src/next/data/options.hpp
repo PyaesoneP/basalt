@@ -46,7 +46,7 @@ struct Options {
 
     // serving
     int64_t batch = 0;
-    std::string kv_pool = "on", grammar = "off", more_samplers = "off";
+    std::string grammar = "off", more_samplers = "off";
     bool vision = false, vision_external = false;
     int64_t image_pad_id = -1, turn_token = -1, tail_role_token = -1;
     int64_t prompt_cache = 6, prompt_cache_root = 2048, prompt_cache_every = 16384, checkpoint_pool_mib = 4096;

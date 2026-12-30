@@ -10,7 +10,7 @@ namespace {
 
 next::ModelTraits traits() {
     next::ModelTraits t;
-    t.spec = kDraftedRows;
+    t.spec = kDraftedRows, t.max_slots = 8;
     t.arch = "qwen4exp";
     t.eos = {"<|endoftext|>", "<|im_end|>"}, t.turn = "<|im_start|>", t.reply_role = "assistant";
     t.image_pad = "<|image_pad|>", t.video_pad = "<|video_pad|>", t.call_open = "<tool_call>", t.call_close = "</tool_call>";

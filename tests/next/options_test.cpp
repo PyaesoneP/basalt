@@ -67,7 +67,8 @@ static void ids() {
     CHECK((own.eos == std::vector<int32_t>{5, 6}) && own.turn == 8 && refusal(given, m, own).empty());
     CHECK(!refusal(read_options({"--serve"}, {}), m, {}).empty());
     CHECK(!refusal(read_options({"--batch", "2"}, {}), m, pack).empty());
-    CHECK(!refusal(read_options({"--kv-pool", "off"}, {}), m, pack).empty());
+    m.max_slots = 8;
+    CHECK(refusal(read_options({"--batch", "8"}, {}), m, pack).empty() && !refusal(read_options({"--batch", "9"}, {}), m, pack).empty());
 }
 
 int main() {

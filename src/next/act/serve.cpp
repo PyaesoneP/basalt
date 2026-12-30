@@ -4,19 +4,19 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/cpu.hpp"
-#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/protocol.hpp"
 #include "next/act/checkpoints.hpp"
-#include "next/act/drafting.hpp"
+#include "next/act/files.hpp"
+#include "next/act/jobs.hpp"
 #include "next/act/parking.hpp"
 #include "next/act/pipe.hpp"
 #include "next/act/ram.hpp"
 #include "next/act/watchdog.hpp"
-#include "next/act/window_log.hpp"
+#include "next/act/writer.hpp"
 #include "next/calc/options.hpp"
 #include "next/calc/parking.hpp"
 #include "next/calc/picture.hpp"
@@ -24,11 +24,12 @@
 #include "next/calc/reply.hpp"
 #include "next/calc/report.hpp"
 #include "next/calc/request.hpp"
+#include "next/calc/turns.hpp"
 #include "next/data/memory.hpp"
-#include "program/serve/console_stats.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <utility>
 
@@ -36,13 +37,12 @@ namespace basalt::next {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-using program::grammar::Guard;
-using program::grammar::Redraw;
 using protocol::emit_text;
 
 constexpr const char* kTag = "basalt serve";
 constexpr size_t kHeldPrompts = 64;
 constexpr std::chrono::milliseconds kIdle{1000};
+constexpr double kOver = 1e12;   // ms: a turn that has had its time
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -50,32 +50,16 @@ void refuse_if(const std::string& why) {
     if (!why.empty()) throw Failure(why, true);
 }
 
-/// A request with what its line only names.
-struct Job {
-    Request ask;
-    Text prompt;
-    Pictures pictures;
-    std::vector<Overlay> overlays;   // into `pictures`
-    std::unique_ptr<Guard> grammar;
-    bool scored = false;             // the tokens after the prompt are given (ppl, score)
-    int64_t want = 0;
+/// A request in a batch slot whose reply is under way.
+struct Running {
+    Job job;
+    Writing w;
+    Report r;
+    Clock::time_point from;                          // its first window
+    std::unique_ptr<core::SavedConversation> copy;   // its conversation as it last left the card, with its checkpoints
+    bool aside = false;                              // it is there only: another one has the card
+    bool stopped = false;
 };
-
-std::vector<uint8_t> read_file(const std::string& name) {
-    std::vector<uint8_t> bytes;
-    std::FILE* const f = platform::open_file_utf8(name, "rb");
-    if (f == nullptr) throw Failure("cannot open " + name, true);
-    uint8_t part[1 << 16];
-    for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) bytes.insert(bytes.end(), part, part + got);
-    std::fclose(f);
-    return bytes;
-}
-
-void write_file(const std::string& name, const std::vector<uint8_t>& bytes) {
-    std::FILE* const f = platform::open_file_utf8(name, "wb");
-    const bool written = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    if (f == nullptr || std::fclose(f) != 0 || !written) throw Failure("cannot write " + name, true);
-}
 
 /// The checkpoints --checkpoint-pool-mib has room for.
 int64_t checkpoints_kept(const Options& o, size_t bytes) {
@@ -86,23 +70,12 @@ int64_t checkpoints_kept(const Options& o, size_t bytes) {
     return (int64_t) most;
 }
 
-/// A reply under way.
-struct Writing {
-    Reply reply;
-    Drawing how;
-    Relaxed rule;
-    bool calling = false;          // inside a tool call
-    Drafts drafts;                 // for the next window
-    Clock::time_point launched;    // the last window
-    std::vector<WidthTally> widths;
-};
-
 class Server {
 public:
     Server(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts)
         : engine_(engine), f_(engine.facts()), o_(o), ids_(ids), texts_(texts), checkpoints_(f_.state_bytes, checkpoints_kept(o, f_.state_bytes)),
-          parking_(engine, parking_rules(o, platform::ram_reserve()), o.model), drafting_(f_.drafts, f_.max_window, (int) o.suffix_draft, f_.context), log_(o),
-          pipe_(texts, kHeldPrompts), ram_(platform::ram_reserve(), [this] { parking_.shed(); }) {}
+          parking_(engine, parking_rules(o, platform::ram_reserve()), o.model), writer_(engine, o, ids),
+          pipe_(texts, kHeldPrompts), jobs_(f_, o, ids, texts, pipe_), ram_(platform::ram_reserve(), [this] { parking_.shed(); }) {}
 
     /// Answers the next command; false when there is none, or it was QUIT.
     bool answer();
@@ -114,13 +87,17 @@ private:
     void encode(const std::vector<std::string>& words);
     void encode_video(const std::string& line);
     void request(const Command& c);
+    bool open(Job& j, Report& r);
+    void tell_end(const Job& j, Report& r);
 
-    Job read_job(const Command& c);
-    void read_prompt_ids(const Command& c, Job& j);
-    void begin_grammar(Job& j);
-    void place(Job& j);
-    void begin_score(Job& j);
-    void respell(Job& j);
+    // batch slots
+    void admit(const Command& c);
+    void turn();
+    void end_slot();
+    bool make_way();
+    bool set_aside();
+    void take_card(Running& r);
+    void stop_slot(int slot);
 
     void leave_free(const std::vector<std::string>& words);
     void sleep(bool now);
@@ -129,22 +106,14 @@ private:
     void write_out();
     bool next(Command& c);
     int64_t go_back(const Text& prompt, const Resume& held);
-    int64_t read(const Job& j, int64_t from, Clock::time_point t0);
+    int64_t read(const Job& j, Report& r, Clock::time_point t0);
+    int64_t fall_back(const Text& prompt);
     Text write(Job& j, Report& r);
-    Writing begin_reply(const Job& j);
-    Window run(Writing& s, Drawn& drawn);
-    void step(Job& j, Writing& s);
-    int hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead);
-    Relaxed relaxed_rule(const Job& j) const;
+    Text close_reply(const Job& j, Writing& w, Report& r) const;
     Text score(const Job& j, Report& r);
 
     bool halted() { return pipe_.stopped() || ram_.critical(); }
-    void tell_console(bool now);
     void tell_work(const char* on);
-    program::serve::LookupCounts lookups() const {
-        const ExpertUse u = engine_.expert_use();
-        return {u.card, u.all, u.offloaded, u.file_blobs};
-    }
 
     Engine& engine_;
     const EngineFacts& f_;
@@ -154,11 +123,12 @@ private:
     Checkpoints checkpoints_;
     std::unique_ptr<Text> live_;   // what the engine's caches hold up to its position; none while a request changes it
     Parking parking_;
-    Drafting drafting_;
-    WindowLog log_;
-    program::serve::ConsoleStats console_;
+    Writer writer_;
     Pipe pipe_;
+    JobReader jobs_;
     RamGuard ram_;
+    std::deque<Running> running_;   // the first one is on the card, or the next to be
+    double ran_ = 0, change_ = 0;   // ms: its turn so far; what the last change took
     bool asleep_ = false;
     Clock::time_point saved_ = Clock::now();   // what the engine learned of its experts
 };
@@ -173,15 +143,17 @@ void Server::write_out() {
 /// Waits for the next command. What the end of the process would lose goes to disk once none has come for a while: a client's
 /// next turn usually comes sooner.
 bool Server::next(Command& c) {
-    if (!asleep_ && live_ && parking_.on_disk() && pipe_.quiet(kIdle)) write_out();
+    if (!asleep_ && live_ && running_.empty() && parking_.on_disk() && pipe_.quiet(kIdle)) write_out();
     return pipe_.next(c);
 }
 
 bool Server::answer() {
     Command c;
-    if (!next(c)) return log::info(kTag, "input pipe closed"), false;
+    // a reply's first window comes before anything else: it takes the drafter past the prompt, whose last row is still on the card
+    const bool turns = !running_.empty() && (running_.front().w.reply.windows == 0 || pipe_.quiet(std::chrono::milliseconds(0)));
+    if (!turns && !next(c)) return log::info(kTag, "input pipe closed"), false;
     try {
-        return command(c);
+        return turns ? (turn(), true) : command(c);
     } catch (const Failure& e) {
         emit_text(std::string(c.line.starts_with("ENC") ? "ENC ERR " : "ERR ") + e.what() + "\n");
         if (!e.refused) throw;
@@ -213,7 +185,7 @@ void Server::sleep(bool now) {
 
 void Server::tell_memory(int64_t reserve) {
     emit_text(memory_line(engine_.expert_memory(), reserve, Device::free_bytes()));
-    tell_console(true);
+    writer_.tell_console(true);
 }
 
 void Server::save_now_and_then() {
@@ -229,23 +201,28 @@ bool Server::command(const Command& c) {
     const uint64_t handle = words.size() > 1 ? std::strtoull(words[1].c_str(), nullptr, 10) : 0;
     if (name == "QUIT") return engine_.save_learned("QUIT"), false;
     save_now_and_then();
+    if (!running_.empty())
+        for (const char* other : {"VRAM", "SLEEP", "WAKE"})
+            if (name == other) throw Failure(name + ": not while batch slots are decoding", true);
     if (name == "VRAM") return leave_free(words), true;
     if (name == "SLEEP" || name == "WAKE") return sleep(name == "SLEEP"), tell_memory(o_.vram_reserve_mib), true;
-    if (name == "STATS") return console_.on = true, tell_console(true), true;
+    if (name == "STATS") return writer_.console().on = true, writer_.tell_console(true), true;
     if (name == "PFREE") return pipe_.release(handle), true;
     if (asleep_) sleep(false);   // the server woke the process for a request
     if (name == "ENC") return encode(words), true;
     if (name == "ENCV") return encode_video(c.line), true;
-    if (name == "BSTOP" || name == "BYIELD") return true;   // for a slot whose request has ended
+    if (name == "BSTOP") return stop_slot(slot_named(c.line)), true;
     if (name == "PMATCH") {   // what each idle slot holds of the prompt
         std::vector<int32_t> ids;
         if (!pipe_.held(handle, ids)) throw Failure("the held prompt is gone", true);
         return emit_text("PMATCH " + std::to_string(handle) + "\n"), true;
     }
-    for (const char* other : {"PROBE", "VRAM", "SLEEP", "WAKE", "SGEN", "SGENI", "BGEN", "BGENI"})
-        if (name == other) throw Failure(name + ": this model does not take it", true);
+    for (const char* other : {"PROBE", "SGEN", "SGENI"})
+        if (name == other) throw Failure(name + ": this engine does not take it", true);
     engine_.rest();
-    return request(c), true;
+    if (name.starts_with("BGEN")) admit(c);
+    else request(c);
+    return true;
 }
 
 void Server::encode(const std::vector<std::string>& words) {
@@ -282,129 +259,19 @@ void Server::encode_video(const std::string& line) {
     emit_text(encoded_line((int) film.groups.size(), film.groups.front(), ms) + " " + vision::times_text(film.times) + "\n");
 }
 
-void Server::tell_console(bool now) {
-    if (console_.due(Clock::now(), now)) emit_text(console_.slot_lines());
-}
-
 void Server::tell_work(const char* on) {
     if (const std::string line = engine_.work_line(); !line.empty()) log::info(kTag, "%s: %s", on, line.c_str());
-}
-
-// ---- a request's line
-
-void Server::read_prompt_ids(const Command& c, Job& j) {
-    std::vector<int32_t>& ids = j.prompt.ids;
-    std::string more = j.ask.prompt, err;
-    if (c.text) {
-        ids = c.ids;
-        return;
-    }
-    const bool named = more[0] == '#';   // a held prompt, and with + the reply so far
-    if (named) {
-        char* end = nullptr;
-        if (!pipe_.held(std::strtoull(more.c_str() + 1, &end, 10), ids)) throw Failure("bad request: the held prompt is gone", true);
-        more = *end == '+' ? end + 1 : "";
-        if (!more.empty()) j.ask.reply = (int64_t) ids.size();
-    }
-    if (named && more.empty()) return;
-    const std::vector<int32_t> rest = read_ids(more, err);
-    refuse_if(err.empty() ? "" : "bad request: " + err);
-    ids.insert(ids.end(), rest.begin(), rest.end());
-}
-
-void Server::begin_grammar(Job& j) {
-    if (j.ask.grammar.empty()) return;
-    if (!texts_.grammar) return log::warn(kTag, "the request has a grammar but this engine runs with --grammar off; ignored");
-    const std::vector<int64_t> ids(j.prompt.ids.begin(), j.prompt.ids.end());
-    const size_t given = j.ask.made > 0 ? std::min(ids.size(), (size_t) j.ask.made) : ids.size();
-    std::string err;
-    j.grammar = std::make_unique<Guard>(*texts_.grammar);
-    if (!j.grammar->begin(j.ask.grammar, ids.data(), given, err)) throw Failure("grammar: " + err, true);
-    if (!j.grammar->on()) return j.grammar.reset();
-    if (j.grammar->scan(j.prompt.ids.data() + given, (int) (ids.size() - given), 0) >= 0)
-        throw Failure("grammar: the tokens already generated do not satisfy the grammar", true);
-}
-
-void Server::place(Job& j) {
-    if (j.ask.pictures.empty()) return;
-    if (!o_.vision && !o_.vision_external) throw Failure("this engine was started without --vision or --vision-external", true);
-    j.pictures = read_records(read_file(j.ask.pictures), f_.width);
-    refuse_if(j.pictures.error);
-    std::vector<int64_t> pads = {ids_.image_pad};
-    if (ids_.video_pad >= 0) pads.push_back(ids_.video_pad);
-    Placed placed = place_pictures(j.prompt.ids, pads, j.pictures);
-    refuse_if(placed.error);
-    j.prompt.images = std::move(placed.images), j.overlays = std::move(placed.overlays);
-}
-
-void Server::begin_score(Job& j) {
-    if (j.ask.chunk < 0 && j.ask.score < 0) return;
-    if (!j.ask.pictures.empty()) throw Failure("ppl: text only", true);
-    program::PplGate& gate = program::PplGate::get();
-    const std::vector<int64_t> ids(j.prompt.ids.begin(), j.prompt.ids.end());
-    const int64_t n = (int64_t) ids.size();
-    std::string err;
-    const bool ok = j.ask.score >= 0 ? gate.begin_stream(ids.data(), n, j.ask.score, j.ask.score_top, f_.vocab, err)
-                                     : gate.begin(j.ask.chunk, ids.data(), n, f_.vocab, err);
-    if (!ok) throw Failure(err, true);
-    if (j.ask.score >= 0) j.prompt.ids.resize((size_t) j.ask.score + 1), j.ask.max_new = gate.end() - gate.first();
-    j.scored = true;
-}
-
-Job Server::read_job(const Command& c) {
-    Job j;
-    j.ask = read_request(c.line, f_.vocab, o_.more_samplers == "on");
-    refuse_if(j.ask.error);
-    read_prompt_ids(c, j);
-    begin_grammar(j);
-    begin_score(j);
-    place(j);
-    j.prompt.steered = f_.steering.empty() || j.ask.steering != 0;
-    std::string refusal;
-    const int64_t n = (int64_t) j.prompt.ids.size();
-    j.want = room_to_write(n, j.ask.max_new, c.text && j.ask.clip != 0, f_.context, refusal);
-    refuse_if(refusal);
-    if (c.text) emit_text("PT " + std::to_string(n) + " " + std::to_string(j.want) + "\n");
-    for (const int32_t id : j.prompt.ids)
-        if (id < 0 || id >= f_.vocab) throw Failure("a token id is outside the vocabulary", true);
-    if (!j.scored) respell(j);
-    return j;
-}
-
-void Server::respell(Job& j) {
-    if (!live_) return;
-    Respelled r = respelled(*live_, j.prompt, j.want, f_.context, [&](int32_t id) { return texts_.spelled(id); });
-    if (r.ids.empty()) return;
-    log::info(kTag, "the prompt keeps the reply's own tokens up to %lld: the same bytes in other pieces (%+lld tokens)",
-              (long long) r.until, (long long) r.longer);
-    j.prompt.ids = std::move(r.ids);
-    if (j.ask.reply >= r.until) j.ask.reply += r.longer;
 }
 
 // ---- a request
 
 void Server::request(const Command& c) {
-    pipe_.forget_stop();   // one that came between requests is for none
-    ram_.forget();
     const Busy busy("request");
-    Job job = read_job(c);
-    const Clock::time_point t0 = Clock::now();
+    ram_.forget();
+    Job job = jobs_.read(c, live_.get());
+    if (!make_way()) throw Failure("no RAM for the conversation of a batch slot while this request runs", true);
     Report r;
-    r.prompt = (int64_t) job.prompt.ids.size();
-    if (console_.on) console_.start(0), tell_console(true);
-    const Resume held = resume_point(live_.get(), checkpoints_.held(), job.prompt);
-    const bool goes_on = held.checkpoint < 0 && held.at > 0 && held.at >= parking_.find(job.prompt).tokens;
-    if (ram_.wait(platform::ram_continues_live(goes_on, r.prompt - held.at), [&] { return pipe_.stopped(); })) {
-        r.reused = go_back(job.prompt, held);
-        emit_text("RESUME " + std::to_string(r.reused) + "\n");
-        core::progress_at("reading the prompt, from token", r.reused);
-        r.read = read(job, r.reused, t0);
-        r.prompt_ms = ms_since(t0);
-        emit_text("REUSED " + std::to_string(r.reused) + "\n");
-    }
-    if (halted()) {
-        r.finish = "cancel";
-    } else {
+    if (open(job, r)) {
         tell_work("prompt");
         const ExpertUse before = engine_.expert_use();
         const Clock::time_point from = Clock::now();
@@ -414,13 +281,136 @@ void Server::request(const Command& c) {
         if (o_.prompt_cache > 0) live_ = std::make_unique<Text>(std::move(held));
         tell_work("decode");
     }
-    r.checkpoints = checkpoints_.size();
-    tell_console(true);
-    log::info(kTag, "%s", request_text(r).c_str());
-    if (const std::string line = expert_text(r.experts); !line.empty()) log::info(kTag, "%s", line.c_str());
-    if (ram_.was_critical()) throw Failure(ram_.why(), true);   // the client gets the reason; the engine serves on
-    emit_text(done_line(r));
+    tell_end(job, r);
+    emit_text(yield_line(pipe_.yield_wanted(), r) + done_line(r));
 }
+
+/// Reads its prompt; false when its reply is not to begin.
+bool Server::open(Job& job, Report& r) {
+    const Clock::time_point t0 = Clock::now();
+    r.prompt = (int64_t) job.prompt.ids.size();
+    if (writer_.console().on) writer_.console().start(std::max(job.slot, 0)), writer_.tell_console(true);
+    const Resume held = resume_point(live_.get(), checkpoints_.held(), job.prompt);
+    const bool goes_on = held.checkpoint < 0 && held.at > 0 && held.at >= parking_.find(job.prompt).tokens;
+    if (ram_.wait(platform::ram_continues_live(goes_on, r.prompt - held.at), [&] { return pipe_.stopped(); })) {
+        r.reused = go_back(job.prompt, held);
+        emit_text("RESUME " + std::to_string(r.reused) + "\n");
+        core::progress_at("reading the prompt, from token", r.reused);
+        r.read = read(job, r, t0);
+        r.prompt_ms = ms_since(t0);
+        emit_text("REUSED " + std::to_string(r.reused) + "\n");
+    }
+    const bool ended = halted() || r.yielded >= 0;
+    r.finish = ended ? "cancel" : "length";
+    return !ended;
+}
+
+/// The log's lines on a request that is over; throws when it had to end for want of RAM: its client gets the reason.
+void Server::tell_end(const Job& j, Report& r) {
+    r.checkpoints = checkpoints_.size();
+    writer_.tell_console(true);
+    log::info(kTag, "%s%s", j.slot < 0 ? "" : ("slot " + std::to_string(j.slot) + ": ").c_str(), request_text(r).c_str());
+    if (const std::string line = expert_text(r.experts); !line.empty()) log::info(kTag, "%s", line.c_str());
+    if (ram_.was_critical()) throw Failure(ram_.why(), true);
+}
+
+// ---- requests in batch slots: each has the card for a turn of whole windows, and waits in RAM meanwhile
+
+/// BGEN: its prompt is read now, and its reply written in the turns that follow.
+void Server::admit(const Command& c) {
+    const Busy busy("request");
+    ram_.forget();
+    const SlotRequest ask = slot_request(c.line, (int) o_.batch);
+    refuse_if(ask.error);
+    for (const Running& r : running_)
+        if (r.job.slot == ask.slot) throw Failure("BGEN: slot " + std::to_string(ask.slot) + " has a request", true);
+    Command own = c;
+    own.line = ask.line;
+    Job job = jobs_.read(own, live_.get());
+    if (job.scored) throw Failure("ppl: not in a batch slot", true);
+    job.slot = ask.slot;
+    if (!make_way()) return emit_text("BWAIT " + std::to_string(ask.slot) + "\n");   // it asks again after the next end
+    Report r;
+    const bool goes_on = open(job, r);
+    if (!goes_on) tell_end(job, r);
+    emit_text(yield_line(pipe_.yield_wanted(), r) + done_line(r) + "BADM " + std::to_string(ask.slot) + (goes_on ? " 2\n" : " 0\n"));
+    if (!goes_on) return;
+    tell_work("prompt");
+    Writing w = writer_.begin(job);
+    running_.push_front({std::move(job), std::move(w), std::move(r), Clock::now(), nullptr, false, false});
+    ran_ = 0;
+}
+
+/// The card for a new request, which may go on from a checkpoint of the conversation there; false when that has to stay.
+bool Server::make_way() {
+    if (!running_.empty() && !running_.front().aside && running_.front().copy) parking_.bring_checkpoints(*running_.front().copy, checkpoints_);
+    return set_aside();
+}
+
+/// The slot's conversation on the card goes to RAM; false when that has no room for it.
+bool Server::set_aside() {
+    if (running_.empty() || running_.front().aside) return true;
+    Running& now = running_.front();
+    return now.aside = parking_.lift({now.w.reply.held, now.job.prompt.images, now.job.prompt.steered}, checkpoints_, now.copy);
+}
+
+/// It comes back, exactly as it was; its checkpoints stay in the copy, which nothing else needs before its end.
+void Server::take_card(Running& r) {
+    if (live_) parking_.park(*live_, checkpoints_, 0, 0), live_.reset();
+    checkpoints_.clear();
+    const int64_t at = parking_.restore(*r.copy, false);
+    if (at == 0) throw Failure("the conversation of a batch slot does not fit its caches any more");
+    r.aside = false;
+    engine_.steer(r.job.prompt.steered);
+    engine_.read(nullptr, 0, at, 0, r.job.overlays, {}, {});   // (its pictures' places)
+    writer_.take_over(r.job);
+}
+
+/// One window of the reply whose turn it is.
+void Server::turn() {
+    const Busy busy("batch");
+    Running& now = running_.front();
+    if (now.aside) take_card(now);
+    const Clock::time_point t0 = Clock::now();
+    if (!now.stopped) writer_.step(now.job, now.w);
+    ran_ += ms_since(t0);
+    ram_.shed();
+    Reply& r = now.w.reply;
+    if (r.finish == nullptr && ram_.critical()) r.finish = "room";
+    if (r.finish == nullptr && now.stopped) r.finish = "cancel";
+    if (r.finish != nullptr) return end_slot();
+    if (running_.size() < 2 || !turn_is_over(ran_, change_)) return;
+    ran_ = 0;
+    const Clock::time_point t1 = Clock::now();
+    if (!set_aside()) return;   // it goes on until another one ends
+    running_.push_back(std::move(running_.front()));
+    running_.pop_front();
+    take_card(running_.front());
+    change_ = ms_since(t1);
+}
+
+void Server::end_slot() {
+    Running now = std::move(running_.front());
+    running_.pop_front();
+    ran_ = 0;
+    now.r.decode_ms = ms_since(now.from);
+    Text held = close_reply(now.job, now.w, now.r);
+    if (now.copy) parking_.bring_checkpoints(*now.copy, checkpoints_);
+    if (o_.prompt_cache > 0) live_ = std::make_unique<Text>(std::move(held));
+    tell_work("decode");
+    ram_.forget();   // the client is told by the reply's end
+    tell_end(now.job, now.r);
+    emit_text(slot_done_line(now.job.slot, now.r));
+}
+
+void Server::stop_slot(int slot) {
+    const auto at = std::find_if(running_.begin(), running_.end(), [&](const Running& r) { return r.job.slot == slot; });
+    if (at == running_.end()) return;
+    at->stopped = true;
+    if (at != running_.begin()) std::rotate(running_.begin() + 1, at, at + 1), ran_ = kOver;   // the next turn is its end
+}
+
+// ---- the conversation it goes on from
 
 /// Brings the engine to the longest start of `prompt` there is: `held` of the live conversation, or a parked one, which it
 /// then changes places with. The tokens of it.
@@ -446,11 +436,12 @@ int64_t Server::go_back(const Text& prompt, const Resume& held) {
 
 /// Reads the prompt but for its last token, which starts the first window, and keeps a checkpoint at each of its stops. The
 /// rows read until the client's stop.
-int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
-    const int64_t n = (int64_t) j.prompt.ids.size(), last = n - 1, rows = std::max<int64_t>(0, last - from);
+int64_t Server::read(const Job& j, Report& r, Clock::time_point t0) {
+    const int64_t from = r.reused, n = (int64_t) j.prompt.ids.size(), last = n - 1, rows = std::max<int64_t>(0, last - from);
     int64_t reached = from;
+    bool between = false, gives_way = false;   // two groups of rows; to a shorter prompt
     const auto progress = [&](int64_t done) {
-        reached = from + done;
+        reached = from + done, between = true;
         emit_text(progress_line(reached, from, n, ms_since(t0)));
         core::progress_beat();
     };
@@ -473,121 +464,47 @@ int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
             checkpoints_.keep(std::move(held), stops.to[i]);
         }
     };
+    const auto ends = [&] {
+        gives_way = std::exchange(between, false) && pipe_.yield_wanted() >= 0 && !stops.at.empty() && stops.at.front() <= reached;
+        return gives_way || halted();
+    };
     try {
-        engine_.read(j.prompt.ids.data() + from, rows, from, rows, j.overlays, stops, {progress, [&] { return halted(); }});
+        engine_.read(j.prompt.ids.data() + from, rows, from, rows, j.overlays, stops, {progress, ends});
     } catch (const Failure&) {
-        const bool wanted = halted();
+        const bool wanted = gives_way || halted();
         keep_reached(wanted ? reached : 0);
         if (!wanted) throw;
+        if (gives_way) r.yielded = fall_back(j.prompt);
         return std::clamp<int64_t>(reached - from, 0, n - from);
     }
-    if (rows > 0) progress(rows);
+    if (reached < from + rows) progress(rows);
     keep_reached(last);
     return n - from;
 }
 
+/// The conversation is the deepest checkpoint's of `prompt` again; its position.
+int64_t Server::fall_back(const Text& prompt) {
+    const Resume to = resume_point(nullptr, checkpoints_.held(), prompt);
+    live_ = std::make_unique<Text>(*checkpoints_.held()[(size_t) to.checkpoint]);
+    engine_.load_state(to.at, checkpoints_.use(to.checkpoint));
+    return to.at;
+}
+
 // ---- its reply
-
-/// The picks up to `last` held to the grammar: the first one it refuses is drawn again, and nothing after it stands. The
-/// last row that does; `dead` when the grammar allows no token there.
-int Server::hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead) {
-    if (!j.grammar || !j.grammar->on()) return last;
-    const Sent s = picks_to_send(r, w, picks.data(), last, ids_.eos);
-    const int refused = j.grammar->scan(picks.data(), s.first + s.count, s.first);
-    if (refused < 0) return last;
-    const auto draw = [&](const std::vector<float>& bias, int32_t& token) { return token = engine_.draw_again(refused, bias.data()), true; };
-    const auto logits = [&](std::vector<float>& to) { return to = engine_.logits(refused), true; };
-    const Redraw verdict = j.grammar->redraw(j.ask.bias, draw, logits, picks[(size_t) refused]);
-    if (verdict == Redraw::failed) throw Failure("the masked draw failed");
-    dead = verdict == Redraw::dead;
-    return dead ? refused - 1 : refused;
-}
-
-/// Which drafts of the reply stay though they were not drawn: none of a greedy one, a biased one or one held to a grammar.
-Relaxed Server::relaxed_rule(const Job& j) const {
-    const bool exact = j.ask.how.greedy || !j.ask.bias.empty() || j.grammar;
-    return {exact ? 0 : j.ask.relaxed >= 0 ? j.ask.relaxed : o_.relaxed_drafting, ids_.control, ids_.call_open, ids_.call_close};
-}
-
-Writing Server::begin_reply(const Job& j) {
-    Writing w;
-    Reply& r = w.reply;
-    r.held.reserve(j.prompt.ids.size() + (size_t) j.want + (size_t) f_.max_window);
-    r.held.assign(j.prompt.ids.begin(), j.prompt.ids.end() - 1);
-    r.token = j.prompt.ids.back(), r.most = j.want;
-    engine_.fit((int64_t) r.held.size(), true);
-    engine_.set_bias(j.ask.bias.empty() ? nullptr : j.ask.bias.data());
-    w.how = {j.ask.how, nullptr};
-    if (!j.ask.seeded) w.how.how.seed = (uint64_t) Clock::now().time_since_epoch().count();
-    w.widths.resize((size_t) f_.max_window + 1);
-    w.rule = relaxed_rule(j);
-    w.calling = in_call(j.prompt.ids.data(), j.prompt.ids.size(), false, w.rule);
-    drafting_.begin(j.prompt.ids);
-    log_.begin(j.ask.how.temperature, f_.max_window);
-    return w;
-}
-
-/// The reply's next window, with its drafts and its draws.
-Window Server::run(Writing& s, Drawn& drawn) {
-    const int64_t at = (int64_t) s.reply.held.size();
-    const Window w = next_window(s.reply, {}, drafting_.choose(s.drafts), (int) std::min<int64_t>(f_.max_window, f_.context - at));
-    const std::vector<int32_t> history = penalty_history(s.reply, w, s.how.how.penalty_last_n);
-    Drawing d = s.how;
-    d.how.counter = s.reply.draws, d.history = history.empty() ? nullptr : history.data();
-    d.drafts = s.rule.least > 0 && w.drafts() > 0 ? w.tokens.data() + 1 : nullptr;
-    if (console_.on) console_.lookups_begin(lookups());
-    s.launched = Clock::now();
-    drawn = engine_.window(w.tokens.data(), w.rows(), at, d);
-    return w;
-}
-
-/// One window: its tokens go out, and the drafts for the next one are made meanwhile.
-void Server::step(Job& j, Writing& s) {
-    const Clock::time_point t0 = Clock::now();
-    const int64_t at = (int64_t) s.reply.held.size();
-    Drawn drawn;
-    const Window w = run(s, drawn);
-    const double run_ms = ms_since(s.launched);
-    std::vector<int32_t> picks(drawn.picks, drawn.picks + w.rows());
-    bool dead = false;
-    const int standing = drawn.chances != nullptr ? last_standing(w, picks, drawn.chances, s.rule, s.calling, s.reply.relaxed) : last_standing(w, picks.data());
-    const int last = hold_to_grammar(j, s.reply, w, picks, standing, dead);
-    log_.rows(engine_, at, last + 1);
-    Sent sent;
-    std::tie(s.reply, sent) = after_window(std::move(s.reply), w, picks.data(), last, dead, ids_.eos);
-    const Reply& r = s.reply;
-    s.calling = in_call(picks.data() + sent.first, (size_t) sent.count, s.calling, s.rule);
-    std::vector<float> chances;
-    if (j.ask.logprobs >= 0 && sent.count > 0)
-        chances = engine_.logprobs(sent.first, {picks.begin() + sent.first, picks.begin() + sent.first + sent.count}, j.ask.logprobs);
-    // the drafter starts first: the card works while the tokens go out
-    const int kept = std::max(0, last - w.forced);
-    drafting_.verified(kept, picks.data() + sent.first, sent.count);
-    const bool drafts_next = r.finish == nullptr && f_.drafts.most > 0;
-    if (drafts_next) engine_.draft_begin(r.token, (int64_t) r.held.size(), drafting_.ahead(w.rows()));
-    emit_text(token_lines(picks.data(), sent, chances.empty() ? nullptr : chances.data(), j.ask.logprobs));
-    core::progress_beat();
-    const auto worth = [&](const float* chance, int made, int most) { return drafting_.worth(chance, made, most); };
-    s.drafts = drafts_next ? engine_.draft_end(worth) : Drafts{};
-    const double ms = ms_since(t0), before = std::chrono::duration<double, std::milli>(s.launched - t0).count();
-    log_.window({w.rows(), kept, drafting_.repeated(), before, run_ms, ms - before - run_ms});
-    if (r.windows > 1 && r.finish == nullptr) {   // the first window, and one that ends the reply, take another time
-        drafting_.took(ms);
-        WidthTally& t = s.widths[(size_t) w.rows()];
-        ++t.windows, t.kept += kept, t.ms += ms;
-    }
-    if (console_.on) console_.window(0, w.drafts(), kept, sent.count), console_.lookups_end(lookups()), tell_console(false);
-}
 
 /// Writes the reply; what the engine's caches hold after it.
 Text Server::write(Job& j, Report& out) {
-    Writing w = begin_reply(j);
-    Reply& r = w.reply;
-    while (r.finish == nullptr) {
-        step(j, w);
+    Writing w = writer_.begin(j);
+    while (w.reply.finish == nullptr) {
+        writer_.step(j, w);
         ram_.shed();
-        if (r.finish == nullptr && halted()) r.finish = "cancel";
+        if (w.reply.finish == nullptr && halted()) w.reply.finish = "cancel";
     }
+    return close_reply(j, w, out);
+}
+
+Text Server::close_reply(const Job& j, Writing& w, Report& out) const {
+    Reply& r = w.reply;
     out.made = r.sent, out.windows = r.windows, out.offered = r.offered, out.accepted = r.accepted, out.relaxed = r.relaxed, out.finish = r.finish;
     if (const std::string line = width_text(w.widths); !line.empty()) log::info(kTag, "%s", line.c_str());
     return {std::move(r.held), j.prompt.images, j.prompt.steered};

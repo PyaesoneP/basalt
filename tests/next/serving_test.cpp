@@ -8,6 +8,7 @@
 #include "next/calc/reply.hpp"
 #include "next/calc/report.hpp"
 #include "next/calc/request.hpp"
+#include "next/calc/turns.hpp"
 #include "next/data/memory.hpp"
 
 #include <cmath>
@@ -306,7 +307,33 @@ static void parking() {
     CHECK(parking_rules(o, kGiB).ram == 0 && parking_rules(o, kGiB).disk == 0);
 }
 
+static void turns() {
+    const SlotRequest one = slot_request("BGEN 1 20 temp=0.5 more=1 4,5", 2), pictures = slot_request("BGENI 0 7 /tmp/a 4,5", 2);
+    CHECK(one.error.empty() && one.slot == 1 && one.line == "GEN 20 temp=0.5 more=1 4,5");
+    CHECK(pictures.error.empty() && pictures.slot == 0 && pictures.line == "GENI 7 /tmp/a 4,5");
+    CHECK(read_request(one.line, 10, false).error.empty());
+    for (const char* bad : {"BGEN 2 5 1,2", "BGEN 0 0 1,2", "BGEN -1 5 1", "BGEN x", "BGEN ", "BGENI 9 4 f 1"}) CHECK(!slot_request(bad, 2).error.empty());
+    CHECK(slot_named("BSTOP 3") == 3 && slot_named("BSTOP") == -1 && slot_named("BSTOP x") == -1);
+    CHECK(!turn_is_over(100, 1) && turn_is_over(260, 1));          // a client sees its reply move
+    CHECK(!turn_is_over(900, 50) && turn_is_over(1000, 50));       // a dear change is made less often
+    const int32_t picks[] = {4, 6, 9};
+    CHECK(slot_lines(3, picks, {1, 2}, nullptr, 0) == "BT 3 6 9\n" && slot_lines(3, picks, {1, 0}, nullptr, 0).empty());
+    std::vector<float> rows((size_t) kernels::kLogprobStride * 2, -9999.f);
+    rows[0] = -0.5f;
+    CHECK(slot_lines(1, picks, {0, 1}, rows.data(), 0) == "BP 1 4 -0.500000\nBT 1 4\n");
+    Report r;
+    r.made = 12, r.finish = "stop", r.decode_ms = 34.56, r.accepted = 5, r.offered = 7, r.windows = 6;
+    CHECK(slot_done_line(2, r) == "BDONE 2 12 stop 34.6 5 7 6\n" && yield_line(2, r).empty());
+    r.yielded = 400;
+    CHECK(yield_line(2, r) == "YIELDED 2 400\n");
+    CacheRows c;
+    c.rows = 48, c.page = 16, c.index_rows = 13, c.keys.bytes = 480, c.key_scales.bytes = 96, c.index.bytes = 130;
+    CHECK((bytes_for_good(c, 0, 0) == std::array<uint64_t, 5>{}) && (bytes_for_good(c, 16, 1) == std::array<uint64_t, 5>{}));
+    CHECK((bytes_for_good(c, 32, 5) == std::array<uint64_t, 5>{160, 0, 32, 0, 40}));
+}
+
 int main() {
+    turns();
     moves();
     request_lines();
     text_headers();

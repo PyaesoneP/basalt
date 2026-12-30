@@ -16,6 +16,7 @@ struct Report {
     std::string finish;                         ///< stop, length, cancel or error
     ExpertUse experts;                          ///< while it was written
     size_t checkpoints = 0;                     ///< kept after it
+    int64_t yielded = -1;                       ///< its read gave way to another one after so many tokens (-1: it did not)
 };
 
 /// The windows of one width.

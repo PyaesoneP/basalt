@@ -27,6 +27,7 @@ struct Command {
     bool text = false;
     std::vector<int32_t> ids;
     std::string error;
+    uint64_t number = 0;
 };
 
 class Pipe {
@@ -41,9 +42,10 @@ public:
     bool next(Command& out);
     /// Waits for one at most `wait`; whether none came, with the input still open.
     bool quiet(std::chrono::milliseconds wait);
-    /// Whether a STOP came, or the input ended, since the last forget_stop.
-    bool stopped() const { return stop_ || lost_; }
-    void forget_stop() { stop_ = false; }
+    /// Whether a STOP came behind the command that next() gave last, or the input ended.
+    bool stopped() const { return stop_ >= current_ || lost_; }
+    /// The slot whose prompt read was asked behind it to give way to a shorter one (-1: none).
+    int yield_wanted() const { return yield_at_ >= current_ ? yield_.load() : -1; }
 
     /// The tokens of a held prompt; false when there is none by that number.
     bool held(uint64_t handle, std::vector<int32_t>& ids);
@@ -60,7 +62,10 @@ private:
     Texts& texts_;
     size_t most_held_;
     std::string rest_;   // the reader's: read, not taken yet
-    std::atomic<bool> stop_{false}, lost_{false}, ending_{false};
+    std::atomic<bool> lost_{false}, ending_{false};
+    std::atomic<uint64_t> stop_{0}, yield_at_{0};   // the number of the last command queued before each
+    std::atomic<int> yield_{-1};
+    uint64_t queued_ = 0, current_ = 1;   // numbers from 1: the reader's last one, the caller's
     std::mutex mu_;      // what follows
     std::condition_variable came_;
     std::deque<Command> commands_;

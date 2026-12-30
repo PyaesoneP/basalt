@@ -49,9 +49,8 @@ const std::vector<Option> kTable = {
     {"--pool-workers", &O::pool_workers, "N", "the CPU expert pool's workers (default chosen from the cores)", 0, 1024},
     {"--pool-affinity", &O::pool_affinity, "auto|p-cores|all", "the cores the pool is sized for (default auto)"},
 
-    {"--batch", &O::batch, "N", "requests that decode together (default 0: one at a time)", 0, 64},
+    {"--batch", &O::batch, "N", "requests answered at once, their replies written in turns (default 0: one at a time)", 0, 64},
     {"--slots", &O::batch, "N", "the same as --batch", 0, 64},
-    {"--kv-pool", &O::kv_pool, "on|off", "batch slots draw their memory from one pool (default on)"},
     {"--grammar", &O::grammar, "on|off", "a request's grammar binds its reply (default off)"},
     {"--more-samplers", &O::more_samplers, "on|off", "a request may set tfs, typ, top_a, xtc, dyna and sm (default off)"},
     {"--vision", &O::vision, "", "take pictures, encoded in this process"},
@@ -71,7 +70,7 @@ const std::vector<Option> kTable = {
     {"--ppl-base", &O::ppl_base, "FILE", "the reference logits of ppl= requests"},
     {"--ppl-out", &O::ppl_out, "FILE", "where ppl= and score= requests write their rows"},
     {"--draft-log", &O::draft_log, "FILE", "a line for each window: its rows, the drafts kept, whether a repeat made them, and its times"},
-    {"--diag-logit-hash", &O::diag_logit_hash, "", "a hash of each kept row's logits on stderr"},
+    {"--diag-logit-hash", &O::diag_logit_hash, "", "a hash of each kept row's logits in the log"},
     {"--help", &O::help, "", "print this"},
     {"-h", &O::help, "", ""},
 };
