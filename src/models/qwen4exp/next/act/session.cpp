@@ -245,7 +245,9 @@ const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, con
     if (rows < 1 || rows > set_.rows) throw Failure("qwen4exp: a window of " + std::to_string(rows) + " rows", true);
     if (pos + rows > set_.context) throw Failure("qwen4exp: the window runs past the context", true);
     fit(pos + rows, false);
-    draws_.prepare(work_.window.logits, rows, d);
+    next::Drawing at = d;
+    at.how.counter = (uint64_t) pos;   // a seed's draws go by the place in the text
+    draws_.prepare(work_.window.logits, rows, at);
     return forward({tokens, tokens + rows}, pos, true);
 }
 
