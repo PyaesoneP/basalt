@@ -1,6 +1,7 @@
 // src/models/qwen4exp/next/data/settings.hpp - the flags a start is given, and the settings they come to for a pack.
 #pragma once
 
+#include "basalt/kernels/rope_scaling.hpp"
 #include "models/qwen4exp/next/data/spec.hpp"
 
 #include <string>
@@ -25,6 +26,7 @@ struct Flags {
 struct Settings {
     int64_t context = 0;
     KvFmt kv = KvFmt::Fp16;
+    bk::RopeScaling rope;
     int drafts = 0;              ///< the drafter's steps at most (0: no drafter)
     int rows = 1;                ///< a window's at most: the last token and what the drafter or a repeat in the text adds
     int64_t draft_reach = 0;     ///< positions before its own a draft attends to

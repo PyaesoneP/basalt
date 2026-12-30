@@ -23,6 +23,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     Settings set;
     set.refusal = refusal(f);
     set.context = f.max_context;
+    set.rope.freq_base = s.rope_base, set.rope.orig_ctx = (double) s.context;
     set.kv = f.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp16;
     if (f.spec >= 2) {
         const int rows = std::min(f.spec, bk::kVerifyMaxT);

@@ -15,7 +15,7 @@ struct Card {
     const Records& records;
     const ExpertTables& experts;
     const Exchange& io;
-    bk::RopeScaling rope;
+    const bk::RopeScaling& rope;
     int blocks = 0;            ///< its shader modules
     bool looks_ahead = false;  ///< another stream's work runs while a layer waits for the CPU
 };

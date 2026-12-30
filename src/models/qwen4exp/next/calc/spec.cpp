@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/rope_scaling.hpp"
 #include "models/qwen4exp/shape_meta.hpp"
 
 #include <algorithm>
@@ -91,6 +92,8 @@ void read_widths(const Json& kv, Spec& s) {
     s.width = shape.embd, s.heads = shape.heads, s.delta_heads = shape.gdn_v, s.ff = shape.ff, s.rank = shape.lr, s.used = shape.k;
     s.experts = (int) number("expert_count");
     s.context = number("context_length");
+    const Json* const base = kv.get(s.arch + ".rope.freq_base");
+    s.rope_base = base ? base->num() : bk::RopeScaling{}.freq_base;
     for (int l = 0; l < shape.layers; ++l) {
         const bool attention = l % 4 == 3;
         s.layers.push_back({attention ? Mixer::Attention : Mixer::DeltaNet, attention ? s.attn_layers++ : s.delta_layers++, l == 1});

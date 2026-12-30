@@ -40,6 +40,7 @@ struct Spec {
     int shape = 0;                       ///< the kernels' shape: models::qwen4exp::kShapes[shape]
     int width = 0, heads = 0, delta_heads = 0, ff = 0, rank = 0, used = 0, experts = 0, vocab = 0;
     int64_t context = 0;                 ///< the positions the model was trained for
+    double rope_base = 0;                ///< the rotary embedding's lowest frequency is 1 / rope_base
     std::vector<Layer> layers;
     int delta_layers = 0, attn_layers = 0;
     std::vector<bk::cpu::NativeFmt> expert_fmt;   ///< per layer
