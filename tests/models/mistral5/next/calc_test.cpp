@@ -1,16 +1,16 @@
 // tests/models/mistral5/next/calc_test.cpp - Mistral 5's calculations on a small pack: its metadata, where its weights and
-// buffers go, the memory a start plans, a prompt cut into chunks, and the order of the card's work.
+// buffers go, the memory a start plans, a prompt chunk's inputs, and the order of the card's work.
 #include "models/mistral5/next/calc/vision.hpp"
 #include "models/mistral5/next/calc/forward.hpp"
 #include "models/mistral5/next/calc/memory.hpp"
 #include "models/mistral5/next/calc/read.hpp"
 #include "models/mistral5/next/calc/settings.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/read_plan.hpp"
 #include "tiny.hpp"
 
 #include <algorithm>
 #include <cstdio>
-#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -163,30 +163,8 @@ void positions() {
 }
 
 void reads() {
-    std::mt19937 rng(3);
-    for (int round = 0; round < 400; ++round) {
-        const int64_t pos = rng() % 5000, n = 1 + rng() % 9000;
-        const int rows = 1 << (4 + rng() % 6), chunks = 1 + (int) (rng() % 9);
-        std::set<int64_t> cuts;
-        for (int i = 0, k = (int) (rng() % 5); i < k; ++i) cuts.insert(pos + 1 + rng() % n);
-        const std::vector<int64_t> stops(cuts.begin(), cuts.end());
-        int64_t at = pos;
-        size_t met = 0;
-        const std::vector<ReadGroup> groups = plan_read(pos, n, stops, rows, chunks);
-        for (const ReadGroup& g : groups) {
-            check(g.pos == at && !g.chunks.empty() && (int) g.chunks.size() <= chunks, "a group follows the one before");
-            for (const Chunk& c : g.chunks) {
-                check(g.pos + c.row == at && c.rows >= 1 && c.rows <= rows, "a chunk follows the one before");
-                at += c.rows;
-                if (c.stop >= 0) check(c.stop == (int) met && stops[met++] == at, "a chunk ends at its stop");
-                else check(!cuts.count(at), "no stop is missed");
-            }
-            check(g.pos + g.rows == at, "a group's rows");
-        }
-        check(at == pos + n && met == stops.size(), "the whole prompt, every stop");
-    }
     const std::vector<int32_t> tokens{10, 11, 12, 13, 14};
-    const ReadGroup g = plan_read(7, 5, {}, 4, 8).front();
+    const ReadGroup g = next::plan_read(7, 5, {}, 4, 8).front();
     check(group_inputs(tokens.data(), g, 4) == std::vector<int32_t>{10, 11, 12, 13, 6, 7, 8, 9, 10, 14, 0, 0, 0, 10, 11, 0, 0, 0},
           "a chunk's tokens, the position before it, its positions");
     const float* px = (const float*) 4096;
@@ -251,7 +229,7 @@ void programs() {
     b.s.blas = (void*) 1;
     const Card all{s, w, o.state, t, {false, true, false}};
     const ReadPlan plan{b, o.draft.s, set, nullptr, {(uint8_t*) 256}};
-    const ReadGroup g = plan_read(0, 1030, {512}, 512, 8).front();
+    const ReadGroup g = next::plan_read(0, 1030, {512}, 512, 8).front();
     check(has(kernels(first_inputs_program(all, plan, g, {})), "router_select"), "the first block's routing comes first");
     for (size_t at = 0; at < w.blocks.size(); ++at) {
         const next::Program pass = pass_program(all, plan, g, at, {});

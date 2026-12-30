@@ -11,28 +11,16 @@
 
 #include "models/mistral5/next/calc/forward.hpp"
 #include "models/mistral5/next/calc/memory.hpp"
+#include "next/calc/read_plan.hpp"
 
 #include <vector>
 
 namespace basalt::mistral5 {
+using next::Chunk;
+using next::ReadGroup;
 
 /// The parts a layer of experts is copied in, kReadGroup experts each.
 inline int expert_parts(const Spec& s) { return (s.experts + kReadGroup - 1) / kReadGroup; }
-
-struct Chunk {
-    int64_t row = 0;   ///< its first row in the group
-    int rows = 0;
-    int stop = -1;     ///< the stop it ends at (-1: none)
-};
-struct ReadGroup {
-    int64_t pos = 0, rows = 0;
-    std::vector<Chunk> chunks;
-};
-/// `n` rows at `pos` in groups of up to `chunks` chunks of up to `rows` rows, a chunk ending at each of `stops` (sorted,
-/// inside the read).
-std::vector<ReadGroup> plan_read(int64_t pos, int64_t n, const std::vector<int64_t>& stops, int rows, int chunks);
-/// The rows of RAM the read's widest group takes: a chunk has a whole chunk's room.
-int64_t read_ram_rows(const std::vector<ReadGroup>& groups, int rows);
 
 /// The group's inputs as the card reads them: [chunk][io_stride].
 std::vector<int32_t> group_inputs(const int32_t* tokens, const ReadGroup& g, int rows);

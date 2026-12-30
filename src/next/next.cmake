@@ -1,6 +1,6 @@
 # The layered engine (src/next): data/ is plain structs, calc/ pure functions over them, act/ the executors.
 add_library(next_calc STATIC src/next/calc/expert_split.cpp src/next/calc/expert_counts.cpp src/next/calc/vram_tier.cpp src/next/calc/options.cpp
-  src/next/calc/conversation.cpp
+  src/next/calc/conversation.cpp src/next/calc/read_plan.cpp
   src/next/calc/vocabulary.cpp src/next/calc/request.cpp src/next/calc/prompt.cpp src/next/calc/reply.cpp
   src/next/calc/picture.cpp src/next/calc/report.cpp)
 target_include_directories(next_calc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

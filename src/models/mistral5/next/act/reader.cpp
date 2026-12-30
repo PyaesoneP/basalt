@@ -30,8 +30,8 @@ Reader::Reader(next::Device& card, Experts& experts, Model& model, const MemoryP
 Reader::~Reader() { kernels::blas_close(b_.s.blas); }
 
 std::vector<ReadGroup> Reader::prepare(int64_t pos, int64_t n, const std::vector<int64_t>& stops) {
-    std::vector<ReadGroup> groups = plan_read(pos, n, stops, b_.rows, b_.chunks);
-    const int64_t keep = std::min(kKeepRows, rows_.max_cells()), want = std::max(keep, read_ram_rows(groups, b_.rows));
+    std::vector<ReadGroup> groups = next::plan_read(pos, n, stops, b_.rows, b_.chunks);
+    const int64_t keep = std::min(kKeepRows, rows_.max_cells()), want = std::max(keep, next::read_ram_rows(groups, b_.rows));
     std::string err, undo;
     // (the kept rows are a mapping of their own, so the rest can go back)
     if (!rows_.map(keep, err) || !rows_.map(want, err)) {
