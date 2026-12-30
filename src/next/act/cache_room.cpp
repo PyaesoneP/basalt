@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 
 namespace basalt::next {
 
@@ -31,15 +32,19 @@ CacheRoom::Share CacheRoom::share_with(ExpertTiers& tiers, uint64_t reserve) {
     return {room_, std::min(room_, card_.grow_bytes(context_))};
 }
 
+/// What the tier may take beside caches for `cells` positions.
+uint64_t CacheRoom::tier_room(int64_t cells) const {
+    const uint64_t want = card_.bytes_for(cells), more = want - std::min(taken_, want);
+    return room_ - std::min(room_, more);
+}
+
 void CacheRoom::back(int64_t cells, bool grow) {
     std::string err;
     const auto follow = [&](core::KvArena& a, int64_t n) {
         if (a.valid() && !(grow ? a.map(n, err) : a.unmap(n, err))) throw Failure(err);
     };
     const auto slots = [&] {
-        if (tiers_ == nullptr) return;
-        const uint64_t want = card_.bytes_for(cells), more = want - std::min(taken_, want);
-        tiers_->resize(room_ - std::min(room_, more));
+        if (tiers_ != nullptr) tiers_->resize(tier_room(cells));
     };
     // on the card the one that shrinks goes first
     if (grow) follow(ram_, std::max<int64_t>(0, cells - ram_from_)), slots(), follow(card_, cells);
@@ -69,6 +74,21 @@ void CacheRoom::fit(int64_t pos, bool shrink) {
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                           (double) card_.mapped_bytes() / (double) kMiB, (double) ram_.mapped_bytes() / (double) kGiB,
                           (long long) (tiers_ != nullptr ? tiers_->slots() : 0));
+}
+
+void CacheRoom::with_free(uint64_t bytes, const std::function<void()>& work) {
+    const uint64_t free = Device::free_bytes();
+    if (tiers_ == nullptr || free >= bytes) return work();
+    const uint64_t room = tier_room(cells_);
+    tiers_->resize(room - std::min(room, bytes - free));
+    std::exception_ptr failed;
+    try {
+        work();
+    } catch (...) {
+        failed = std::current_exception();
+    }
+    tiers_->resize(room);
+    if (failed) std::rethrow_exception(failed);
 }
 
 }  // namespace basalt::next

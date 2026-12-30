@@ -128,6 +128,7 @@ struct State {
     KvCache draft_kv;                 ///< the drafter's (its layer has no indexer)
     const int32_t* pages = nullptr;   ///< [page] where it is: all are in their place
     int64_t cells = 0;                ///< positions the caches have addresses for
+    int32_t* places = nullptr;        ///< [cells][3] a position's place in time, height and width (null: itself in each)
     float* delta = nullptr;           ///< [delta layer][delta_floats]
     float* ngram = nullptr;           ///< [hyper][kNgramPast]
     float *cos = nullptr, *sin = nullptr;   ///< [cells][rotated / 2] the rotary table

@@ -13,6 +13,7 @@ std::string refusal(const Flags& f) {
     if (!f.kv.empty() && f.kv != "fp16" && f.kv != "int8") return "--kv " + f.kv + ": this model's caches are fp16 (the default) or int8";
     if (f.kv_resident != 0) return "--kv-resident: this model's caches stay whole on the card";
     if (f.read_ahead && f.direct_cache == 0) return "--read-ahead gpu reads into the application cache: it needs --direct-cache-gib";
+    if ((f.vision || f.vision_external) && f.prefill_chunk == 0) return "--prefill-chunk 0 reads prompts in windows, which take no pictures";
     if (f.max_context < 1024 || f.max_context > INT32_MAX - 8) return "--max-context " + std::to_string(f.max_context) + " is outside 1,024 .. 2^31";
     return {};
 }
@@ -51,6 +52,7 @@ Settings read_flags(const Flags& f, const Spec& s) {
     set.reserve = (uint64_t) std::max<int64_t>(f.reserve_mib, 0) * next::kMiB;
     set.read_ahead = f.read_ahead;
     set.read_rows = (int) f.prefill_chunk, set.read_group = f.prefill_layer_major, set.short_read = f.short_read;
+    set.pictures = f.vision || f.vision_external, set.tower = f.vision;
     return set;
 }
 

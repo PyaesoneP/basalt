@@ -12,6 +12,7 @@
 #include "models/qwen4exp/next/act/model.hpp"
 #include "models/qwen4exp/next/act/ngrams.hpp"
 #include "models/qwen4exp/next/act/reader.hpp"
+#include "models/qwen4exp/next/act/tower.hpp"
 #include "models/qwen4exp/next/calc/ahead.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
@@ -47,6 +48,7 @@ public:
     void load_state(int64_t pos, const uint8_t* from) override;
 
     std::vector<next::Picture> encode(const std::vector<next::ImageFile>& files) override;
+    next::Film encode_video(const std::string& path, const vision::VideoOptions& ask) override;
 
     next::ExpertUse expert_use() const override;
     std::string work_line() override;
@@ -58,6 +60,9 @@ private:
     void open_ahead();
     Card card() const { return {s_, model_->weights(), work_.state, work_.records, experts_->tables(), io_, set_.rope, blocks_, set_.read_ahead}; }
 
+    void place(const std::vector<next::Overlay>& pictures);
+    std::vector<next::Picture> encode(const std::vector<Patches>& all);
+
     void settle_at(int64_t pos);
     void commit(int kept);
     void follow_commit();
@@ -66,7 +71,8 @@ private:
     const int32_t* forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     const int32_t* launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     void draft_step(int step);
-    void read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const next::Stops& stops, const next::ReadWatch& watch);
+    void read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
+                     const next::Stops& stops, const next::ReadWatch& watch);
 
     std::unique_ptr<Model> model_;
     const Spec& s_;
@@ -76,6 +82,7 @@ private:
     next::Device card_;
     next::Draws draws_;
     Ngrams ngrams_;
+    std::unique_ptr<Tower> tower_;    // --vision
     next::Region region_, mapped_;
     Work work_;
     AheadScratch guess_;
@@ -88,6 +95,7 @@ private:
 
     next::Conversation c_;
     Past past_ = kNoPast;             // the two tokens before c_.pos
+    std::vector<int32_t> places_;     // State::places as on the card
     std::vector<int32_t> last_;       // the last window's tokens
     int32_t commits_ = 0;             // launched; the last one's number
     bool late_ = false;               // its later layers are still to be done

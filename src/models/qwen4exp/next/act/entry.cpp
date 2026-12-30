@@ -26,6 +26,7 @@ Flags flags_of(const next::Options& o) {
     f.resident_fits = !o.has("--resident-budget-gib");
     f.prefill_chunk = o.prefill_chunk, f.prefill_layer_major = o.prefill_layer_major, f.short_read = o.short_read;
     f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
+    f.vision = o.vision, f.vision_external = o.vision_external;
     return f;
 }
 

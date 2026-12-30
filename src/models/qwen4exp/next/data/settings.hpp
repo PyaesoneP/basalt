@@ -27,6 +27,8 @@ struct Flags {
     int64_t prefill_chunk = -1;        ///< --prefill-chunk
     int64_t prefill_layer_major = 0;   ///< --prefill-layer-major
     int64_t short_read = 0;            ///< --short-read
+    bool vision = false;               ///< --vision
+    bool vision_external = false;      ///< --vision-external
 };
 
 struct Settings {
@@ -44,6 +46,8 @@ struct Settings {
     int read_rows = -1;          ///< a prompt chunk's (-1: chosen for each prompt, 0: prompts are read in windows)
     int64_t read_group = 0;      ///< rows read together layer by layer at most
     int64_t short_read = 0;      ///< up to so many rows are read in windows
+    bool pictures = false;       ///< prompts may hold pictures: positions go through a table
+    bool tower = false;          ///< and are encoded here
     std::string refusal;         ///< why the pack does not run with these flags
 };
 

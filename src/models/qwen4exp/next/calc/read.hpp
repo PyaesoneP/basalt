@@ -8,6 +8,7 @@
 #include "models/qwen4exp/next/calc/expert_rows.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
+#include "next/data/engine.hpp"
 #include "next/data/program.hpp"
 
 #include <string>
@@ -31,8 +32,8 @@ struct ReadInputs {
 };
 ReadInputs read_inputs(const Spec& s, const int32_t* tokens, int64_t rows, int32_t next, int64_t pos);
 
-/// The streams of a chunk before the first layer.
-next::Program embed_program(const Card& c, const ReadBuffers& b, const ChunkAt& at);
+/// The streams of a chunk before the first layer; `pictures`: the rows of it that are not its tokens'.
+next::Program embed_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, const std::vector<next::Overlay>& pictures);
 /// The n-gram rows [first, first + rows) of a chunk, [rows][width] at `from` in page-locked RAM, into its streams.
 next::Program ngram_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int first, int rows, const float* from);
 /// A layer's mixer, its routing (kRouted once ReadExchange::ids has it) and its shared expert. `normed`: the program before

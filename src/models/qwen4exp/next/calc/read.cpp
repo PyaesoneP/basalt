@@ -180,11 +180,13 @@ ReadInputs read_inputs(const Spec& s, const int32_t* tokens, int64_t rows, int32
     return in;
 }
 
-Program embed_program(const Card& c, const ReadBuffers& b, const ChunkAt& at) {
+Program embed_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, const std::vector<next::Overlay>& pictures) {
     Program p;
     const EmbeddingWeights& e = c.w.embedding;
     on(p, kMain).wait(kRowsOut0 + at.half);   // the buffer's last rows are out
     on(p, kMain).launch<&bk::iq_embed_rows>(e.type, e.rows, e.row_bytes, b.tokens + at.row, at.rows, c.spec.width, b.update, kHere, e.first, e.n_first);
+    for (const next::Overlay& o : pictures)
+        on(p, kMain).copy(b.update + o.pos * c.spec.width, o.from, (size_t) o.rows * c.spec.width * 4, Way::HostToCard);
     on(p, kMain).launch<&pk::gr_broadcast>(b.update, b.streams[at.half], at.rows);
     return p;
 }

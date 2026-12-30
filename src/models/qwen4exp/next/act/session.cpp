@@ -16,6 +16,7 @@
 #include "models/qwen4exp/next/calc/window.hpp"
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/picture.hpp"
 #include "next/calc/program.hpp"
 #include "next/calc/read_plan.hpp"
 #include "next/calc/report.hpp"
@@ -67,12 +68,14 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     bk::hc_fused_init();
     bk::wait_abort_init();
     for (int i = 0; i < kStreamCount; ++i) bk::exl3n::prepare(card_.stream(i));
+    if (set_.tower) tower_ = std::make_unique<Tower>(model_->file().range("vision/mmproj"), (int) s_.width);
     lay_memory();
     open_caches();
     const next::PoolStart pool = start.pool;
     experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, io_, model_->file().range("experts"), std::move(start), model_->weights());
     if (set_.read_ahead) open_ahead();
     if (const std::string why = read_refusal(s_, model_->weights()); why.empty()) reader_ = std::make_unique<Reader>(card_, *experts_, ngrams_, *model_);
+    else if (set_.pictures) throw Failure("pictures are read in chunks, which this pack does not take: " + why, true);
     else basalt::log::warn(kTag, "prompts are read in windows: %s", why.c_str());
     fit(0, true);
     card_.finish_all();
@@ -108,6 +111,8 @@ void Session::lay_memory() {
     std::vector<int32_t> pages((size_t) (work_.state.cells / attention_shapes(s_).page_size));
     std::iota(pages.begin(), pages.end(), 0);
     card_.upload(const_cast<int32_t*>(work_.state.pages), pages.data(), pages.size() * 4);
+    bk::mrope_table_set(work_.state.places);   // (recorded programs keep the address)
+    place({});
 }
 
 /// The caches' address ranges; fit() puts memory behind them. The rotary table's pages come filled.
@@ -257,12 +262,14 @@ const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, con
 
 void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
                    const next::Stops& stops, const next::ReadWatch& watch) {
+    place(pictures);
     if (n < 1) return;
     if (pos + n > set_.context) throw Failure("qwen4exp: the prompt runs past the context", true);
-    if (!pictures.empty()) throw Failure("qwen4exp: this engine was started without --vision", true);
     fit(pos + std::max(n, total), true);
     draws_.clear();
-    if (reader_ && n > set_.short_read && reader_->sizes(n).rows > 0) return read_layers(tokens, n, pos, total, stops, watch);
+    const bool seen = !next::overlays_in(pictures, pos, n, (int) s_.width).empty(), chunks = reader_ && reader_->sizes(n).rows > 0;
+    if (seen && !chunks) throw Failure("the card has too few expert slots to read a picture in", true);
+    if (chunks && (seen || n > set_.short_read)) return read_layers(tokens, n, pos, total, pictures, stops, watch);
     for (const next::ReadGroup& g : next::plan_read(pos, n, stops.at, set_.rows, 1)) {
         const int64_t first = g.pos - pos, read = first + g.rows;
         forward({tokens + first, tokens + read}, g.pos, false);
@@ -272,17 +279,63 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
     }
 }
 
-void Session::read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const next::Stops& stops, const next::ReadWatch& watch) {
+void Session::read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
+                          const next::Stops& stops, const next::ReadWatch& watch) {
     settle_at(pos);
     finish_commit();
     catch_up(tokens[0]);
     c_.known = false;
-    Reader::Job job{tokens, n, pos, pos + std::max(n, total) - set_.draft_reach - kReachSlack, past_, set_.drafts > 0 ? work_.window.streams : nullptr};
+    Reader::Job job{tokens, n, pos, pos + std::max(n, total) - set_.draft_reach - kReachSlack, past_, set_.drafts > 0 ? work_.window.streams : nullptr, pictures};
     reader_->read(card(), job, stops, watch);
     past_ = past_after(past_, tokens, n);
     if (set_.drafts > 0) behind_ = {pos + n - 1, {}, 1};
     last_.clear();
     c_ = {pos + n, 0, true};
+}
+
+// ---- pictures
+
+/// The positions of a conversation with these pictures.
+void Session::place(const std::vector<next::Overlay>& pictures) {
+    if (!set_.pictures) return;
+    std::vector<int32_t> places = places_of(pictures, work_.state.cells);
+    if (places == places_) return;
+    card_.finish_all();
+    card_.upload(work_.state.places, places.data(), places.size() * 4);
+    places_ = std::move(places);
+}
+
+std::vector<next::Picture> Session::encode(const std::vector<Patches>& all) {
+    std::vector<next::Picture> out;
+    experts_->tiers().lend_to(tower_->room(most_tokens(all)), [&](uint8_t* memory) { out = tower_->encode(all, memory); });
+    return out;
+}
+
+std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>& files) {
+    if (!tower_) throw Failure("this engine was started without --vision", true);
+    std::vector<Patches> all;
+    for (const next::ImageFile& f : files) all.push_back(open_picture(f));
+    return encode(all);
+}
+
+next::Film Session::encode_video(const std::string& path, const vision::VideoOptions& ask) {
+    if (!tower_) throw Failure("this engine was started without --vision", true);
+    vision::VideoOptions how = ask;
+    how.group_tokens = vision::Geometry{}.max_tokens;
+    how.gpu = next::card_in_use(), how.cuda_context = vision::current_context();
+    vision::Video film;
+    std::string err;
+    bool read = false;
+    const uint64_t least = next::Device::least_free(), wanted = (uint64_t) std::max<int64_t>(vision::video_nvdec_bytes(path), 0);
+    caches_.with_free(least + wanted, [&] {
+        const uint64_t free = next::Device::free_bytes();
+        how.gpu_spare = (int64_t) (free - std::min(free, least));
+        read = vision::read_video(path, how, film, err);
+    });
+    if (!read) throw Failure(err, true);
+    basalt::log::info(kTag, "video: %d frames of %dx%d as %dx%d, decoded in %.0f ms (%s)", (int) film.indices.size(), film.src_w, film.src_h,
+                      film.canvas.w, film.canvas.h, film.ms_total, film.decoder.c_str());
+    return {encode(patches_of(film)), vision::group_times(film.indices, film.fps)};
 }
 
 // ---- the drafter
@@ -352,8 +405,6 @@ void Session::load_state(int64_t pos, const uint8_t* from) {
     past_ = *past_in(s_, at), behind_ = {};
     c_ = {pos, 0, true};
 }
-
-std::vector<next::Picture> Session::encode(const std::vector<next::ImageFile>&) { throw Failure("this engine was started without --vision", true); }
 
 next::ExpertUse Session::expert_use() const {
     const next::ExpertCounts n = experts_->counts();

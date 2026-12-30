@@ -59,6 +59,7 @@ State lay_state(const Spec& s, const Settings& set, Cursor& c) {
     State o;
     o.cells = cache_cells(s, set);
     o.pages = take<int32_t>(c, o.cells / a.page_size);
+    if (set.pictures) o.places = take<int32_t>(c, o.cells * 3);
     for (int i = 0; i < s.attn_layers; ++i) {
         KvCache k;
         k.tail = take<float>(c, (a.idx_block - 1) * kIdxDim), k.dead = take<float>(c, kIdxDim), k.block_pos = take<int32_t>(c, 1);

@@ -6,6 +6,7 @@
 #include "models/qwen4exp/next/calc/state.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/picture.hpp"
 #include "next/calc/program.hpp"
 
 #include <algorithm>
@@ -157,7 +158,7 @@ void Reader::run_layer(const Pass& g, int layer, size_t chunk) {
     const ChunkAt at = g.at(chunk);
     float* const waits = g.waiting != nullptr ? g.waiting + at.row * s_.hyper() : nullptr;
     const bool last_layer = layer + 1 == (int) s_.layers.size();
-    if (layer == 0) card_.run(embed_program(g.c, b_, at));
+    if (layer == 0) card_.run(embed_program(g.c, b_, at, next::overlays_in(g.job.pictures, at.pos, at.rows, s_.width)));
     else if (waits != nullptr) card_.run(rows_in_program(s_, b_, at, waits));
     if (s_.layers[(size_t) layer].ngram)
         for (int i = g.first_slice[chunk], first = 0; i < g.first_slice[chunk + 1]; ++i) {

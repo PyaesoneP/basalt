@@ -8,6 +8,8 @@
 #include "next/act/expert_tiers.hpp"
 #include "next/calc/conversation.hpp"
 
+#include <functional>
+
 namespace basalt::next {
 
 class CacheRoom {
@@ -33,8 +35,12 @@ public:
     /// From now on `tiers` shares with the caches what the card has left but for `reserve`.
     Share share_with(ExpertTiers& tiers, uint64_t reserve);
 
+    /// `work` with `bytes` of the card free for what it allocates: what lacks comes out of the tier's last slots for the time.
+    void with_free(uint64_t bytes, const std::function<void()>& work);
+
 private:
     void back(int64_t cells, bool grow);
+    uint64_t tier_room(int64_t cells) const;
 
     const char* tag_;
     int64_t context_;

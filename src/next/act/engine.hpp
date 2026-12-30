@@ -32,6 +32,7 @@ public:
     /// The memory of a conversation at `pos`; what it has past that is given back when `shrink`.
     virtual void fit(int64_t pos, bool shrink) = 0;
     /// Rows [pos, pos + n) read, with memory for `total` rows from `pos` on, and the running state saved at each stop.
+    /// `pictures`: all of the conversation's from now on, those before `pos` too; `n` may be 0.
     virtual void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<Overlay>& pictures,
                       const Stops& stops, const ReadWatch& watch) = 0;
 

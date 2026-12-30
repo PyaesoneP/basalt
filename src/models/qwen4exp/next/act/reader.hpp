@@ -34,6 +34,7 @@ public:
         int64_t drafted_from = 0;    ///< the first position a draft after the prompt attends to
         Past past = kNoPast;         ///< the two tokens before
         float* last = nullptr;       ///< [hyper] on the card, for the last row's streams (null: no drafter)
+        std::vector<next::Overlay> pictures;
     };
     /// Reads the rows: the caches and the running state are then at the read's end.
     void read(const Card& c, const Job& job, const next::Stops& stops, const next::ReadWatch& watch);

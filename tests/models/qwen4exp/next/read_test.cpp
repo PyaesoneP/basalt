@@ -1,7 +1,8 @@
 // tests/models/qwen4exp/next/read_test.cpp - how the Qwen4 family reads a prompt in chunks: the sizes it is cut into, a
-// chunk's rows sorted by expert, its buffers, and the order of its programs.
+// chunk's rows sorted by expert, its buffers, the order of its programs, and the pictures among its rows.
 #include "models/qwen4exp/next/calc/expert_rows.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/pictures.hpp"
 #include "models/qwen4exp/next/calc/read.hpp"
 #include "models/qwen4exp/next/calc/read_sizes.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
@@ -142,6 +143,11 @@ void programs() {
         check(norms_next(s, l) == (l + 1 < (int) s.layers.size() && !s.layers[(size_t) l + 1].ngram), "the n-gram rows come before the next norm");
         check(update_program(c, b, here, l, false).size() == 2, "the experts' sum, and its way into the streams");
     }
+    const float* const px = (const float*) (1ull << 44);
+    const next::Program plain = embed_program(c, b, here, {}), seen = embed_program(c, b, here, {{100, 60, px, 10}});
+    const auto row = std::find_if(seen.begin(), seen.end(), [](const next::Step& i) { return i.op == next::Op::Copy; });
+    check(seen.size() == plain.size() + 1 && row != seen.end() && row->copy.to == b.update + 100 * s.width && row->copy.from == px &&
+              row->copy.bytes == (size_t) 60 * s.width * 4 && row + 2 == seen.end(), "a picture's rows take the place of its tokens' before the streams part");
     const std::vector<ExpertRows> list{{3, 0, 700}, {9, 700, 300}, {17, 1000, 24}};
     const next::Program two = batch_program(c, b, 5, list, {1, 3, 700, 324}, {4096, 8192});
     check(order(two, kMain).launches == 1 + 2 * 4, "a batch gathers its rows, then each expert is widened and multiplied");
@@ -169,12 +175,44 @@ void programs() {
     check(i.tokens == std::vector<int32_t>{5, 6, 7, 8} && i.step.size() == 12 && i.step[0] == 5000 && i.step[4] == 5001, "a group's tokens, the one after them, its steps");
 }
 
+void pictures() {
+    const Patches p = patches_of(vision::Image{640, 320, std::vector<uint8_t>((size_t) 640 * 320 * 3, 128)});
+    check(p.nx() == 20 && p.ny() == 10 && p.rows.size() == (size_t) p.tokens() * 4 * 768, "a picture is cut into patches of 16 pixels, four a token");
+    check(most_tokens({}) == vision::Geometry{}.min_tokens && most_tokens({p, {{32, 32}, {}}}) == 200, "the tower's room is for the largest");
+    vision::Video film;
+    film.canvas = {64, 32}, film.indices = {0, 12, 24}, film.frames.assign((size_t) 3 * 64 * 32 * 3, 7);
+    const std::vector<Patches> groups = patches_of(film);
+    check(groups.size() == 2 && groups[1].tokens() == 2 && groups[1].rows.size() == (size_t) 2 * 4 * 1536, "a video is cut two frames at a time");
+
+    const float* const px = (const float*) 4096;
+    const std::vector<int32_t> at = places_of({{2, 6, px, 3}}, 12);   // two tokens, a picture of 3 by 2, text
+    const auto is = [&](int64_t cell, int t, int h, int w) { return at[(size_t) cell * 3] == t && at[(size_t) cell * 3 + 1] == h && at[(size_t) cell * 3 + 2] == w; };
+    check(at.size() == 36 && is(1, 1, 1, 1) && is(2, 2, 2, 2) && is(4, 2, 2, 4) && is(7, 2, 3, 4) && is(8, 5, 5, 5) && is(11, 8, 8, 8),
+          "a picture's rows lie in height and width, and text goes on after its longer side");
+    const std::vector<int32_t> plain = places_of({}, 3);
+    check(plain == std::vector<int32_t>{0, 0, 0, 1, 1, 1, 2, 2, 2}, "without pictures a position is itself");
+
+    Flags f;
+    f.max_context = 131072;
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const auto places = [&] {
+        next::Cursor c{4096};
+        return lay_work(s, read_flags(f, s), c).state.places;
+    };
+    check(places() == nullptr, "no table without pictures");
+    f.vision_external = true;
+    check(places() != nullptr && !read_flags(f, s).tower && read_flags(f, s).refusal.empty(), "pictures encoded elsewhere need the table alone");
+    f.prefill_chunk = 0;
+    check(!read_flags(f, s).refusal.empty(), "windows take no pictures");
+}
+
 }  // namespace
 
 int main() {
     sorting();
     sizes();
     programs();
+    pictures();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
 }

@@ -349,13 +349,12 @@ void Server::go_back(const Text& prompt, const Resume& to) {
 }
 
 /// Reads the prompt but for its last token, which starts the first window, and keeps a checkpoint at each of its stops. The
-/// rows read before a stop came.
+/// rows read until the client's stop.
 int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
-    const int64_t n = (int64_t) j.prompt.ids.size(), last = n - 1;
-    if (from >= last) return n - from;
+    const int64_t n = (int64_t) j.prompt.ids.size(), last = n - 1, rows = std::max<int64_t>(0, last - from);
     int64_t reached = from;
-    const auto progress = [&](int64_t rows) {
-        reached = from + rows;
+    const auto progress = [&](int64_t done) {
+        reached = from + done;
         emit_text(progress_line(reached, from, n, ms_since(t0)));
         core::progress_beat();
     };
@@ -365,7 +364,7 @@ int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
             if (s > from && s <= last) stops.at.push_back(s), stops.to.push_back(checkpoints_.take());
     bool read = true;
     try {
-        engine_.read(j.prompt.ids.data() + from, last - from, from, last - from, j.overlays, stops, {progress, [&] { return halted(); }});
+        engine_.read(j.prompt.ids.data() + from, rows, from, rows, j.overlays, stops, {progress, [&] { return halted(); }});
     } catch (const Failure&) {
         read = false;
         if (!halted()) {
@@ -377,7 +376,7 @@ int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
         for (uint8_t* const block : stops.to) checkpoints_.give_back(block);
         return std::clamp<int64_t>(reached - from, 0, n - from);
     }
-    progress(last - from);
+    if (rows > 0) progress(rows);
     for (size_t i = 0; i < stops.at.size(); ++i) {
         Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + stops.at[i]}, {}};
         for (const Image& image : j.prompt.images)
