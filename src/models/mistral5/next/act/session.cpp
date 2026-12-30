@@ -240,6 +240,7 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
 void Session::save_state(int64_t pos, uint8_t* to) {
     settle_at(pos);
     card_.run(state_program(card(), to, set_.drafts > 0, true));
+    card_.finish(kMain);
 }
 
 void Session::load_state(int64_t pos, const uint8_t* from) {

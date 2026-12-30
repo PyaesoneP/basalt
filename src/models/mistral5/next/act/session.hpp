@@ -33,6 +33,7 @@ public:
     void draft_begin(int32_t anchor, int64_t pos, int n) override;
     next::Drafts draft_end(const std::function<bool(const float* chance, int made, int most)>& worth) override;
 
+    void save_state(int64_t pos, uint8_t* to) override;
     void load_state(int64_t pos, const uint8_t* from) override;
 
     std::vector<next::Picture> encode(const std::vector<next::ImageFile>& files) override;
@@ -49,7 +50,6 @@ private:
     void settle_at(int64_t pos);
     void forward(const int32_t* tokens, int rows, int64_t pos, int heads, const std::vector<Overlay>& pictures);
     void draft_step(int step);
-    void save_state(int64_t pos, uint8_t* to);
 
     std::unique_ptr<Model> model_;
     const Spec& s_;

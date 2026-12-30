@@ -49,7 +49,9 @@ public:
     /// The drafts, each step only while `worth` says a window can still hold the draft before it.
     virtual Drafts draft_end(const std::function<bool(const float* chance, int made, int most)>& worth) = 0;
 
-    /// The conversation at `pos` with the state a read saved there; its caches still hold the rows below.
+    /// The running state of the conversation at `pos`, there on return.
+    virtual void save_state(int64_t pos, uint8_t* to) = 0;
+    /// The conversation at `pos` with the state saved there; its caches still hold the rows below, or do again.
     virtual void load_state(int64_t pos, const uint8_t* from) = 0;
 
     /// The pictures of these image files, as the model reads them; refused by a model that was started without them.

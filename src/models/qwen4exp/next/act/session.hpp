@@ -43,6 +43,7 @@ public:
     void draft_begin(int32_t anchor, int64_t pos, int n) override;
     next::Drafts draft_end(const std::function<bool(const float* chance, int made, int most)>& worth) override;
 
+    void save_state(int64_t pos, uint8_t* to) override;
     void load_state(int64_t pos, const uint8_t* from) override;
 
     std::vector<next::Picture> encode(const std::vector<next::ImageFile>& files) override;
@@ -65,7 +66,6 @@ private:
     const int32_t* forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     const int32_t* launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     void draft_step(int step);
-    void save_state(int64_t pos, uint8_t* to);
     void read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const next::Stops& stops, const next::ReadWatch& watch);
 
     std::unique_ptr<Model> model_;

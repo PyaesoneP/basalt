@@ -270,7 +270,6 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
         if (watch.stop && watch.stop()) throw Failure("qwen4exp: the read was stopped");
         if (watch.progress) watch.progress(read);
     }
-    if (!stops.at.empty()) card_.finish(kMain);   // the saved states have landed
 }
 
 void Session::read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const next::Stops& stops, const next::ReadWatch& watch) {
@@ -342,6 +341,7 @@ void Session::save_state(int64_t pos, uint8_t* to) {
     finish_commit();
     card_.run(state_program(s_, work_.state, to, true));
     *past_in(s_, to) = past_;
+    card_.finish(kMain);
 }
 
 void Session::load_state(int64_t pos, const uint8_t* from) {
