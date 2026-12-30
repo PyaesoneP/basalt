@@ -26,6 +26,8 @@ public:
     virtual ~Engine() = default;
     virtual const EngineFacts& facts() const = 0;
 
+    /// Before a request: what the last ones taught of the experts is put to use.
+    virtual void rest() {}
     /// The memory of a conversation at `pos`; what it has past that is given back when `shrink`.
     virtual void fit(int64_t pos, bool shrink) = 0;
     /// Whether a read of `n` rows takes the prompt path, whose groups end only at its stops.

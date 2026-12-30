@@ -6,7 +6,7 @@ add_library(next_calc STATIC src/next/calc/expert_split.cpp src/next/calc/expert
 target_include_directories(next_calc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(next_calc PUBLIC core PRIVATE vision_core warnings)
 add_library(next_act STATIC src/next/act/device.cpp src/next/act/bell.cpp src/next/act/blob_copier.cpp src/next/act/generate.cpp
-  src/next/act/cpu_experts.cpp src/next/act/expert_tiers.cpp src/next/act/expert_start.cpp src/next/act/cache_room.cpp src/next/act/draws.cpp
+  src/next/act/cpu_experts.cpp src/next/act/expert_tiers.cpp src/next/act/expert_start.cpp src/next/act/cache_room.cpp src/next/act/drafting.cpp src/next/act/draws.cpp
   src/next/act/serve.cpp src/next/act/pipe.cpp src/next/act/checkpoints.cpp src/next/act/texts.cpp src/next/act/ram.cpp
   src/next/act/watchdog.cpp)
 target_link_libraries(next_act PUBLIC next_calc core tiers grammar tokenizer spec ${_gpu_runtime_target} PRIVATE warnings)

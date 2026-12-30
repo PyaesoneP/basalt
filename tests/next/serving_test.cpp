@@ -201,7 +201,7 @@ static void lines() {
     CHECK(u.card == 8 && u.all == 7 && u.offloaded == 6 && u.ram_blobs == 5 && u.file_blobs == 4 && u.file_mb == 3);
 
     EngineFacts f;
-    f.vocab = 9, f.context = 64, f.max_window = 4, f.info = "kv=fp8";
+    f.vocab = 9, f.context = 64, f.max_window = 4, f.drafts.most = 3, f.info = "kv=fp8";
     Options o;
     o.spec = 4;
     CHECK(start_lines(f, o, {2, 3}, true, "1.0", "abc", {{0, 1, 2, 5}, {7}}) ==

@@ -10,11 +10,20 @@
 
 namespace basalt::next {
 
+/// How windows take the model's drafts.
+struct DraftRule {
+    int most = 0;              ///< the drafter makes at most
+    bool by_time = true;       ///< as many as pay by the windows' measured times; else as long as all of them together are likely
+    float caution = 1;         ///< how much likelier than usual that has to be
+    bool repeats = false;      ///< also what followed an earlier repeat of the text
+};
+
 /// What the shared code has to know of a started model.
 struct EngineFacts {
     int64_t context = 0;       ///< positions a conversation can have
     int vocab = 0, width = 0;  ///< width: floats of a token's embedding row (a picture's rows have the same)
     int max_window = 1;        ///< rows of a window: the last token and its drafts
+    DraftRule drafts;
     size_t state_bytes = 0;    ///< the running state a checkpoint holds
     std::string info;          ///< what a client is told of it: key=value words
 };
@@ -34,6 +43,7 @@ struct Drawing {
     const int32_t* history = nullptr;
 };
 
+/// What the drafter made: the last one may be too unlikely to verify.
 struct Drafts {
     std::vector<int32_t> tokens;
     std::vector<float> chance;   ///< the drafter's own for each

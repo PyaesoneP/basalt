@@ -10,8 +10,8 @@
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/protocol.hpp"
-#include "basalt/spec/draft_policy.hpp"
 #include "next/act/checkpoints.hpp"
+#include "next/act/drafting.hpp"
 #include "next/act/pipe.hpp"
 #include "next/act/ram.hpp"
 #include "next/act/watchdog.hpp"
@@ -21,7 +21,6 @@
 #include "next/calc/reply.hpp"
 #include "next/calc/report.hpp"
 #include "next/calc/request.hpp"
-#include "program/serve/batch_plan.hpp"
 #include "program/serve/console_stats.hpp"
 
 #include <algorithm>
@@ -86,7 +85,7 @@ class Server {
 public:
     Server(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts)
         : engine_(engine), f_(engine.facts()), o_(o), ids_(ids), texts_(texts), checkpoints_(f_.state_bytes, checkpoints_kept(o, f_.state_bytes)),
-          policy_(f_.max_window), pipe_(texts, kHeldPrompts), ram_(platform::ram_reserve()) {}
+          drafting_(f_.drafts, f_.max_window, (int) o.suffix_draft, f_.context), pipe_(texts, kHeldPrompts), ram_(platform::ram_reserve()) {}
 
     /// Answers the next command; false when there is none, or it was QUIT.
     bool answer();
@@ -124,7 +123,7 @@ private:
     Texts& texts_;
     Checkpoints checkpoints_;
     std::unique_ptr<Text> live_;   // what the engine's caches hold up to its position; none while a request changes it
-    spec::DraftPolicy policy_;     // learns this machine's window times and the drafter's worth over all requests
+    Drafting drafting_;
     program::serve::ConsoleStats console_;
     Pipe pipe_;
     RamGuard ram_;
@@ -162,6 +161,7 @@ bool Server::command(const Command& c) {
     }
     for (const char* other : {"PROBE", "VRAM", "SLEEP", "WAKE", "SGEN", "SGENI", "BGEN", "BGENI"})
         if (name == other) throw Failure(name + ": this model does not take it", true);
+    engine_.rest();
     return request(c), true;
 }
 
@@ -410,14 +410,14 @@ Text Server::write(Job& j, Report& out) {
     engine_.set_bias(j.ask.bias.empty() ? nullptr : j.ask.bias.data());
     Drawing d{j.ask.how, nullptr};
     if (!j.ask.seeded) d.how.seed = (uint64_t) Clock::now().time_since_epoch().count();
-    const auto worth = [&](const float* chance, int made, int most) { return policy_.may_verify(chance, made, most); };
+    const auto worth = [&](const float* chance, int made, int most) { return drafting_.worth(chance, made, most); };
+    drafting_.begin(j.prompt.ids);
     std::vector<WidthTally> widths((size_t) f_.max_window + 1);
     Drafts drafts;
     while (r.finish == nullptr) {
         const Clock::time_point t0 = Clock::now();
         const int64_t at = (int64_t) r.held.size();
-        const int rows = r.windows == 0 ? 1 : policy_.window(drafts.chance.data(), (int) drafts.tokens.size());
-        const Window w = next_window(r, {}, drafts.tokens, (int) std::min<int64_t>(rows, f_.context - at));
+        const Window w = next_window(r, {}, drafting_.choose(drafts), (int) std::min<int64_t>(f_.max_window, f_.context - at));
         const std::vector<int32_t> history = penalty_history(r, w, d.how.penalty_last_n);
         d.how.counter = r.draws, d.history = history.empty() ? nullptr : history.data();
         if (console_.on) console_.lookups_begin(lookups());
@@ -431,15 +431,16 @@ Text Server::write(Job& j, Report& out) {
         if (j.ask.logprobs >= 0 && sent.count > 0)
             chances = engine_.logprobs(sent.first, {picks.begin() + sent.first, picks.begin() + sent.first + sent.count}, j.ask.logprobs);
         // the drafter starts first: the card works while the tokens go out
-        const bool drafts_next = r.finish == nullptr && f_.max_window > 1;
-        if (drafts_next) engine_.draft_begin(r.token, (int64_t) r.held.size(), program::serve::drafts_ahead(w.rows(), f_.max_window));
+        const int kept = std::max(0, last - w.forced);
+        drafting_.verified(kept, picks.data() + sent.first, sent.count);
+        const bool drafts_next = r.finish == nullptr && f_.drafts.most > 0;
+        if (drafts_next) engine_.draft_begin(r.token, (int64_t) r.held.size(), drafting_.ahead(w.rows()));
         emit_text(token_lines(picks.data(), sent, chances.empty() ? nullptr : chances.data(), j.ask.logprobs));
         core::progress_beat();
-        const Drafts used = std::exchange(drafts, drafts_next ? engine_.draft_end(worth) : Drafts{});
-        const int kept = std::max(0, last - w.forced);
+        drafts = drafts_next ? engine_.draft_end(worth) : Drafts{};
         if (r.windows > 1 && r.finish == nullptr) {   // the first window, and one that ends the reply, take another time
             const double ms = ms_since(t0);
-            policy_.observe_window(used.chance.data(), w.rows(), kept, ms);
+            drafting_.took(ms);
             WidthTally& t = widths[(size_t) w.rows()];
             ++t.windows, t.kept += kept, t.ms += ms;
         }

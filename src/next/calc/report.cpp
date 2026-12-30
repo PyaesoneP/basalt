@@ -27,7 +27,7 @@ std::string start_lines(const EngineFacts& f, const Options& o, const std::vecto
     for (const int32_t id : ends) ids += (ids.empty() ? "" : ",") + std::to_string(id);
     for (const std::vector<int>& g : l3) caches += (caches.empty() ? "" : ";") + ranges(g);
     return "INFO logit_bias=" + std::to_string(f.vocab) + " context=" + std::to_string(f.context) + " spec=" + std::to_string(o.spec) +
-           " mtp_max=" + std::to_string(f.max_window - 1) + " lookup=0 engine=" + version + "\n" +
+           " mtp_max=" + std::to_string(f.drafts.most) + " lookup=" + std::to_string(f.drafts.repeats ? o.suffix_draft : 0) + " engine=" + version + "\n" +
            "INFO eos_ids=" + ids + "\n" + (takes_text ? "INFO text_prompt=1\n" : "") +
            "INFO commit=" + commit + (caches.empty() ? "" : " cpu_l3=" + caches) + "\n" +
            (f.info.empty() ? "" : "INFO " + f.info + "\n");

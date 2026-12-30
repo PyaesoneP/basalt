@@ -27,7 +27,7 @@ constexpr int64_t kLayersFrom = 256;   // a read's rows from which copying whole
 
 Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
-      facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.drafts + 1, running_layout(s_, set_.drafts > 0).bytes(),
+      facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.drafts + 1, {set_.drafts}, running_layout(s_, set_.drafts > 0).bytes(),
              set_.kv == KvFmt::Fp8 ? "kv=fp8" : "kv=int8"},
       card_({kStreamCount, kPart0 + expert_parts(s_), {kStage}}), draws_(card_, (int) s_.vocab, kRows),
       caches_(kTag, set_.context, kCacheSteps) {
@@ -191,12 +191,10 @@ next::Drafts Session::draft_end(const std::function<bool(const float*, int, int)
         if (j >= launched_) draft_step(j);
         card_.finish(kMain);
         experts_->check();
-        out.chance.push_back(std::exp(drafted_lp_[j]));
-        if (!worth(out.chance.data(), j, asked_)) {   // this draft goes unverified, and so would every later one
-            steps_saved_ += asked_ - 1 - j;
-            break;
-        }
-        out.tokens.push_back(drafted_[j]);
+        out.tokens.push_back(drafted_[j]), out.chance.push_back(std::exp(drafted_lp_[j]));
+        if (worth(out.chance.data(), j, asked_)) continue;   // else no window holds this draft, nor a later one
+        steps_saved_ += asked_ - 1 - j;
+        break;
     }
     asked_ = launched_ = 0;
     return out;
