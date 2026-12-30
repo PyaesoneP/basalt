@@ -24,6 +24,8 @@ Flags flags_of(const next::Options& o) {
     f.mtp_window = o.mtp_window, f.expert_cache = o.expert_cache, f.reserve_mib = o.vram_reserve_mib;
     f.resident_budget = (uint64_t) (o.resident_budget_gib * (double) next::kGiB);
     f.resident_fits = !o.has("--resident-budget-gib");
+    f.rope = {o.rope_scaling, o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor, o.yarn_attn_factor,
+              o.yarn_beta_fast, o.yarn_beta_slow};
     f.prefill_chunk = o.prefill_chunk, f.prefill_layer_major = o.prefill_layer_major, f.short_read = o.short_read;
     f.direct_cache = (uint64_t) (o.direct_cache_gib * (double) next::kGiB), f.read_ahead = o.read_ahead == "gpu";
     f.vision = o.vision, f.vision_external = o.vision_external;

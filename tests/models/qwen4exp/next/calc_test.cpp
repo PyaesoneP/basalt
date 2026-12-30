@@ -215,6 +215,28 @@ void window() {
     check(reset_program(c).size() == 2 + 3 * 12, "a reset clears what positions carry on");
 }
 
+void ropes() {
+    using Type = bk::RopeScalingType;
+    Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    Flags f;
+    f.max_context = 131072;
+    const auto rope = [&] { return read_flags(f, s).rope; };
+    check(rope().type == Type::None && rope().freq_base == s.rope_base && rope().orig_ctx == (double) s.context, "a pack's own rotation");
+    f.rope.scale = 4;
+    check(rope().factor == 1, "without a type nothing scales");
+    s.rope_scaling = "yarn", s.rope_factor = 2, s.rope_trained = 32768, f.rope.scale = 0;
+    check(rope().type == Type::YaRN && rope().factor == 2 && rope().orig_ctx == 32768 && rope().ext_factor == 1, "scaled as the pack says");
+    f.rope.type = "linear", f.rope.scale = 3, f.rope.trained = 1000, f.rope.freq_base = 5000;
+    check(rope().type == Type::Linear && rope().factor == 3 && rope().orig_ctx == 1000 && rope().freq_base == 5000 && rope().ext_factor == 0, "a flag goes first");
+    check(read_flags(f, s).refusal.empty(), "and runs");
+    f.rope.scale = 0.5;
+    check(!read_flags(f, s).refusal.empty(), "it extends, or not at all");
+    f.rope = {}, s.rope_scaling = "longrope";
+    check(!read_flags(f, s).refusal.empty(), "a type the kernels do not know");
+    f.rope.type = "none";
+    check(rope().type == Type::None && read_flags(f, s).refusal.empty(), "but for the flag that turns it off");
+}
+
 void drafts() {
     const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
     const Spec& s = pack.spec;
@@ -358,6 +380,7 @@ int main() {
     settings();
     memory();
     window();
+    ropes();
     drafts();
     inputs();
     ngrams();

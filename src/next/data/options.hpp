@@ -33,6 +33,11 @@ struct Options {
     std::string read_ahead = "off";
     int64_t prefill_chunk = -1, prefill_layer_major = 32768, short_read = 64;
 
+    // positions past the trained ones
+    std::string rope_scaling;           ///< empty: as the pack says
+    double rope_scale = 0, rope_freq_base = 0, rope_freq_scale = 0, yarn_orig_ctx = 0;   ///< 0: the pack's
+    double yarn_ext_factor = -1, yarn_attn_factor = 1, yarn_beta_fast = 32, yarn_beta_slow = 1;
+
     // serving
     int64_t batch = 0;
     std::string kv_pool = "on", grammar = "off", more_samplers = "off";

@@ -18,12 +18,47 @@ std::string refusal(const Flags& f) {
     return {};
 }
 
+/// A flag goes before what the pack says, and that before the kernels' own. Without scaling the rotation is the trained one.
+bk::RopeScaling rope_of(const RopeFlags& f, const Spec& s) {
+    using Type = bk::RopeScalingType;
+    const auto first_of = [](double flag, double pack, double without) { return flag > 0 ? flag : pack > 0 ? pack : without; };
+    const std::string& type = f.type.empty() ? s.rope_scaling : f.type;
+    bk::RopeScaling r;
+    r.type = type == "linear" ? Type::Linear : type == "yarn" ? Type::YaRN : Type::None;
+    r.freq_base = first_of(f.freq_base, s.rope_base, r.freq_base);
+    r.orig_ctx = first_of(f.trained, s.rope_trained, (double) s.context);
+    if (r.type == Type::None) return r;
+    r.factor = first_of(f.scale, s.rope_factor, 1), r.freq_scale_in = f.freq_scale;
+    r.ext_factor = f.ext_factor >= 0 ? f.ext_factor : r.type == Type::YaRN ? 1 : 0;
+    r.attn_factor = f.attn_factor, r.beta_fast = f.beta_fast, r.beta_slow = f.beta_slow;
+    return r;
+}
+
+std::string rope_refusal(const RopeFlags& f, const Spec& s, const bk::RopeScaling& r) {
+    const std::string& pack = s.rope_scaling;
+    if (f.type.empty() && !pack.empty() && pack != "none" && pack != "linear" && pack != "yarn")
+        return "the pack's rope scaling is of type " + pack + ": none, linear or yarn";
+    if (f.scale > 0 && f.scale < 1) return "--rope-scale extends the context: 1 or more";
+    if (f.freq_base > 0 && f.freq_base <= 1) return "--rope-freq-base: above 1";
+    const char* const why = bk::rope_scaling_invalid(r);
+    return why == nullptr ? "" : std::string("the rope scaling does not work out: ") + why;
+}
+
 }  // namespace
 
 std::vector<next::Option> own_options() {
     using O = next::Options;
     return {
         {"--kv", &O::kv, "fp16|int8", "how the attention rows are kept (default fp16)"},
+        {"--rope-scaling", &O::rope_scaling, "none|linear|yarn", "extend the positions past the trained ones (default: as the pack says)"},
+        {"--rope-scale", &O::rope_scale, "F", "by so much (default the pack's, else 1)", 0, 1e6},
+        {"--rope-freq-base", &O::rope_freq_base, "N", "the frequency base (0 = the pack's)", 0, 1e12},
+        {"--rope-freq-scale", &O::rope_freq_scale, "F", "what the angles shrink by (0 = 1 / --rope-scale)", 0, 1e6},
+        {"--yarn-orig-ctx", &O::yarn_orig_ctx, "N", "the trained positions yarn goes by (0 = the pack's)", 0, 1e12},
+        {"--yarn-ext-factor", &O::yarn_ext_factor, "F", "how much of yarn's mix of frequencies (default -1: all of it for yarn)", -1, 1e6},
+        {"--yarn-attn-factor", &O::yarn_attn_factor, "F", "an extra scale of the rotated values (default 1)", 1e-6, 1e6},
+        {"--yarn-beta-fast", &O::yarn_beta_fast, "F", "where that mix starts (default 32)", 1e-6, 1e6},
+        {"--yarn-beta-slow", &O::yarn_beta_slow, "F", "and where it ends (default 1)", 1e-6, 1e6},
         {"--mtp-window", &O::mtp_window, "N", "the positions before its own a draft attends to (default 32768, 0 = all)", 0, 1ull << 40},
         {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk at most (default -1: chosen; 0: prompts read in windows)", -1, 32768},
         {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
@@ -39,7 +74,8 @@ Settings read_flags(const Flags& f, const Spec& s) {
     Settings set;
     set.refusal = refusal(f);
     set.context = f.max_context;
-    set.rope.freq_base = s.rope_base, set.rope.orig_ctx = (double) s.context;
+    set.rope = rope_of(f.rope, s);
+    if (set.refusal.empty()) set.refusal = rope_refusal(f.rope, s, set.rope);
     set.kv = f.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp16;
     if (f.spec >= 2) {
         const int rows = std::min(f.spec, bk::kVerifyMaxT);

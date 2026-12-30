@@ -41,6 +41,8 @@ struct Spec {
     int width = 0, heads = 0, delta_heads = 0, ff = 0, rank = 0, used = 0, experts = 0, vocab = 0;
     int64_t context = 0;                 ///< the positions the model was trained for
     double rope_base = 0;                ///< the rotary embedding's lowest frequency is 1 / rope_base
+    std::string rope_scaling;            ///< how the pack extends its positions past the trained ones, "" where it does not say
+    double rope_factor = 0, rope_trained = 0;   ///< by how much, and from how many (0: it does not say)
     std::vector<Layer> layers;
     int delta_layers = 0, attn_layers = 0;
     std::vector<bk::cpu::NativeFmt> expert_fmt;   ///< per layer

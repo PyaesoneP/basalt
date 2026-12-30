@@ -92,8 +92,10 @@ void read_widths(const Json& kv, Spec& s) {
     s.width = shape.embd, s.heads = shape.heads, s.delta_heads = shape.gdn_v, s.ff = shape.ff, s.rank = shape.lr, s.used = shape.k;
     s.experts = (int) number("expert_count");
     s.context = number("context_length");
-    const Json* const base = kv.get(s.arch + ".rope.freq_base");
-    s.rope_base = base ? base->num() : bk::RopeScaling{}.freq_base;
+    const auto real = [&](const char* key, double without) { const Json* j = kv.get(s.arch + key); return j ? j->num() : without; };
+    s.rope_base = real(".rope.freq_base", bk::RopeScaling{}.freq_base);
+    s.rope_factor = real(".rope.scaling.factor", 0), s.rope_trained = real(".rope.scaling.original_context_length", 0);
+    if (const Json* const type = kv.get(s.arch + ".rope.scaling.type")) s.rope_scaling = type->s;
     for (int l = 0; l < shape.layers; ++l) {
         const bool attention = l % 4 == 3;
         s.layers.push_back({attention ? Mixer::Attention : Mixer::DeltaNet, attention ? s.attn_layers++ : s.delta_layers++, l == 1});
