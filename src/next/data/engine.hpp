@@ -16,7 +16,15 @@ struct EngineFacts {
     int vocab = 0, width = 0;  ///< width: floats of a token's embedding row (a picture's rows have the same)
     int max_window = 1;        ///< rows of a window: the last token and its drafts
     size_t state_bytes = 0;    ///< the running state a checkpoint holds
-    std::string kv;            ///< the format of the attention rows
+    std::string info;          ///< what a client is told of it: key=value words
+};
+
+/// The routed experts since the start, by where they ran, and what they were read from.
+struct ExpertUse {
+    int64_t card = 0, all = 0;            ///< computed on the card from its VRAM; by the card or the CPU
+    int64_t offloaded = 0;                ///< read by the card over PCIe: not in `all`
+    int64_t ram_blobs = 0, file_blobs = 0;   ///< blobs the CPU took from the engine's RAM copy, from the file
+    double file_mb = 0;
 };
 
 /// How a window's rows are drawn. `how.counter`: the draw index of its first row; `history`: the tokens the penalties count,

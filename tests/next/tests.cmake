@@ -10,3 +10,5 @@ basalt_test(program_test cpu SOURCES tests/next/program_test.cpp LIBS next_calc 
 # the VRAM tier's changes against a plain model of slots
 basalt_test(vram_tier_test cpu SOURCES tests/next/vram_tier_test.cpp LIBS next_calc warnings)
 basalt_test(options_test cpu SOURCES tests/next/options_test.cpp LIBS next_calc core warnings)
+# the server's decisions: request lines, what of a prompt is held and read, a reply window by window, pictures, its lines
+basalt_test(serving_test cpu SOURCES tests/next/serving_test.cpp LIBS next_calc grammar warnings)

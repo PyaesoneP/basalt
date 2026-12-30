@@ -13,7 +13,7 @@ constexpr const char* kTag = "basalt mistral5";
 next::ModelTraits traits() {
     next::ModelTraits t;
     t.arch = "mistral5";
-    t.eos = {"</s>"}, t.turn = "[INST]", t.image_pad = "[IMG]";
+    t.eos = {"</s>"}, t.turn = "[INST]", t.turn_is_users = true, t.image_pad = "[IMG]";
     // a call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each with its own [TOOL_CALLS]
     t.tool_form.call_open = t.tool_form.trigger = "[TOOL_CALLS]", t.tool_form.fn_mid = "[ARGS]", t.tool_form.json_args = true;
     t.reply_form = {"[THINK]", "[/THINK]", true};

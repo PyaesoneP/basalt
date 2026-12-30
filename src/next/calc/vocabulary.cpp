@@ -32,10 +32,12 @@ TokenIds token_ids(const ModelTraits& m, const core::Json& vocabulary, const Opt
     ids.reply_role = id_of(vocabulary, m.reply_role);
     ids.image_pad = o.has("--image-pad-id") ? o.image_pad_id : id_of(vocabulary, m.image_pad);
     ids.video_pad = id_of(vocabulary, m.video_pad);
+    ids.tail_role = o.tail_role_token, ids.turn_is_users = m.turn_is_users;
     return ids;
 }
 
 std::string refusal(const Options& o, const ModelTraits& m, const TokenIds& ids) {
+    if (o.batch > 0 && m.max_slots == 1) return "--batch: " + m.arch + " serves one conversation at a time";
     if (o.batch > m.max_slots && !m.arch.empty())
         return "--batch " + std::to_string(o.batch) + ": " + m.arch + " batches at most " + std::to_string(m.max_slots) + " slots";
     if (o.kv_pool == "off" && o.batch <= 1) return "--kv-pool off takes --batch 2 or more";

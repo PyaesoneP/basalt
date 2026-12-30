@@ -1,0 +1,223 @@
+// The server's decisions: request lines, what of a prompt is held, where its read stops, a reply window by window, pictures
+// and the lines that go out.
+#include "basalt/kernels/logprobs.hpp"
+#include "next/calc/picture.hpp"
+#include "next/calc/prompt.hpp"
+#include "next/calc/reply.hpp"
+#include "next/calc/report.hpp"
+#include "next/calc/request.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+using namespace basalt;
+using namespace basalt::next;
+
+static int g_failed = 0;
+#define CHECK(x) do { if (!(x)) { std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); ++g_failed; } } while (0)
+using Ids = std::vector<int32_t>;
+
+static void request_lines() {
+    Request r = read_request("GEN 12 1,2,3", 100, false);
+    CHECK(r.error.empty() && r.max_new == 12 && r.prompt == "1,2,3" && r.how.greedy && !r.seeded && r.how.draw_drafts);
+    CHECK(r.logprobs == -1 && r.reply == -1 && r.how.top_p == 1 && r.how.top_k == 0 && r.how.penalty_repeat == 1);
+    r = read_request("GEN 5 temperature=0.7 top_k=40 seed=18446744073709551615 later=1 reply=9 logit_bias=3:-100,4:2.5 #7+1,2", 100, false);
+    CHECK(r.error.empty() && !r.how.greedy && r.how.temperature == 0.7f && r.how.top_k == 40 && r.how.seed == UINT64_MAX);
+    CHECK(r.seeded && !r.how.draw_drafts && r.reply == 9 && r.prompt == "#7+1,2");
+    CHECK(r.bias.size() == 100 && std::isinf(r.bias[3]) && r.bias[4] == 2.5f);
+    r = read_request("GENI 5 clip=1 /a/file.rec 1,2", 100, false);
+    CHECK(r.error.empty() && r.pictures == "/a/file.rec" && r.prompt == "1,2" && r.clip == 1);
+
+    const auto error = [](const std::string& keys, bool more = false) { return read_request("GEN 5 " + keys + " 1", 100, more).error; };
+    CHECK(read_request("GEN 0 1", 100, false).error == "bad request: max_new");
+    CHECK(read_request("GEN 5", 100, false).error == "bad request: prompt is empty");
+    CHECK(read_request("HELLO 1", 100, false).error.starts_with("expected: GEN"));
+    CHECK(error("temperature=-1") == "sampling temperature: a number >= 0" && error("temperature=nan") == error("temperature=-1"));
+    CHECK(error("top_p=0") == "sampling top_p: 0 < top_p <= 1" && error("top_p=1").empty());
+    CHECK(!error("penalty_last_n=4097").empty() && error("penalty_last_n=4096").empty() && !error("logprobs=21").empty());
+    CHECK(error("logit_bias=100:1").starts_with("logit_bias: "));
+    CHECK(error("tfs=0.5 top_k=20").ends_with("--more-samplers on") && error("tfs=0.5 top_k=20", true).empty());
+    CHECK(error("tfs=0.5", true).ends_with("need top_k 1..64") && error("sm_f=0.2 top_k=65", true).ends_with("needs top_k 1..64"));
+    CHECK(error("tfs=1 typ=0").empty());   // off
+}
+
+static void text_headers() {
+    CHECK(has_text("GENT 5 3") && has_text("PROMPT 3") && !has_text("GEN 5 3") && !has_text("PROMPTI 3"));
+    TextHeader h = read_text_header("GENT 24 temperature=0 clip=1 61 plain=4:9,20:31");
+    CHECK(h.error.empty() && h.command == "GEN 24 temperature=0 clip=1" && h.bytes == 61 && h.control_tokens);
+    CHECK((h.plain == std::vector<std::pair<size_t, size_t>>{{4, 9}, {20, 31}}));
+    h = read_text_header("SGENT 2 24 seed=4 7 sp=0");
+    CHECK(h.command == "SGEN 2 24 seed=4" && h.bytes == 7 && !h.control_tokens);
+    h = read_text_header("PROMPT 12");
+    CHECK(h.error.empty() && h.command.empty() && h.bytes == 12);
+    for (const char* bad : {"GENT 5", "GENT 5 x", "GENT 5 -3", "GENT 5 4294967296", "PROMPT "}) CHECK(!read_text_header(bad).error.empty());
+}
+
+static void held() {
+    const Text prompt{{1, 2, 3, 9, 9, 4, 5}, {{3, 77}}};
+    CHECK(continues({{1, 2, 3}, {}}, prompt) && continues({{1, 2, 3, 9, 9, 4}, {{3, 77}}}, prompt));
+    CHECK(!continues({{1, 2, 3, 9, 9, 4, 5}, {{3, 77}}}, prompt));   // the last token always starts the first window
+    CHECK(!continues({{1, 2, 4}, {}}, prompt) && !continues({{}, {}}, prompt));
+    CHECK(!continues({{1, 2, 3, 9, 9}, {{3, 78}}}, prompt) && !continues({{1, 2, 3, 9}, {}}, prompt));   // another picture
+
+    const Text live{{1, 2}, {}}, shorter{{1}, {}}, longer{{1, 2, 3}, {}}, other{{7}, {}};
+    Resume r = resume_point(&live, {&shorter, &other}, prompt);
+    CHECK(r.at == 2 && r.checkpoint == -1);
+    r = resume_point(&live, {&shorter, &longer, &other}, prompt);
+    CHECK(r.at == 3 && r.checkpoint == 1);
+    r = resume_point(nullptr, {&other}, prompt);
+    CHECK(r.at == 0 && r.checkpoint == -1);
+
+    CHECK(checkpoint_to_drop({5, 1, 3}, 4) == -1 && checkpoint_to_drop({}, 1) == -1);
+    CHECK(checkpoint_to_drop({1, 5, 3}, 3) == 2);   // the root stays though it is the oldest
+    CHECK(checkpoint_to_drop({4}, 1) == 0);
+}
+
+static void spelled_alike() {
+    // 10 spells "ab"; 11 "a", 12 "b", 13 "c"; 1 is a control token
+    const auto bytes = [](int32_t id) -> std::string_view { return id == 10 ? "ab" : id == 11 ? "a" : id == 12 ? "b" : id == 13 ? "c" : ""; };
+    const Text live{{1, 11, 12}, {}};
+    Respelled r = respelled(live, {{1, 10, 13}, {}}, 4, 100, bytes);
+    CHECK((r.ids == Ids{1, 11, 12, 13}) && r.until == 2 && r.longer == 1);
+    CHECK(respelled(live, {{1, 11, 12, 13}, {}}, 4, 100, bytes).ids.empty());        // the same already
+    CHECK(respelled(live, {{1, 13, 13}, {}}, 4, 100, bytes).ids.empty());            // another text
+    CHECK(respelled(live, {{1, 10, 13}, {}}, 4, 15, bytes).ids.empty());             // no room for one more
+    CHECK(respelled(live, {{1, 10, 13}, {{2, 5}}}, 4, 100, bytes).ids.empty());
+}
+
+static void stops() {
+    TokenIds t;
+    t.turn = 50, t.reply_role = 60, t.image_pad = 9;
+    // system (4 tokens), user, the model's header
+    const Text chat{{50, 61, 1, 2, 50, 62, 3, 4, 5, 50, 60}, {}};
+    TurnStops s = turn_stops(chat, 0, -1, t, 3);
+    CHECK(s.root == 4 && s.turn == 9 && s.media == -1);
+    CHECK((stop_positions(s) == std::vector<int64_t>{4, 9}));
+    CHECK(turn_stops(chat, 0, -1, t, 5).root == -1 && turn_stops(chat, 0, -1, t, 0).root == -1);   // too short, off
+    s = turn_stops(chat, 4, -1, t, 3);
+    CHECK(s.root == -1 && s.turn == 9);
+    CHECK(turn_stops(chat, 9, -1, t, 3).turn == -1);   // nothing opens after it
+    CHECK(turn_stops(chat, 0, 9, t, 3).turn == 4);     // the reply so far starts at 9: no turn in it
+    t.tail_role = 62;
+    CHECK(turn_stops(chat, 0, -1, t, 0).turn == 4);    // the short turn before the reply stays out
+    t.tail_role = -1, t.turn_is_users = true;
+    CHECK(turn_stops(chat, 0, -1, t, 3).turn == 10 && turn_stops(chat, 0, 8, t, 3).turn == 7);
+    CHECK(turn_stops(chat, 10, -1, t, 3).turn == -1);
+    const Text shown{{50, 9, 9, 9, 3, 4, 5}, {{1, 7}}};
+    s = turn_stops(shown, 0, -1, t, 0);
+    CHECK(s.media == 4 && s.turn == 6);
+    CHECK(turn_stops(shown, 4, -1, t, 0).media == -1);
+    CHECK((stop_positions({4, 4, 9}) == std::vector<int64_t>{4, 9}));
+}
+
+static void room() {
+    std::string why;
+    CHECK(room_to_write(10, 5, false, 23, why) == 5 && why.empty());
+    CHECK(room_to_write(10, 90, true, 23, why) == 5 && why.empty());
+    (void) room_to_write(10, 6, false, 23, why);
+    CHECK(why == "context_overflow prompt=10 max_new=6 context=23: prompt (10 tokens) + max_new (6) exceeds the context (23)");
+    why.clear();
+    (void) room_to_write(15, 6, true, 23, why);
+    CHECK(why == "context_no_room prompt=15 context=23: prompt (15 tokens) leaves no room to answer in the context (23)");
+}
+
+static void windows() {
+    Reply r;
+    r.held = {1, 2}, r.token = 3, r.most = 10;
+    const Ids ends = {99};
+    Window w = next_window(r, {}, {4, 5, 6}, 3);
+    CHECK((w.tokens == Ids{3, 4, 5}) && w.drafts() == 2);
+    CHECK((next_window(r, {}, {}, 4).tokens == Ids{3}));
+    CHECK((next_window(r, {7, 8}, {4}, 2).tokens == Ids{3, 7, 8}));   // the prompt's rows all run
+
+    const Ids good = {4, 9, 6};   // draft 4 stands, 5 does not
+    CHECK(last_standing(w, good.data()) == 1);
+    auto [a, sent] = after_window(r, w, good.data(), 1, false, ends);
+    CHECK(sent.first == 0 && sent.count == 2 && a.finish == nullptr && a.sent == 2 && a.draws == 2);
+    CHECK((a.held == Ids{1, 2, 3, 4}) && a.token == 9 && a.accepted == 1 && a.offered == 2 && a.windows == 1);
+
+    const Ids over = {4, 99, 6};   // the reply ends in the window's middle: no row past it stays
+    std::tie(a, sent) = after_window(r, w, over.data(), last_standing(w, over.data()), false, ends);
+    CHECK(sent.count == 2 && std::string(a.finish) == "stop" && (a.held == Ids{1, 2, 3, 4}));
+    r.most = 1;
+    std::tie(a, sent) = after_window(r, w, good.data(), 1, false, ends);
+    CHECK(sent.count == 1 && std::string(a.finish) == "length" && (a.held == Ids{1, 2, 3}) && a.token == 4);
+    r.most = 10;
+    std::tie(a, sent) = after_window(r, w, good.data(), 0, true, ends);   // the grammar allows nothing after pick 0
+    CHECK(sent.count == 1 && std::string(a.finish) == "error" && (a.held == Ids{1, 2, 3}));
+    std::tie(a, sent) = after_window(r, w, good.data(), -1, true, ends);
+    CHECK(sent.count == 0 && (a.held == Ids{1, 2, 3}));
+
+    w = next_window(r, {7}, {4}, 3);   // the prompt's last tokens in the first window: their picks are not sent
+    const Ids folded = {55, 4, 6};
+    CHECK(last_standing(w, folded.data()) == 2);
+    std::tie(a, sent) = after_window(r, w, folded.data(), 2, false, ends);
+    CHECK(sent.first == 1 && sent.count == 2 && (a.held == Ids{1, 2, 3, 7, 4}) && a.token == 6 && a.offered == 1);
+
+    CHECK((penalty_history(r, w, 4) == Ids{-1, 1, 2, 3, 1, 2, 3, 7, 2, 3, 7, 4}) && penalty_history(r, w, 0).empty());
+
+    CHECK(token_lines(folded.data(), {1, 2}, nullptr, 0) == "T 4\nT 6\n");
+    std::vector<float> rows((size_t) kernels::kLogprobStride, 0.f);
+    const int32_t next = 8;
+    rows[0] = -0.5f, rows[3] = -INFINITY;
+    std::memcpy(&rows[2], &next, 4);
+    CHECK(token_lines(folded.data(), {1, 1}, rows.data(), 1) == "P 4 -0.500000 8:-9999.000000\nT 4\n");
+}
+
+static void pictures() {
+    Picture p{2, 1, {1, 2, 3, 4, 5, 6}, 0}, q = p;
+    q.rows[0] = 7;
+    std::vector<uint8_t> file = picture_record(p, 3);
+    const std::vector<uint8_t> second = picture_record(q, 3);
+    file.insert(file.end(), second.begin(), second.end());
+    const Pictures all = read_records(file, 3);
+    CHECK(all.error.empty() && all.all.size() == 2 && all.all[1].rows == q.rows && all.all[0].nx == 2 && all.all[0].ny == 1);
+    CHECK(!read_records(file, 4).error.empty() && !read_records({1, 2, 3}, 3).error.empty());
+    file.pop_back();
+    CHECK(read_records(file, 3).error == "short embeddings file");
+
+    const Placed at = place_pictures({5, 9, 9, 6, 9, 9}, {9}, all);
+    CHECK(at.error.empty() && at.images.size() == 2 && at.images[0].start == 1 && at.images[1].start == 4);
+    CHECK(at.images[0].key != at.images[1].key && at.overlays[1].from == all.all[1].rows.data() && at.overlays[1].rows == 2);
+    CHECK(place_pictures({5, 9, 9, 6, 9, 9}, {9}, all).images == at.images);
+    CHECK(!place_pictures({5, 9, 9}, {9}, all).error.empty());
+}
+
+static void lines() {
+    Report r;
+    r.prompt = 100, r.reused = 60, r.read = 40, r.made = 8, r.windows = 5, r.offered = 6, r.accepted = 3;
+    r.prompt_ms = 200, r.decode_ms = 400, r.finish = "stop", r.experts = {30, 90, 10, 0, 0, 0}, r.checkpoints = 2;
+    CHECK(done_line(r) == "DONE 8 100 200.0 400.0 stop 3 6 60 30 90 0 0 0.0 40 10 5\n");
+    CHECK(progress_line(80, 60, 100, 100) == "PP 80 100 100 200.0\n");
+    CHECK(request_text(r) == "prompt 100 tokens = 60 reused + 40 read in 200 ms (200.0 tok/s), 8 generated in 400 ms (20.0 tok/s), "
+                             "drafts accepted 3 of 6, 2 checkpoints");
+    r.finish = "cancel", r.read = 7;
+    CHECK(request_text(r).find("+ 7 of 40 read") != std::string::npos && request_text(r).ends_with("(cancelled)"));
+    CHECK(expert_text({}).empty() && expert_text(r.experts).find("33.3% (30 hits / 90 lookups); 10 more") != std::string::npos);
+    CHECK(width_text({{}, {2, 0, 20}, {}, {4, 6, 80}}) == "windows of 1 rows: 2, 10.0 ms; 3 rows: 4, 20.0 ms, 75% of the drafts kept");
+    const ExpertUse u = used_since({9, 8, 7, 6, 5, 4}, {1, 1, 1, 1, 1, 1});
+    CHECK(u.card == 8 && u.all == 7 && u.offloaded == 6 && u.ram_blobs == 5 && u.file_blobs == 4 && u.file_mb == 3);
+
+    EngineFacts f;
+    f.vocab = 9, f.context = 64, f.max_window = 4, f.info = "kv=fp8";
+    Options o;
+    o.spec = 4;
+    CHECK(start_lines(f, o, {2, 3}, true, "1.0", "abc", {{0, 1, 2, 5}, {7}}) ==
+          "INFO logit_bias=9 context=64 spec=4 mtp_max=3 lookup=0 engine=1.0\nINFO eos_ids=2,3\nINFO text_prompt=1\n"
+          "INFO commit=abc cpu_l3=0-2,5;7\nINFO kv=fp8\n");
+}
+
+int main() {
+    request_lines();
+    text_headers();
+    held();
+    spelled_alike();
+    stops();
+    room();
+    windows();
+    pictures();
+    lines();
+    std::printf(g_failed ? "%d failures\n" : "serving_test: ok\n", g_failed);
+    return g_failed ? 1 : 0;
+}

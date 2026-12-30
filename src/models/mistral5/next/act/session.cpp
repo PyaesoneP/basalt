@@ -32,7 +32,7 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 Session::Session(std::unique_ptr<Model> model, ExpertsStart start)
     : model_(std::move(model)), s_(model_->spec()), set_(model_->settings()),
       facts_{set_.context, (int) s_.vocab, (int) s_.width, set_.drafts + 1, running_layout(s_, set_.drafts > 0).bytes(),
-             set_.kv == KvFmt::Fp8 ? "fp8" : "int8"},
+             set_.kv == KvFmt::Fp8 ? "kv=fp8" : "kv=int8"},
       card_(kStreamCount, kPart0 + expert_parts(s_), {kStage}) {
     const bool ranked = !start.ranking.empty();
     const MemoryPlan plan = plan_memory(s_, model_->weights(), set_, ranked, next::Device::free_bytes());

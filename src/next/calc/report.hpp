@@ -1,0 +1,23 @@
+// src/next/calc/report.hpp - the lines a server prints for its client and its log.
+#pragma once
+
+#include "next/data/options.hpp"
+#include "next/data/report.hpp"
+
+namespace basalt::next {
+
+/// The INFO lines of a start. `drafts`: the most a window has; `l3`: the processors that share each last-level cache.
+std::string start_lines(const EngineFacts& f, const Options& o, const std::vector<int32_t>& ends, bool takes_text,
+                        const std::string& version, const std::string& commit, const std::vector<std::vector<int>>& l3);
+/// `PP <at> <prompt> <ms> <tokens a second>`: the prompt is read as far as `at`, from `from`.
+std::string progress_line(int64_t at, int64_t from, int64_t prompt, double ms);
+std::string done_line(const Report& r);
+
+/// For the log: the request, its share of experts found in VRAM (empty without any), its windows by width.
+std::string request_text(const Report& r);
+std::string expert_text(const ExpertUse& u);
+std::string width_text(const std::vector<WidthTally>& by_rows);
+
+ExpertUse used_since(const ExpertUse& now, const ExpertUse& before);
+
+}  // namespace basalt::next
