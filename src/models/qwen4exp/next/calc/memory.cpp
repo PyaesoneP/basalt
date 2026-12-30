@@ -160,9 +160,35 @@ Exchange lay_exchange(const Spec& s, const Settings& set, Cursor& m) {
     return x;
 }
 
-ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group, bool several, Cursor& c) {
+namespace {
+
+/// A chunk's experts: their routing, the shared one's buffers, and those of a batch of pairs.
+void lay_read_experts(const Spec& s, int64_t R, ReadBuffers& o, Cursor& r) {
     constexpr int kBatchPairs = 16384;
-    const int64_t R = rows, E = s.width, V = s.value_cols(), P = R * s.used;
+    const int64_t E = s.width, P = R * s.used;
+    o.route = take<float>(r, R * s.experts), o.share = take<float>(r, P);
+    o.ids = take<int32_t>(r, P), o.pair_at = take<int32_t>(r, P), o.row_of = take<int32_t>(r, P);
+    o.shared_gate = take<float>(r, R * s.ff), o.shared_up = take<float>(r, R * s.ff), o.shared_hidden = take<uint16_t>(r, R * s.ff);
+    o.shared = take<float>(r, R * E), o.shared_weight = take<float>(r, R), o.pairs = take<float>(r, P * E);
+    const int64_t B = o.batch_pairs = (int) std::min(P, std::max<int64_t>(R, kBatchPairs));
+    o.hidden = take<uint16_t>(r, B * s.ff);
+    namespace fp4 = prefill::fp4;
+    if (!on_fp4_cores(s)) {
+        o.inputs = take<uint16_t>(r, B * E), o.ups = take<float>(r, B * 2 * s.ff);
+        o.expert_up = take<uint16_t>(r, 2ll * s.ff * E), o.expert_down = take<uint16_t>(r, E * s.ff);
+        return;
+    }
+    o.first_pair = take<int32_t>(r, s.experts + 1), o.blob_at = take<unsigned long long>(r, s.experts);
+    o.input_codes = take<uint8_t>(r, (int64_t) fp4::token_bytes(R, 2 * E)), o.input_scales = take<float>(r, R);
+    for (int32_t** at : {&o.batch_pair, &o.batch_tile, &o.batch_block}) *at = take<int32_t>(r, kExpertsTogether + 1);
+    o.hidden_codes = take<uint8_t>(r, (int64_t) fp4::a4_bytes(B, 2 * s.ff, kExpertsTogether));
+    o.hidden_scales = take<float>(r, (int64_t) fp4::scale_count(B, kExpertsTogether));
+}
+
+}  // namespace
+
+ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group, bool several, Cursor& c) {
+    const int64_t R = rows, E = s.width, V = s.value_cols();
     const bk::QsaShapes a = attention_shapes(s);
     ReadBuffers o;
     o.rows = rows;
@@ -207,25 +233,7 @@ ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group
         o.attended = reinterpret_cast<float*>(take<uint8_t>(r, (int64_t) o.attended_bytes));
         o.gated = take<uint16_t>(r, R * s.q_cols());
     });
-    step([&](Cursor& r) {
-        o.route = take<float>(r, R * s.experts), o.share = take<float>(r, P);
-        o.ids = take<int32_t>(r, P), o.pair_at = take<int32_t>(r, P), o.row_of = take<int32_t>(r, P);
-        o.shared_gate = take<float>(r, R * s.ff), o.shared_up = take<float>(r, R * s.ff), o.shared_hidden = take<uint16_t>(r, R * s.ff);
-        o.shared = take<float>(r, R * E), o.shared_weight = take<float>(r, R), o.pairs = take<float>(r, P * E);
-        const int64_t B = o.batch_pairs = (int) std::min(P, std::max<int64_t>(R, kBatchPairs));
-        o.hidden = take<uint16_t>(r, B * s.ff);
-        namespace fp4 = prefill::fp4;
-        if (!on_fp4_cores(s)) {
-            o.inputs = take<uint16_t>(r, B * E), o.ups = take<float>(r, B * 2 * s.ff);
-            o.expert_up = take<uint16_t>(r, 2ll * s.ff * E), o.expert_down = take<uint16_t>(r, E * s.ff);
-            return;
-        }
-        o.first_pair = take<int32_t>(r, s.experts + 1), o.blob_at = take<unsigned long long>(r, s.experts);
-        o.input_codes = take<uint8_t>(r, (int64_t) fp4::token_bytes(R, 2 * E)), o.input_scales = take<float>(r, R);
-        for (int32_t** at : {&o.batch_pair, &o.batch_tile, &o.batch_block}) *at = take<int32_t>(r, kExpertsTogether + 1);
-        o.hidden_codes = take<uint8_t>(r, (int64_t) fp4::a4_bytes(B, 2 * s.ff, kExpertsTogether));
-        o.hidden_scales = take<float>(r, (int64_t) fp4::scale_count(B, kExpertsTogether));
-    });
+    step([&](Cursor& r) { lay_read_experts(s, R, o, r); });
     step([&](Cursor& r) { (void) take<uint8_t>(r, (int64_t) ngram_row_bytes(s) + 4096); });   // (a row at least)
     o.region = reinterpret_cast<uint8_t*>(start.at), o.region_bytes = end - start.at;
     c.at = end;
