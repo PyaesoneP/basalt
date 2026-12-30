@@ -711,6 +711,7 @@ bool place_start(Loader& loader, const LoadPlan& plan, std::string& err) {
     if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
     LoadProgress::shares(plan.counted_by_target(main_card));
     const bool ok = loader.run(plan, err);
+    LoadProgress::pass_over();
     loader.release_staging();
     return ok;
 }

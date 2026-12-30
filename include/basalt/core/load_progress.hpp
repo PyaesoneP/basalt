@@ -132,6 +132,11 @@ public:
     }
     /// The start begins planning: the first line, before the total.
     static void planning() { basalt::log::info("basalt load", "planning"); }
+    /// The start's one pass is over: what is read later is not a part of its total.
+    static void pass_over() {
+        std::lock_guard<std::mutex> lk(weights_mu());
+        weights().announced = false;
+    }
     /// The load is over: the final line, done == total.
     static void complete() {
         std::lock_guard<std::mutex> lk(weights_mu());
