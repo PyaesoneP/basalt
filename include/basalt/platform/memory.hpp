@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace basalt::platform {
 
@@ -33,8 +34,11 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 /// The matching release for `alloc_aligned`. A null is fine.
 void free_aligned(void* p);
 
-/// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
+/// Hints to the OS to back [p, p + bytes) with transparent huge pages, from the start on as far as free ones go: for the
+/// rest the kernel would stop at every fault to compact memory. A hint, never an error; a null pointer is ignored.
 void advise_hugepages(void* p, uint64_t bytes);
+/// The free memory that lies in whole 2 MiB pages, of the text of /proc/buddyinfo.
+uint64_t free_hugepage_bytes(std::string_view buddyinfo);
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
