@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/conversation_buffer.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -84,7 +85,9 @@ struct PooledAlloc {
                 p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) at);
                 return r;
             }
-            return static_cast<T*>(::operator new(bytes, std::align_val_t(kAlign)));
+            void* const fresh = ::operator new(bytes, std::align_val_t(kAlign));
+            platform::advise_hugepages(fresh, bytes);   // (a fault for each small page takes longer than the copy)
+            return static_cast<T*>(fresh);
         }
         return static_cast<T*>(::operator new(bytes));
     }

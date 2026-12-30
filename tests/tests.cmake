@@ -64,6 +64,7 @@ basalt_test(host_registration_test gpu SOURCES tests/core/host_registration_test
 # only: CUDA is linked but never initialized) and its transfer-failure paths, and a snapshot round trip on a device
 add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp)
 target_include_directories(conversation_cache_test PRIVATE include)
+target_link_libraries(conversation_cache_test PRIVATE platform)
 basalt_cpu_test(NAME conversation_cache_test COMMAND conversation_cache_test)
 # the RAM copy's pack bound beside the adaptive swaps' free places (header-only sizing, no GPU, no file)
 add_executable(resident_pack_room_test tests/core/resident_pack_room_test.cpp)
