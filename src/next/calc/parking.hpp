@@ -20,4 +20,7 @@ Shelf shelf_for(const Leaving& c, const ParkingRules& r);
 /// The bytes a copy of these rows takes, with `states` running states of `state_bytes`.
 uint64_t parked_bytes(const std::vector<CacheRows>& caches, int64_t tokens, uint64_t state_bytes, int64_t states);
 
+/// The copies, none of which reaches across one of these addresses of a cache.
+std::vector<RowCopy> cut_at(const std::vector<const uint8_t*>& seams, const std::vector<RowCopy>& copies);
+
 }  // namespace basalt::next

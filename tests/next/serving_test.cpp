@@ -291,6 +291,11 @@ static void parking() {
     CacheRows r;
     r.keys.bytes = 100, r.index.bytes = 11;
     CHECK(parked_bytes({r, r}, 10, 1000, 3) == 222 + 3 * 1040);
+    // a copy across the seam of two kinds of memory is two; one that ends or starts there stays one
+    std::vector<uint8_t> cache(100), shelf(100);
+    const auto cut = cut_at({&cache[40]}, {{&cache[0], &shelf[0], 40}, {&cache[30], &shelf[5], 20}, {&cache[40], &shelf[60], 10}});
+    CHECK(cut.size() == 4 && cut[0].bytes == 40 && cut[1].bytes == 10 && cut[2].cache == &cache[40] && cut[2].ram == &shelf[15] && cut[2].bytes == 10 &&
+          cut[3].ram == &shelf[60] && cut[3].bytes == 10);
     Options o;
     o.conversation_cache_mib = 100, o.conversation_cache_disk_mib = 200, o.conversation_cache_min_free_mib = 10;
     const ParkingRules both = parking_rules(o, kGiB);

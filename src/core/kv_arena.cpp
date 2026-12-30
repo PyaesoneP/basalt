@@ -69,6 +69,13 @@ void KvArena::close() {
     pages_ = 0;
 }
 
+std::vector<const uint8_t*> KvArena::seams() const {
+    std::vector<const uint8_t*> at;
+    for (const Array& a : arrays_)
+        if (a.in_vram > 0 && a.in_vram < a.reserved) at.push_back(a.base + a.in_vram);
+    return at;
+}
+
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
     const int64_t pages = std::min<int64_t>(pages_, (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
     if (pages == 0) return 0;

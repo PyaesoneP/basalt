@@ -3,6 +3,7 @@
 // which the card and the CPU both reach at the arena's address.  Needs a CUDA device with virtual memory management
 // (exits 77 without one).
 #include "basalt/core/kv_arena.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -186,7 +187,46 @@ int main() {
             if (p[i] != 0) return fail("remapped host pages are zero");
         cudaFree(d);
     }
+    // one array with its first cells in VRAM and the others in page-locked RAM, beside one all in VRAM: one address range, copied
+    // across the seam both ways, each kind of memory counted alone, the tail given back alone
+    if (basalt::core::vmm::supported(basalt::core::vmm::Backing::Host)) {
+        constexpr int64_t kStep = 65536, kCtx = 4 * kStep;
+        constexpr uint64_t kRow = 256;
+        using Backing = basalt::core::vmm::Backing;
+        basalt::core::KvArena s;
+        if (!s.open({kRow, kRow}, kCtx, 1, err)) return fail("open split", err);
+        s.set_extent_cells(kStep);
+        s.set_in_ram_from(0, kStep);
+        const uint64_t card = kStep * kRow, whole = kCtx * kRow;
+        if (s.bytes_for(kCtx, Backing::Host) != whole - card || s.bytes_for(kCtx, Backing::Device) != whole + card)
+            return fail("split sizes");
+        if (s.grow_bytes(kStep, Backing::Host) != 0) return fail("the first cells take no RAM");
+        const size_t v0 = free_vram();
+        if (!s.map(kCtx, err) || s.cells() != kCtx) return fail("map split", err);
+        if (s.mapped_bytes(Backing::Host) != whole - card || s.mapped_bytes(Backing::Device) != whole + card)
+            return fail("split backing");
+        if (v0 - std::min(v0, free_vram()) > whole + card + (8u << 20)) return fail("the cells in RAM took VRAM");
+        uint8_t* const p = s.array(0);
+        if (s.seams() != std::vector<const uint8_t*>{p + card}) return fail("the seam");
+        if (!all(p, card, 0) || !all(p + card, whole - card, 0)) return fail("fresh split pages are zero");
+        // a kernel's one launch reads and writes both sides; the driver's copies take a side each
+        void* d = nullptr;
+        if (cudaMalloc(&d, (size_t) whole) != cudaSuccess || cudaMemset(d, 0x3c, (size_t) card) != cudaSuccess ||
+            cudaMemset((uint8_t*) d + card, 0x3d, (size_t) (whole - card)) != cudaSuccess)
+            return fail("fill split");
+        basalt::kernels::copy_from_mapped((float*) p, (const float*) d, (int64_t) (whole / 4), nullptr);
+        if (cudaMemset(d, 0, (size_t) whole) != cudaSuccess) return fail("clear");
+        basalt::kernels::copy_from_mapped((float*) d, (const float*) p, (int64_t) (whole / 4), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return fail("a kernel across the seam");
+        if (!all((const uint8_t*) d, card, 0x3c) || !all((const uint8_t*) d + card, whole - card, 0x3d)) return fail("read across the seam");
+        if (p[card] != 0x3d || p[whole - 1] != 0x3d) return fail("the card's bytes past the seam");
+        cudaFree(d);
+        if (!s.unmap(2 * kStep, err) || s.cells() != 2 * kStep || s.mapped_bytes(Backing::Host) != card)
+            return fail("give split back", err);
+        if (!all(p, card, 0x3c) || !all(p + card, card, 0x3d)) return fail("split cells kept");
+        if (!s.unmap(0, err) || s.mapped_bytes() != 0) return fail("unmap split", err);
+    }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
-              "on a grid; the same over page-locked RAM");
+              "on a grid; the same over page-locked RAM, and split between the two");
     return 0;
 }

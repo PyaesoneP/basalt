@@ -18,6 +18,7 @@
 #include "models/qwen4exp/next/calc/window.hpp"
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/parking.hpp"
 #include "next/calc/picture.hpp"
 #include "next/calc/program.hpp"
 #include "next/calc/read_plan.hpp"
@@ -302,7 +303,7 @@ void Session::read_layers(const int32_t* tokens, int64_t n, int64_t pos, int64_t
 
 void Session::copy_rows(const std::vector<next::RowCopy>& list, bool out) {
     Program p;
-    for (const next::RowCopy& c : list) out ? on(p).copy(c.ram, c.cache, c.bytes, Way::CardToHost) : on(p).copy(c.cache, c.ram, c.bytes, Way::HostToCard);
+    for (const next::RowCopy& c : next::cut_at(caches_.arrays().seams(), list)) out ? on(p).copy(c.ram, c.cache, c.bytes, Way::CardToHost) : on(p).copy(c.cache, c.ram, c.bytes, Way::HostToCard);
     card_.run(p);
     card_.finish(kMain);
 }

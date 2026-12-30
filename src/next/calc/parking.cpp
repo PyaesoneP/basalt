@@ -42,4 +42,15 @@ uint64_t parked_bytes(const std::vector<CacheRows>& caches, int64_t tokens, uint
     return bytes;
 }
 
+std::vector<RowCopy> cut_at(const std::vector<const uint8_t*>& seams, const std::vector<RowCopy>& copies) {
+    std::vector<RowCopy> out;
+    for (const RowCopy& c : copies) {
+        const auto seam = std::find_if(seams.begin(), seams.end(), [&](const uint8_t* at) { return at > c.cache && at < c.cache + c.bytes; });
+        const uint64_t first = seam == seams.end() ? c.bytes : (uint64_t) (*seam - c.cache);
+        out.push_back({c.cache, c.ram, first});
+        if (first < c.bytes) out.push_back({c.cache + first, c.ram + first, c.bytes - first});
+    }
+    return out;
+}
+
 }  // namespace basalt::next

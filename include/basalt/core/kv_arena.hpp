@@ -34,6 +34,9 @@ public:
     /// Of an arena in VRAM: array `i` has only its first `cells` cells there, to the nearest whole granule, and the others in
     /// page-locked RAM.  Before the first `map`.
     void set_in_ram_from(size_t i, int64_t cells);
+    /// The first address in RAM of each array that has cells in both. The driver's copies take one kind of memory each, so
+    /// one that reaches across such an address is two; kernels need not know.
+    std::vector<const uint8_t*> seams() const;
     /// `map` splits each array's new backing at the grid lines of `cells` cells (0: one mapping per call), so a mapping
     /// starts on a grid line or where an earlier `map` stopped; `unmap` gives back every mapping that starts at or above
     /// its cut, however few calls backed it.
