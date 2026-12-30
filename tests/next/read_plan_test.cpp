@@ -40,6 +40,22 @@ void reads() {
             check(g.pos + g.rows == at, "a group's rows");
         }
         check(at == pos + n && met == stops.size(), "the whole prompt, every stop");
+        std::vector<uint8_t> kept(stops.size());
+        Stops to{stops, {}};
+        for (uint8_t& k : kept) to.to.push_back(&k);
+        met = 0;
+        for (const ReadGroup& g : plan_read(pos, n, {}, rows, chunks, most))
+            for (const Chunk& c : g.chunks) {
+                int row = 0;
+                for (const Stretch& x : stretches(g.pos + c.row, c.rows, to)) {
+                    check(x.first == row && x.rows > 0, "a stretch follows the one before");
+                    row += x.rows;
+                    if (x.save != nullptr) check(x.save == to.to[met] && g.pos + c.row + row == stops[met++], "a stretch ends where its state is kept");
+                    else check(row == c.rows, "or with its chunk");
+                }
+                check(row == c.rows, "a chunk's rows, all of them");
+            }
+        check(met == stops.size(), "every state is kept once");
         size_t widest = 0;
         for (const ReadGroup& g : groups) widest = std::max(widest, g.chunks.size());
         check(read_ram_rows(groups, rows) == (int64_t) widest * rows, "RAM for the widest group's rows");

@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "models/qwen4exp/next/calc/parts.hpp"
+#include "models/qwen4exp/next/calc/state.hpp"
 #include "next/calc/memory.hpp"
 
 #include <algorithm>
@@ -75,19 +76,33 @@ struct Reading {
         main().launch<&pk::gr_write_norm_rs>(streams(), b.update, b.inject, kStreams, next->norm, kEps, b.rms, b.normed, true, at.rows, kHere, nullptr);
     }
 
-    void delta_net(const DeltaNetWeights& w, int index) const {
+    /// What the layer's mixer left up to the end of `x`, where it is kept.
+    void keep(const next::Stretch& x, int layer) const {
+        if (x.save == nullptr) return;
+        const Program saved = state_program(c.spec, c.state, x.save, true, layer);
+        p.insert(p.end(), saved.begin(), saved.end());
+    }
+
+    void delta_net(const LayerWeights& layer, int index) const {
         const Spec& s = c.spec;
+        const DeltaNetWeights& w = layer.delta;
         const int heads = s.delta_heads;
-        float* const state = c.state.delta + index * s.delta_floats();
+        const int64_t across = s.conv_cols(), V = s.value_cols();
+        float* const state = c.state.delta + layer.layer.state * s.delta_floats();
         product(w.qkv, b.mixed, b.qkv, at.rows);
         product(w.z, b.mixed, b.z, at.rows);
         product(w.alpha, b.mixed, b.alpha_beta, at.rows, 2 * heads);
         product(w.beta, b.mixed, b.alpha_beta + heads, at.rows, 2 * heads);
         main().launch<&bk::gdn_gates>(b.alpha_beta, w.dt, w.a, b.gate, b.beta, at.rows, kHere, heads);
-        main().launch<kDeltaConvolution>(state + s.delta_state(), b.qkv, w.conv, b.conv, at.rows, kHere, heads);
-        // (the convolution's input is the recurrence's scratch)
-        main().launch<&bk::gdn_recurrence>(state, b.conv, b.gate, b.beta, b.z, w.norm, kEps, b.qkv, b.value, b.value16, at.rows, kHere,
-                                           bk::GdnGate::Sigmoid, nullptr, nullptr, nullptr, heads);
+        for (const next::Stretch& x : at.stretches) {
+            const int64_t f = x.first;
+            main().launch<kDeltaConvolution>(state + s.delta_state(), b.qkv + f * across, w.conv, b.conv + f * across, x.rows, kHere, heads);
+            // (the convolution's input is the recurrence's scratch)
+            main().launch<&bk::gdn_recurrence>(state, b.conv + f * across, b.gate + f * heads, b.beta + f * heads, b.z + f * V, w.norm, kEps,
+                                               b.qkv + f * across, b.value + f * V, b.value16 + f * V, x.rows, kHere, bk::GdnGate::Sigmoid, nullptr,
+                                               nullptr, nullptr, heads);
+            keep(x, index);
+        }
         product(w.out, b.value16, b.update, at.rows);
     }
 
@@ -95,8 +110,10 @@ struct Reading {
         main().launch<&pk::kv_append>(k, v, rows, pos, c.state.pages, attention_shapes(c.spec).page_size, to.k, to.v, to.k_codes, to.v_codes,
                                       to.k_scales, to.v_scales, kHere, nullptr, nullptr);
     }
-    void attention(const AttentionWeights& w, const KvCache& cache) const {
+    void attention(const LayerWeights& layer, int index) const {
         const Spec& s = c.spec;
+        const AttentionWeights& w = layer.attn;
+        const KvCache& cache = c.state.kv[(size_t) layer.layer.state];
         const bk::QsaShapes a = attention_shapes(s);
         const int64_t T = at.rows;
         product(w.k, b.mixed, b.k, T);
@@ -112,8 +129,12 @@ struct Reading {
         main().launch<&pk::rope>(b.q, T, s.heads, kHeadDim, s.q_cols(), at.pos, c.rope);
         main().launch<&pk::rms_rows>(b.idx_q, w.idx_q_norm, T * kIdxHeads, kIdxDim, kIdxDim, kEps);
         main().launch<&pk::rope>(b.idx_q, T, kIdxHeads, kIdxDim, (int64_t) kIdxHeads * kIdxDim, at.pos, c.rope);
-        const bk::QsaIndexerBuffers index{cache.tail, cache.dead, cache.pooled, cache.block_pos};
-        main().launch<&bk::native_qsa_indexer_append_batch>(b.idx_k, T, at.pos, 0, w.idx_k_norm, kEps, index, a, c.state.cells, c.rope);
+        const bk::QsaIndexerBuffers keys{cache.tail, cache.dead, cache.pooled, cache.block_pos};
+        for (const next::Stretch& x : at.stretches) {
+            main().launch<&bk::native_qsa_indexer_append_batch>(b.idx_k + (int64_t) x.first * kIdxDim, x.rows, at.pos + x.first, 0, w.idx_k_norm, kEps,
+                                                                keys, a, c.state.cells, c.rope);
+            keep(x, index);
+        }
         select(cache, a);
         const int32_t* const step = b.step + at.row * bk::kStepCount;
         main().launch<&bk::qsa_prompt_attn_batch>(b.q, pools(c.state, cache), b.chosen, step, b.chosen_cells, a, b.attended, T);
@@ -219,8 +240,8 @@ Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& i
     const Reading r{c, b, at, p};
     const LayerWeights& w = c.w.layers[(size_t) layer];
     r.read(w.mixer_read, normed);
-    if (w.layer.mixer == Mixer::DeltaNet) r.delta_net(w.delta, w.layer.state);
-    else r.attention(w.attn, c.state.kv[(size_t) w.layer.state]);
+    if (w.layer.mixer == Mixer::DeltaNet) r.delta_net(w, layer);
+    else r.attention(w, layer);
     r.write(&w.ffn_read);
     r.read(w.ffn_read, true);
     const int64_t pairs = (int64_t) at.rows * c.spec.used;

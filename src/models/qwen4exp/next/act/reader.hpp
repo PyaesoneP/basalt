@@ -26,7 +26,7 @@ public:
     ~Reader();
 
     /// How a read of `n` rows would go now.
-    ReadSizes sizes(int64_t n, int cuts = 0) const { return read_sizes(model_.spec(), model_.settings(), n, cuts, experts_.tiers().slot_bytes()); }
+    ReadSizes sizes(int64_t n) const { return read_sizes(model_.spec(), model_.settings(), n, experts_.tiers().slot_bytes()); }
 
     struct Job {
         const int32_t* tokens = nullptr;
@@ -43,6 +43,7 @@ private:
     struct Pass;   // one group
     void run_group(const Pass& g);
     void run_layer(const Pass& g, int layer, size_t chunk);
+    void run_ngrams(const Pass& g, const ChunkAt& at, int slice);
     void run_experts(const Pass& g, int layer, const ChunkAt& at, bool last);
     void run_drafter(const Pass& g, const ChunkAt& at);
     void feed_whole();

@@ -37,7 +37,10 @@ struct Reader::Pass {
     float* waiting;                 ///< the chunks' streams between two layers (null: one chunk, on the card)
     std::vector<int> first_slice;   ///< [chunk] of the n-gram rows
     int64_t offset() const { return g.pos - job.pos; }
-    ChunkAt at(size_t i) const { return {g.chunks[i].rows, g.pos + g.chunks[i].row, g.chunks[i].row, waiting != nullptr ? (int) (i & 1) : 0}; }
+    ChunkAt at(size_t i) const {
+        const next::Chunk& ch = g.chunks[i];
+        return {ch.rows, g.pos + ch.row, ch.row, waiting != nullptr ? (int) (i & 1) : 0, next::stretches(g.pos + ch.row, ch.rows, stops)};
+    }
 };
 
 Reader::Reader(next::Device& card, Experts& experts, Ngrams& ngrams, const Model& model)
@@ -57,9 +60,8 @@ Reader::~Reader() { bk::row_blas_close(blas_); }
 void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const next::ReadWatch& watch) {
     const auto t0 = std::chrono::steady_clock::now();
     const next::BlobCopier::Totals before = experts_.copier().totals();
-    const auto cuts = std::count_if(stops.at.begin(), stops.at.end(), [&](int64_t at) { return at > job.pos && at < job.pos + job.rows; });
-    const ReadSizes sizes = this->sizes(job.rows, (int) cuts);
-    const std::vector<next::ReadGroup> groups = next::plan_read(job.pos, job.rows, stops.at, sizes.rows, sizes.chunks, sizes.group);
+    const ReadSizes sizes = this->sizes(job.rows);
+    const std::vector<next::ReadGroup> groups = next::plan_read(job.pos, job.rows, {}, sizes.rows, sizes.chunks, sizes.group);
     const bool several = std::any_of(groups.begin(), groups.end(), [](const next::ReadGroup& g) { return g.chunks.size() > 1; });
     for (size_t i = 0; i < stops.at.size(); ++i) *past_in(s_, stops.to[i]) = past_after(job.past, job.tokens, stops.at[i] - job.pos);
     std::exception_ptr failed;
@@ -139,11 +141,12 @@ void Reader::run_group(const Pass& group) {
     card_.upload(b_.tokens, in.tokens.data(), in.tokens.size() * 4);
     card_.upload(b_.step, in.step.data(), in.step.size() * 4);
     std::vector<NgramSlice> slices;
-    for (const next::Chunk& ch : g.g.chunks) {
+    for (size_t i = 0; i < g.g.chunks.size(); ++i) {
         g.first_slice.push_back((int) slices.size());
-        for (int r = 0; r < ch.rows; r += NgramSlices::kSliceRows) slices.push_back({ch.row + r, std::min(NgramSlices::kSliceRows, ch.rows - r)});
+        const ChunkAt at = g.at(i);
+        for (const next::Stretch& x : at.stretches)
+            for (int r = 0; r < x.rows; r += NgramSlices::kSliceRows) slices.push_back({at.row + x.first + r, std::min(NgramSlices::kSliceRows, x.rows - r)});
     }
-    g.first_slice.push_back((int) slices.size());
     slices_.open({tokens, tokens + g.g.rows}, past_after(g.job.past, g.job.tokens, g.offset()), std::move(slices));
     normed_ = false;
     for (int l = 0; l < (int) s_.layers.size(); ++l) {
@@ -160,23 +163,27 @@ void Reader::run_layer(const Pass& g, int layer, size_t chunk) {
     const bool last_layer = layer + 1 == (int) s_.layers.size();
     if (layer == 0) card_.run(embed_program(g.c, b_, at, next::overlays_in(g.job.pictures, at.pos, at.rows, s_.width)));
     else if (waits != nullptr) card_.run(rows_in_program(s_, b_, at, waits));
-    if (s_.layers[(size_t) layer].ngram)
-        for (int i = g.first_slice[chunk], first = 0; i < g.first_slice[chunk + 1]; ++i) {
-            const int rows = std::min(NgramSlices::kSliceRows, at.rows - first);
-            next::Program p = ngram_program(g.c, b_, at, first, rows, slices_.take(i));
-            next::on(p, kMain).signal(slices_.event_of(i));
-            card_.run(p);
-            slices_.copied(i);
-            first += rows;
-        }
+    if (s_.layers[(size_t) layer].ngram) run_ngrams(g, at, g.first_slice[chunk]);
     card_.run(mixer_program(g.c, b_, io_, at, layer, normed_));
     run_experts(g, layer, at, chunk + 1 == g.g.chunks.size());
     normed_ = waits == nullptr && norms_next(s_, layer);
     card_.run(update_program(g.c, b_, at, layer, normed_));
-    if (const int stop = g.g.chunks[chunk].stop; stop >= 0) card_.run(state_program(s_, g.c.state, g.stops.to[(size_t) stop], true, layer));
     if (last_layer && g.job.last != nullptr) run_drafter(g, at);
     else if (!last_layer && waits != nullptr) card_.run(rows_out_program(s_, b_, at, waits));
     if (last_layer && chunk + 1 == g.g.chunks.size() && g.after != nullptr && g.after->rows >= kWholeLayers) feed_whole();
+}
+
+/// The chunk's n-gram rows from slice `i` on.
+void Reader::run_ngrams(const Pass& g, const ChunkAt& at, int i) {
+    for (const next::Stretch& x : at.stretches) {
+        for (int r = 0; r < x.rows; r += NgramSlices::kSliceRows, ++i) {
+            next::Program p = ngram_program(g.c, b_, at, x.first + r, std::min(NgramSlices::kSliceRows, x.rows - r), slices_.take(i));
+            next::on(p, kMain).signal(slices_.event_of(i));
+            card_.run(p);
+            slices_.copied(i);
+        }
+        if (x.save != nullptr) card_.run(state_program(s_, g.c.state, x.save, true, kNgramPart));
+    }
 }
 
 void Reader::run_experts(const Pass& g, int layer, const ChunkAt& at, bool last) {

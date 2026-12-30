@@ -79,22 +79,21 @@ void sizes() {
     const Settings set = given();
     const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;
     for (const uint64_t tier : {0ull, 600ull << 20, 2ull << 30, 4ull << 30, 8ull << 30})
-        for (const int64_t n : {65, 300, 2000, 5000, 20000, 60000, 130000})
-            for (const int cuts : {0, 2}) {
-                const ReadSizes z = read_sizes(s, set, n, cuts, tier);
-                const std::string at = std::to_string(n) + " rows, " + std::to_string(cuts) + " cuts, " + std::to_string(tier >> 20) + " MiB";
-                check(z.rows > 0 || tier < 1ull << 30, "chunks fit: " + at);
-                if (z.rows == 0) continue;
-                check(z.bytes() <= tier * 85 / 100, "what is lent stays within the tier's share: " + at);
-                check(z.rows % 256 == 0 && z.group >= z.rows && z.group <= std::max<int64_t>(z.rows, set.read_group), "a chunk's and a group's rows: " + at);
-                check(z.chunks == 1 || (z.ring >= layer && (int64_t) z.chunks * z.rows >= z.group), "a layer's experts stay for all of a group's chunks: " + at);
-                check(z.buffers == next::measure([&](next::Cursor& c) { (void) lay_read(s, set, z.rows, z.group, z.chunks > 1, c); }), "the buffers' bytes: " + at);
-            }
-    check(read_sizes(s, set, 300, 0, 4ull << 30).chunks == 1 && read_sizes(s, set, 300, 0, 4ull << 30).rows == 512, "a short prompt is one chunk of its own size");
-    check(read_sizes(s, set, 60000, 0, 4ull << 30).chunks > 1, "a long one is several");
-    check(read_sizes(s, given(0), 5000, 0, 4ull << 30).rows == 0, "--prefill-chunk 0: none");
-    check(read_sizes(s, given(1000), 5000, 0, 4ull << 30).rows == 1000 && read_sizes(s, given(1000), 5000, 0, 4ull << 30).chunks == 5, "--prefill-chunk N: chunks of N");
-    check(read_sizes(s, given(-1, 0), 60000, 0, 4ull << 30).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
+        for (const int64_t n : {65, 300, 2000, 5000, 20000, 60000, 130000}) {
+            const ReadSizes z = read_sizes(s, set, n, tier);
+            const std::string at = std::to_string(n) + " rows, " + std::to_string(tier >> 20) + " MiB";
+            check(z.rows > 0 || tier < 1ull << 30, "chunks fit: " + at);
+            if (z.rows == 0) continue;
+            check(z.bytes() <= tier * 85 / 100, "what is lent stays within the tier's share: " + at);
+            check(z.rows % 256 == 0 && z.group >= z.rows && z.group <= std::max<int64_t>(z.rows, set.read_group), "a chunk's and a group's rows: " + at);
+            check(z.chunks == 1 || (z.ring >= layer && (int64_t) z.chunks * z.rows >= z.group), "a layer's experts stay for all of a group's chunks: " + at);
+            check(z.buffers == next::measure([&](next::Cursor& c) { (void) lay_read(s, set, z.rows, z.group, z.chunks > 1, c); }), "the buffers' bytes: " + at);
+        }
+    check(read_sizes(s, set, 300, 4ull << 30).chunks == 1 && read_sizes(s, set, 300, 4ull << 30).rows == 512, "a short prompt is one chunk of its own size");
+    check(read_sizes(s, set, 60000, 4ull << 30).chunks > 1, "a long one is several");
+    check(read_sizes(s, given(0), 5000, 4ull << 30).rows == 0, "--prefill-chunk 0: none");
+    check(read_sizes(s, given(1000), 5000, 4ull << 30).rows == 1000 && read_sizes(s, given(1000), 5000, 4ull << 30).chunks == 5, "--prefill-chunk N: chunks of N");
+    check(read_sizes(s, given(-1, 0), 60000, 4ull << 30).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
 }
 
 struct Order {
@@ -133,13 +132,20 @@ void programs() {
     const ReadBuffers b = lay_read(s, set, 1024, 3000, true, lent);
     const ReadExchange io = lay_read_exchange(s, 1024, mapped);
     check(b.streams[0] != nullptr && b.streams[1] != nullptr && b.batch_pairs >= 1024, "two sets of streams, and an expert that every row asks for");
-    const ChunkAt here{1000, 2048, 1024, 1};
+    std::vector<uint8_t> host(state_bytes(s)), later(state_bytes(s));
+    const ChunkAt here{1000, 2048, 1024, 1, {{0, 1000}}}, kept{1000, 2048, 1024, 1, {{0, 600, host.data()}, {600, 398, later.data()}, {998, 2}}};
     for (int l = 0; l < (int) s.layers.size(); ++l) {
         const next::Program p = mixer_program(c, b, io, here, l, false), normed = mixer_program(c, b, io, here, l, true);
         const Order main = order(p, kMain);
         check(main.signals == std::vector<int>{kRouted} && main.waits.empty() && p.size() == normed.size() + 1, "a layer up to its routing tells the host once");
         check(launches_of(p, "gdn_recurrence") == (s.layers[(size_t) l].mixer == Mixer::DeltaNet) &&
                   launches_of(p, "qsa_prompt_attn_batch") == (s.layers[(size_t) l].mixer == Mixer::Attention), "a layer's own mixer");
+        const bool delta = s.layers[(size_t) l].mixer == Mixer::DeltaNet;
+        const next::Program cut = mixer_program(c, b, io, kept, l, false);
+        const size_t saved = state_program(s, o.state, host.data(), true, l).size();
+        check(cut.size() == p.size() + 2 * saved + (delta ? 4 : 2), "at a save only what carries the state from row to row stops");
+        check(launches_of(cut, delta ? "gdn_recurrence" : "native_qsa_indexer_append_batch") == 3 && launches_of(cut, "row_product") == launches_of(p, "row_product"),
+              "and the products take all rows at once");
         check(norms_next(s, l) == (l + 1 < (int) s.layers.size() && !s.layers[(size_t) l + 1].ngram), "the n-gram rows come before the next norm");
         check(update_program(c, b, here, l, false).size() == 2, "the experts' sum, and its way into the streams");
     }
@@ -162,8 +168,8 @@ void programs() {
     check(launches_of(draft, "kv_append") >= 1 && order(draft, kMain).launches == (int) draft.size(), "the drafter's rows end in its cache");
     check(launches_of(draft, "gr_write") + launches_of(draft, "gr_write_norm_rs") == 0, "and nothing is written back");
 
-    std::vector<uint8_t> host(state_bytes(s));
     std::vector<const void*> whole, parts;
+    for (const next::Step& i : state_program(s, o.state, host.data(), true, kNgramPart)) parts.push_back(i.copy.to);
     for (const next::Step& i : state_program(s, o.state, host.data(), true)) whole.push_back(i.copy.to);
     for (int l = 0; l < (int) s.layers.size(); ++l)
         for (const next::Step& i : state_program(s, o.state, host.data(), true, l)) parts.push_back(i.copy.to);

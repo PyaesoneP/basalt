@@ -21,6 +21,19 @@ std::vector<ReadGroup> plan_read(int64_t pos, int64_t n, const std::vector<int64
     return groups;
 }
 
+std::vector<Stretch> stretches(int64_t pos, int rows, const Stops& stops) {
+    std::vector<Stretch> out;
+    int first = 0;
+    for (size_t i = 0; i < stops.at.size(); ++i) {
+        const int64_t to = stops.at[i] - pos;
+        if (to <= first || to > rows) continue;
+        out.push_back({first, (int) to - first, stops.to[i]});
+        first = (int) to;
+    }
+    if (first < rows) out.push_back({first, rows - first, nullptr});
+    return out;
+}
+
 int64_t read_ram_rows(const std::vector<ReadGroup>& groups, int rows) {
     size_t most = 0;
     for (const ReadGroup& g : groups) most = std::max(most, g.chunks.size());

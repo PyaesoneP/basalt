@@ -10,17 +10,20 @@
 #include "models/qwen4exp/next/data/card.hpp"
 #include "next/data/engine.hpp"
 #include "next/data/program.hpp"
+#include "next/data/read.hpp"
 
 #include <string>
 #include <vector>
 
 namespace basalt::qwen4exp {
 
-/// A chunk of a group: its rows, its first row's position and place in the group, and which set of streams is its own.
+/// A chunk of a group: its rows, its first row's position and place in the group, which set of streams is its own, and where
+/// among its rows the running state is kept: what carries it from row to row stops there, the rest takes all rows at once.
 struct ChunkAt {
     int rows = 0;
     int64_t pos = 0, row = 0;
     int half = 0;
+    std::vector<next::Stretch> stretches{};
 };
 
 /// Why chunks cannot run with these weights (empty: they can).
@@ -37,7 +40,7 @@ next::Program embed_program(const Card& c, const ReadBuffers& b, const ChunkAt& 
 /// The n-gram rows [first, first + rows) of a chunk, [rows][width] at `from` in page-locked RAM, into its streams.
 next::Program ngram_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, int first, int rows, const float* from);
 /// A layer's mixer, its routing (kRouted once ReadExchange::ids has it) and its shared expert. `normed`: the program before
-/// left the norm of the layer's first read.
+/// left the norm of the layer's first read. What the mixer leaves at the chunk's saves goes there.
 next::Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& io, const ChunkAt& at, int layer, bool normed);
 /// The pairs' order from ReadExchange to the card.
 next::Program order_program(const Spec& s, const ReadBuffers& b, const ReadExchange& io, int rows);
