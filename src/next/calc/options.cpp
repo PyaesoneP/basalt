@@ -31,13 +31,8 @@ const std::vector<Option> kTable = {
 
     {"--spec", &O::spec, "N", "windows of at most N tokens: the last accepted one and up to N - 1 drafts (0 or 1 = no drafts)", 0, 64},
     {"--suffix-draft", &O::suffix_draft, "N", "draft from an earlier repeat of the last N or more tokens when it pays (default 3, 0 = off)"},
-    {"--kv", &O::kv, "FORMAT", "how the attention rows are kept: fp8 (default) or int8", 0, 0, "mistral5"},
     {"--kv-resident", &O::kv_resident, "N", "the attention rows of the first N positions stay in VRAM, the others in page-locked RAM\n"
                                             "(default 0: all in VRAM)"},
-    {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk (default -1: chosen; 0: prompts read in windows)", -1,
-     32768, "mistral5"},
-    {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
-                                                            "experts are copied once per group (default 32768)", 0, 1ull << 40, "mistral5"},
 
     {"--expert-cache", &O::expert_cache, "N|auto", "experts kept in VRAM (default auto: what fits)"},
     {"--expert-profile", &O::expert_profile, "FILE", "the experts' ranking the start places from"},
@@ -104,15 +99,19 @@ bool put(Options& o, const Option& row, const std::string& text) {
 
 }  // namespace
 
-const std::vector<Option>& option_table() { return kTable; }
+const std::vector<Option>& shared_options() { return kTable; }
 
-Options read_options(const std::vector<std::string>& args, const std::string& arch) {
+Options read_options(const std::vector<std::string>& args, const std::vector<Option>& own) {
+    const auto find = [&](const std::string& name) -> const Option* {
+        for (const std::vector<Option>* table : {&kTable, &own})
+            for (const Option& row : *table)
+                if (name == row.name) return &row;
+        return nullptr;
+    };
     Options o;
     for (size_t i = 0; i < args.size() && o.error.empty(); ++i) {
-        const auto row = std::find_if(kTable.begin(), kTable.end(), [&](const Option& r) {
-            return args[i] == r.name && (*r.arch == '\0' || arch == r.arch);
-        });
-        if (row == kTable.end()) {
+        const Option* const row = find(args[i]);
+        if (row == nullptr) {
             o.error = "unknown argument: " + args[i];
             break;
         }
@@ -125,14 +124,21 @@ Options read_options(const std::vector<std::string>& args, const std::string& ar
     return o;
 }
 
-std::string option_help() {
+std::string option_help(const std::vector<ModelTraits>& models) {
     std::string out;
-    for (const Option& row : kTable) {
-        if (*row.help == '\0') continue;
-        std::string line = std::string("  ") + row.name + (*row.value ? " " : "") + row.value;
-        line += line.size() < 30 ? std::string(30 - line.size(), ' ') : "\n" + std::string(30, ' ');
-        for (const char* c = row.help; *c; ++c) line += *c == '\n' ? "\n" + std::string(30, ' ') : std::string(1, *c);
-        out += line + "\n";
+    const auto list = [&](const std::vector<Option>& rows) {
+        for (const Option& row : rows) {
+            if (*row.help == '\0') continue;
+            std::string line = std::string("  ") + row.name + (*row.value ? " " : "") + row.value;
+            line += line.size() < 30 ? std::string(30 - line.size(), ' ') : "\n" + std::string(30, ' ');
+            for (const char* c = row.help; *c; ++c) line += *c == '\n' ? "\n" + std::string(30, ' ') : std::string(1, *c);
+            out += line + "\n";
+        }
+    };
+    list(kTable);
+    for (const ModelTraits& m : models) {
+        out += "\nOf " + m.arch + " alone:\n";
+        list(m.options);
     }
     return out;
 }

@@ -3,6 +3,7 @@
 
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "next/data/options.hpp"
 
 #include <cstddef>
 #include <string>
@@ -22,6 +23,7 @@ struct ModelTraits {
     program::grammar::ReplyForm reply_form;
     std::string pretokenizer;          ///< its name in the pack's tokenizer.json
     void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;   ///< the text into the pieces BPE merges
+    std::vector<Option> options;       ///< the command line's options that only this model takes
     bool whole_pieces = false;         ///< a piece that is a vocabulary entry is that token
 };
 

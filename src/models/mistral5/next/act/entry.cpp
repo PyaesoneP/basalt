@@ -1,5 +1,6 @@
 // src/models/mistral5/next/act/entry.cpp - Mistral 5 as the program starts it.
 #include "models/mistral5/next/act/session.hpp"
+#include "models/mistral5/next/calc/settings.hpp"
 #include "pretok_cased.hpp"
 
 namespace basalt::mistral5 {
@@ -17,6 +18,7 @@ next::ModelTraits traits() {
     t.split = [](const char* text, size_t size, std::vector<size_t>& ends) {
         program::tokenizer::pretok_cased(text, size, ends, {false, true});
     };
+    t.options = own_options();
     return t;
 }
 

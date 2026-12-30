@@ -40,6 +40,12 @@ std::vector<ModelEntry> models() {
     };
 }
 
+std::string help() {
+    std::vector<ModelTraits> traits;
+    for (const ModelEntry& m : models()) traits.push_back(m.traits);
+    return option_help(traits);
+}
+
 /// The model --model names: its entry and its vocabulary; an empty entry without --model.
 struct Named {
     ModelEntry entry;
@@ -106,9 +112,9 @@ int run(const std::vector<std::string>& args) {
     for (size_t i = 0; i + 1 < args.size(); ++i)
         if (args[i] == "--model") path = args[i + 1];
     const Named model = find_model(path);
-    const Options o = read_options(args, model.entry.traits.arch);
-    if (o.help) return log::raw_text(option_help()), 0;
-    if (!o.error.empty()) return log::error(kTag, "%s", o.error.c_str()), log::raw_text(option_help()), 2;
+    const Options o = read_options(args, model.entry.traits.options);
+    if (!o.error.empty() && !o.help) log::error(kTag, "%s", o.error.c_str());
+    if (o.help || !o.error.empty()) return log::raw_text(help()), o.help ? 0 : 2;
     const TokenIds ids = token_ids(model.entry.traits, model.vocabulary, o);
     if (const std::string why = refusal(o, model.entry.traits, ids); !why.empty()) throw Failure(why);
     if (!choose_card(o, model.entry.traits)) return 0;

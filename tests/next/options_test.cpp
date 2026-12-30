@@ -12,28 +12,32 @@ static int g_failed = 0;
 
 static void values() {
     const Options o = read_options({"--model", "m.basalt", "--max-new", "7", "--serve", "--seed", "18446744073709551615",
-                                    "--resident-budget-gib", "7.5", "--expert-cache", "auto", "--grammar", "on"}, "");
+                                    "--resident-budget-gib", "7.5", "--expert-cache", "auto", "--grammar", "on"}, {});
     CHECK(o.error.empty() && o.model == "m.basalt" && o.max_new == 7 && o.serve && o.seed == UINT64_MAX);
     CHECK(o.resident_budget_gib == 7.5 && o.expert_cache == -1 && o.grammar == "on");
     CHECK(o.has("--seed") && !o.has("--max-context") && o.max_context == 8192);
-    CHECK(read_options({"--expert-cache", "600"}, "").expert_cache == 600);
-    CHECK(read_options({"--slots", "4"}, "").batch == 4);
-    CHECK(read_options({"-h"}, "").help);
+    CHECK(read_options({"--expert-cache", "600"}, {}).expert_cache == 600);
+    CHECK(read_options({"--slots", "4"}, {}).batch == 4);
+    CHECK(read_options({"-h"}, {}).help);
 }
 
 static void refused() {
-    const auto error = [](std::vector<std::string> args, const char* arch = "") { return read_options(args, arch).error; };
+    const auto error = [](std::vector<std::string> args, std::vector<Option> own = {}) { return read_options(args, own).error; };
     CHECK(error({"--max-neww", "3"}) == "unknown argument: --max-neww");
     CHECK(error({"--max-new"}) == "--max-new needs a value");
     CHECK(!error({"--max-new", "3x"}).empty() && !error({"--max-new", "-1"}).empty() && !error({"--max-new", "auto"}).empty());
     CHECK(!error({"--top-p", "0"}).empty() && !error({"--top-p", "nan"}).empty() && error({"--top-p", "1"}).empty());
     CHECK(!error({"--grammar", "maybe"}).empty() && !error({"--pool-affinity", ""}).empty());
-    CHECK(!error({"--prefill-chunk", "128"}).empty() && error({"--prefill-chunk", "128"}, "mistral5").empty());
+    const std::vector<Option> own = {{"--prefill-chunk", &Options::prefill_chunk, "N", "its own", 0, 256}};
+    CHECK(!error({"--prefill-chunk", "128"}).empty() && error({"--prefill-chunk", "128"}, own).empty() && !error({"--prefill-chunk", "512"}, own).empty());
 }
 
 static void help() {
-    const std::string text = option_help();
-    for (const Option& row : option_table()) CHECK(*row.help == '\0' || text.find(std::string("  ") + row.name) != std::string::npos);
+    ModelTraits m;
+    m.arch = "some", m.options = {{"--its-own", &Options::kv, "WORD", "a model's own"}};
+    const std::string text = option_help({m});
+    CHECK(text.find("Of some alone:\n  --its-own WORD") != std::string::npos);
+    for (const Option& row : shared_options()) CHECK(*row.help == '\0' || text.find(std::string("  ") + row.name) != std::string::npos);
 }
 
 static void ids() {
@@ -49,12 +53,12 @@ static void ids() {
     m.arch = "some", m.eos = {"</s>", "<gone>"}, m.turn = "[INST]", m.image_pad = "<|pad*|>";
     const TokenIds pack = token_ids(m, vocabulary, {});
     CHECK(pack.eos == std::vector<int32_t>{2} && pack.turn == 3 && pack.image_pad == 10 && pack.video_pad == -1);
-    const Options given = read_options({"--eos-ids", "5,6", "--turn-token", "8", "--serve"}, "");
+    const Options given = read_options({"--eos-ids", "5,6", "--turn-token", "8", "--serve"}, {});
     const TokenIds own = token_ids(m, vocabulary, given);
     CHECK((own.eos == std::vector<int32_t>{5, 6}) && own.turn == 8 && refusal(given, m, own).empty());
-    CHECK(!refusal(read_options({"--serve"}, ""), m, {}).empty());
-    CHECK(!refusal(read_options({"--batch", "2"}, ""), m, pack).empty());
-    CHECK(!refusal(read_options({"--kv-pool", "off"}, ""), m, pack).empty());
+    CHECK(!refusal(read_options({"--serve"}, {}), m, {}).empty());
+    CHECK(!refusal(read_options({"--batch", "2"}, {}), m, pack).empty());
+    CHECK(!refusal(read_options({"--kv-pool", "off"}, {}), m, pack).empty());
 }
 
 int main() {

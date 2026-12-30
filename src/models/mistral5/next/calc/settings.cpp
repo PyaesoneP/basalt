@@ -22,6 +22,16 @@ std::string refusal(const Flags& f, const Spec& s) {
 
 }  // namespace
 
+std::vector<next::Option> own_options() {
+    using O = next::Options;
+    return {
+        {"--kv", &O::kv, "FORMAT", "how the attention rows are kept: fp8 (default) or int8"},
+        {"--prefill-chunk", &O::prefill_chunk, "N", "the rows of a prompt chunk (default -1: chosen; 0: prompts read in windows)", -1, 32768},
+        {"--prefill-layer-major", &O::prefill_layer_major, "N", "read a prompt in groups of up to N rows, each layer by layer, so a layer's\n"
+                                                                "experts are copied once per group (default 32768)", 0, 1ull << 40},
+    };
+}
+
 Settings read_flags(const Flags& f, const Spec& s) {
     constexpr int kChunk = 512;   // a read waits on the pack's reads, not on the chunk's width: the VRAM tier takes the rest
     Settings set;

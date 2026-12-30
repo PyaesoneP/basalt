@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace basalt::next {
@@ -46,6 +47,15 @@ struct Options {
 
     std::string error;             ///< why the command line is no start
     bool has(const char* name) const { return given.count(name) != 0; }
+};
+
+/// An option as the command line and the help have it.
+struct Option {
+    const char* name;                     ///< "--max-new"
+    std::variant<bool Options::*, int64_t Options::*, uint64_t Options::*, double Options::*, std::string Options::*> to;
+    const char* value;                    ///< its value in the help, "a|b" for one of these words; "" for a switch
+    const char* help;
+    double least = 0, most = 1ull << 53;  ///< a number's range
 };
 
 }  // namespace basalt::next
