@@ -40,7 +40,10 @@ template <class... T> struct Plain<std::tuple<T...>> {
 /// Appends steps on one stream of a program.
 class On {
 public:
-    On(Program& p, int stream) : p_(p), stream_((uint8_t) stream) {}
+    On(Program& p, int stream, Start start = Start::After) : p_(p), stream_((uint8_t) stream), start_(start) {}
+
+    /// The same stream, its launches starting as `start` says.
+    On starting(Start start) const { return {p_, stream_, start}; }
 
     /// `Fn(args..., stream)`.
     template <auto Fn, class... A> void launch(A&&... args) const {
@@ -67,12 +70,14 @@ private:
         Step& s = p_.emplace_back();
         s.op = op;
         s.stream = stream_;
+        s.start = op == Op::Launch ? start_ : Start::After;
         s.event = 0;
         s.name = name;
         return s;
     }
     Program& p_;
     uint8_t stream_;
+    Start start_;
 };
 
 inline On on(Program& p, int stream = 0) { return {p, stream}; }

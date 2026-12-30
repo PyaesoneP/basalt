@@ -34,10 +34,15 @@ struct Fill {
     int value;
 };
 
+/// When a launch step's kernels may start (pdl.hpp): once the stream's earlier work is done, or during the tail of the
+/// kernel before each. OverlapInner: the step's first one waits, since what is before it is a copy, a wait or no such kernel.
+enum class Start : uint8_t { After, Overlap, OverlapInner };
+
 /// One step on stream `stream`. Signal marks `event` once the stream reaches it, Wait holds the stream until then.
 struct Step {
     Op op;
     uint8_t stream;
+    Start start;
     uint16_t event;
     std::string_view name;   ///< the kernel's, empty for the others
     union {

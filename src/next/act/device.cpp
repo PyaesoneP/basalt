@@ -1,6 +1,8 @@
 // src/next/act/device.cpp - see device.hpp.
 #include "next/act/device.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -70,7 +72,11 @@ void Device::run(const Program& p) {
     for (const Step& s : p) {
         const cudaStream_t st = streams_[s.stream];
         switch (s.op) {
-        case Op::Launch: s.launch.call(s.launch.args, st); break;
+        case Op::Launch: {
+            const kernels::PdlScope overlap(s.start != Start::After, s.start == Start::OverlapInner);
+            s.launch.call(s.launch.args, st);
+            break;
+        }
         case Op::Copy: {
             const Copy& c = s.copy;
             const cudaMemcpyKind way = c.way == Way::CardToCard ? cudaMemcpyDeviceToDevice

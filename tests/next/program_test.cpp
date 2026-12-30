@@ -50,6 +50,14 @@ void programs() {
     check(p[4].op == Op::Copy && c.rows == 3 && c.bytes == 10 && c.to_pitch == 100 && c.from_pitch == 200 && c.way == Way::HostToCard,
           "a copy of rows");
     check(p[5].op == Op::Fill && p[5].fill.bytes == 12 && p[5].fill.value == 1, "a fill");
+    Program q;
+    const On main = on(q, 1), chain = main.starting(Start::Overlap);
+    main.starting(Start::OverlapInner).launch<&second_kernel>(1);
+    chain.launch<&second_kernel>(2);
+    chain.wait(3);
+    main.launch<&second_kernel>(4);
+    check(q[0].start == Start::OverlapInner && q[1].start == Start::Overlap && q[1].stream == 1 && q[2].start == Start::After &&
+              q[3].start == Start::After, "launches carry when they may start, and the stream they came from keeps its own");
     const Program moved = p;
     for (const Step& s : moved)
         if (s.op == Op::Launch) s.launch.call(s.launch.args, (void*) 77);
