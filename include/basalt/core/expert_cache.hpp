@@ -61,6 +61,7 @@ struct CardExperts {
     int64_t slots = 0;
     std::vector<int32_t> slot_of;   ///< [layer * n_expert + expert] its slot, or kNotResident
     bool filled = false;            ///< every one of them has landed
+    std::vector<const uint8_t*> at = {};   ///< [slot] its bytes on the card, to copy from (empty: the files are read again)
 };
 
 class ExpertCache {

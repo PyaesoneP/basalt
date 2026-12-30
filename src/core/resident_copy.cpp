@@ -209,7 +209,7 @@ bool ResidentCopy::plan_cache_complement(
     }
 
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
-    const uint64_t lend_room = what_fits ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
+    const uint64_t lend_room = detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the
@@ -376,10 +376,16 @@ bool ResidentCopy::plan_cache_complement(
     // not placed at all.
     const int load_file = !map_.in_place() ? (map_.fd() >= 0 ? load_plan.file_fd(map_.fd()) : load_plan.file(map_.path())) : -1;   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
+    struct FromCard { uint8_t* to; const uint8_t* from; uint64_t bytes; };
+    std::vector<FromCard> from_card;
     for (int64_t layer = 0; layer < map_.n_layers(); ++layer)
         for (int64_t expert = 0; expert < map_.n_expert(); ++expert) {
             const size_t index = (size_t) layer * (size_t) map_.n_expert() + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
+            if (on_gpu[index] && !held.at.empty()) {
+                from_card.push_back({(uint8_t*) host + offsets[index], held.at[(size_t) held.slot_of[index]], map_.layer_blob_bytes()[(size_t) layer]});
+                continue;
+            }
             if (map_.in_place()) {   // EXL3: each role is read from its checkpoint file into its place of the copy
                 FilePiece roles[3];
                 const int np = map_.pieces(layer, expert, roles);
@@ -408,6 +414,15 @@ bool ResidentCopy::plan_cache_complement(
                                             lend_from_slot, arena != nullptr && pin,
                                             register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
+    if (!from_card.empty())
+        load_plan.after_reads([list = std::move(from_card)](std::string& e) {
+            cudaError_t failed = cudaSuccess;
+            for (const FromCard& c : list)
+                if (failed == cudaSuccess) failed = cudaMemcpyAsync(c.to, c.from, (size_t) c.bytes, cudaMemcpyDeviceToHost, nullptr);
+            if (const cudaError_t done = cudaStreamSynchronize(nullptr); failed == cudaSuccess) failed = done;
+            if (failed != cudaSuccess) e = std::string("FileExpertSource: experts copied from the card: ") + cudaGetErrorString(failed);
+            return failed == cudaSuccess;
+        });
     complement_arena_ = arena;
     complement_allocation_ = std::move(allocation);
     complement_host_ = host;
