@@ -89,6 +89,9 @@ private:
     void land();
     void fill(const std::vector<InSlot>& list);
     void change(TierChange c);
+    void start_reading(const std::vector<InSlot>& list);
+    void copy_in(const std::vector<InSlot>& list);
+    void fill_beside(std::vector<InSlot> experts);
     void check_first_slot(const InSlot& p);
 
     Device& card_;

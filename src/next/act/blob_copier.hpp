@@ -1,9 +1,11 @@
 // src/next/act/blob_copier.hpp - expert blobs from wherever the source has them into the card's memory.
 //
 // Reader threads bring the blobs into page-locked buffers ahead of their copies (prefill::Stager): from the drive around
-// the OS's file cache, or from RAM when the RAM tier or at least half of the file cache's pages have them.
+// the OS's file cache, or from RAM when the RAM tier, the application cache or at least half of the file cache's pages have
+// them.
 //
-// Threads: the stager's readers. One thread at a time calls a copier.
+// Threads: the stager's readers. One thread at a time calls a copier; the one that computes experts on the CPU calls start(),
+// for a slot of the application cache may be one it still reads into.
 #pragma once
 
 #include "basalt/core/file_expert_source.hpp"
@@ -34,6 +36,7 @@ public:
         double wait_s = 0;
         uint64_t bytes = 0;
         int64_t cached = 0, missing_pages = 0;
+        int64_t warm = 0;   ///< blobs the RAM tier or the application cache held
     };
     Totals totals() const { return totals_; }
 
@@ -43,6 +46,7 @@ private:
     core::FileExpertSource& src_;
     std::vector<uint64_t> layer_bytes_;
     std::vector<Blob> reading_;
+    std::vector<const uint8_t*> warm_;   // [blob] where the source has it in RAM, or null
     prefill::Stager stager_;
     std::vector<unsigned char> pages_;
     Totals totals_;

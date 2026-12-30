@@ -98,6 +98,8 @@ public:
     /// The blob's bytes in the mapped pack (in place, read as touched), or null when it has none.
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const { return map_.mapped_blob(layer, expert); }
     const uint8_t* warm_blob(int64_t layer, int64_t expert) override;
+    /// Whether what warm_blob gave is the expert's still: a cache slot may have gone to another since.
+    bool still_warm(int64_t layer, int64_t expert, const uint8_t* at);
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override { return ram_.pinned(layer, expert); }
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;

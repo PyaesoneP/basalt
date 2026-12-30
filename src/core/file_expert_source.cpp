@@ -463,6 +463,13 @@ const uint8_t* FileExpertSource::warm_blob(int64_t layer, int64_t expert) {
     return cache_.slot(h).data;
 }
 
+bool FileExpertSource::still_warm(int64_t layer, int64_t expert, const uint8_t* at) {
+    if (resident_blob(layer, expert) == at) return true;
+    std::lock_guard<std::recursive_mutex> dl(cache_.mutex());
+    const int h = cache_.on() ? cache_.find(layer * map_.n_expert() + expert) : -1;
+    return h >= 0 && !cache_.being_read(h) && cache_.slot(h).data == at;
+}
+
 // A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
 // that does not fit is dropped (the pages are then read on first touch, as without the advice).
 struct FileExpertSource::AdviseWorker {

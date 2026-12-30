@@ -96,8 +96,9 @@ void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const
     const next::BlobCopier::Totals now = experts_.copier().totals();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt qwen4exp", "prompt: %lld rows in %.2f s (%.0f rows/s), %d a chunk, %d chunks a group; %.1f GiB of experts into the card, "
-                      "%.2f s of that waiting on the drive", (long long) job.rows, s, (double) job.rows / std::max(s, 1e-9), sizes.rows, sizes.chunks,
-                      (double) (now.bytes - before.bytes) / (double) next::kGiB, now.wait_s - before.wait_s);
+                      "%lld of them from RAM, %.2f s of that waiting for them", (long long) job.rows, s, (double) job.rows / std::max(s, 1e-9), sizes.rows, sizes.chunks,
+                      (double) (now.bytes - before.bytes) / (double) next::kGiB, (long long) (now.warm - before.warm),
+                      now.wait_s - before.wait_s);
 }
 
 void Reader::close() {

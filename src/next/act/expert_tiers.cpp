@@ -69,17 +69,17 @@ void ExpertTiers::land() {
     publish();
 }
 
-void ExpertTiers::fill(const std::vector<InSlot>& list) {
+// ---- copies into slots
+
+void ExpertTiers::start_reading(const std::vector<InSlot>& list) {
     std::vector<Blob> blobs;
     for (const InSlot& p : list) blobs.push_back({p.layer, p.expert});
-    constexpr size_t kAtOnce = 0xffff;   // the jobs a copier takes
-    for (size_t at = 0; at < list.size(); at += kAtOnce) {
-        const size_t n = std::min(kAtOnce, list.size() - at);
-        copier_.start({blobs.begin() + (ptrdiff_t) at, blobs.begin() + (ptrdiff_t) (at + n)});
-        for (size_t i = 0; i < n; ++i)
-            copier_.copy((int) i, (uint64_t) base() + tier_.at[(size_t) list[at + i].slot], card_.stream(m_.fills));
-        copier_.stop();
-    }
+    copier_.start(blobs);
+}
+
+void ExpertTiers::copy_in(const std::vector<InSlot>& list) {
+    for (size_t i = 0; i < list.size(); ++i) copier_.copy((int) i, (uint64_t) base() + tier_.at[(size_t) list[i].slot], card_.stream(m_.fills));
+    copier_.stop();
     Program p;
     on(p, m_.fills).signal(m_.filled);
     card_.run(p);
@@ -88,7 +88,12 @@ void ExpertTiers::fill(const std::vector<InSlot>& list) {
 /// A change of the tier while no window runs, its experts copied in at once.
 void ExpertTiers::change(TierChange c) {
     tier_ = std::move(c.tier);
-    if (!c.fill.empty()) fill(c.fill);
+    constexpr size_t kAtOnce = 0xffff;   // the jobs a copier takes
+    for (size_t at = 0; at < c.fill.size(); at += kAtOnce) {
+        const std::vector<InSlot> part(c.fill.begin() + (ptrdiff_t) at, c.fill.begin() + (ptrdiff_t) std::min(at + kAtOnce, c.fill.size()));
+        start_reading(part);
+        copy_in(part);
+    }
     if (tier_.filling.empty()) return publish();
     land();
 }
@@ -97,11 +102,16 @@ void ExpertTiers::admit(const std::vector<int32_t>& routed, int most) {
     if (tier_.slots == 0) return;
     TierChange c = next::admit(std::move(tier_), routed, most);
     tier_ = std::move(c.tier);
-    if (c.fill.empty()) return;
-    filler_ = std::thread([this, list = std::move(c.fill)] {
+    if (!c.fill.empty()) fill_beside(std::move(c.fill));
+}
+
+/// The same while windows run: they read these experts there after the next settle().
+void ExpertTiers::fill_beside(std::vector<InSlot> experts) {
+    start_reading(experts);
+    filler_ = std::thread([this, list = std::move(experts)] {
         try {
             card_.use_here();
-            fill(list);
+            copy_in(list);
         } catch (const std::exception& e) {
             fill_failed_ = e.what();
         }
