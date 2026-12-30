@@ -3,6 +3,8 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
@@ -54,6 +56,28 @@ struct Parts {
         bk::HcFusedArgs h = read(r, nullptr);
         h.apply = true, h.bo_prev = s.update, h.inj_prev = s.ffn_inject, h.mixed = s.final, h.xq = s.blocks;
         return h;
+    }
+    /// A DeltaNet's recurrence from `state`; where its rows' records go is the caller's to say.
+    bk::DecRecArgs recurrence(const DeltaNetWeights& w, const float* state) const {
+        bk::DecRecArgs a;
+        a.state = state, a.conv_w = w.conv, a.x = s.mixed;
+        a.w_alpha = w.alpha.w16(), a.w_beta = w.beta.w16(), a.ab_f16 = w.alpha.type == kTypeF16;
+        a.dt = w.dt, a.ssm_a = w.a, a.z = s.z, a.gamma = w.norm, a.yq = s.blocks;
+        a.C = (int) c.spec.conv_cols(), a.n_embd = c.spec.width, a.h_k = kDeltaKeys, a.h_v = c.spec.delta_heads, a.eps = kEps;
+        return a;
+    }
+    /// An attention's queries and its indexer's, turned to the positions of `at`'s rows.
+    bk::QsaDecQPost queries(const AttentionWeights& w, const Scratch& at) const {
+        bk::QsaDecQPost q;
+        q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = at.pos, q.q_norm = w.q_norm;
+        q.q_idx = s.idx_q, q.pos_i = at.pos_i, q.idx_q_norm = w.idx_q_norm, q.eps = kEps;
+        return q;
+    }
+    bk::QsaAttnPools pools(const KvCache& k) const {
+        bk::QsaAttnPools a;
+        a.k_pool = k.k, a.v_pool = k.v, a.k_q = k.k_codes, a.v_q = k.v_codes;
+        a.k_scale = k.k_scales, a.v_scale = k.v_scales, a.page_table = c.state.pages;
+        return a;
     }
     void shared_expert(next::On to, const FfnWeights& w) const {
         bk::NativeSharedWeights by;

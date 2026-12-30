@@ -1,6 +1,7 @@
 // src/models/qwen4exp/next/calc/memory.cpp - see memory.hpp.
 #include "models/qwen4exp/next/calc/memory.hpp"
 
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -16,37 +17,9 @@ using next::take;
 
 namespace {
 
-int64_t blocks_of(int64_t rows, int64_t cols) { return (int64_t) bk::native_q8_1_bytes((int) cols, (int) rows); }
+constexpr uint64_t kPrograms = 96 * next::kMiB;
 
-Scratch lay_scratch(const Spec& s, const Settings& set, Cursor& c) {
-    const int64_t R = set.rows, E = s.width, P = R * s.used;
-    const bk::QsaShapes a = attention_shapes(s);
-    Scratch o;
-    o.rows = set.rows;
-    o.tokens = take<int32_t>(c, R), o.step = take<int32_t>(c, R * bk::kStepCount);
-    o.pos = take<int32_t>(c, R * (s.heads + kKvHeads + kIdxHeads)), o.pos_k = o.pos + R * s.heads, o.pos_i = o.pos_k + R * kKvHeads;
-    for (float** p : {&o.embedded, &o.mixed, &o.update, &o.shared, &o.ngram, &o.ngram_value, &o.final}) *p = take<float>(c, R * E);
-    for (float** p : {&o.streams, &o.normed, &o.ngram_key}) *p = take<float>(c, R * s.hyper());
-    for (float** p : {&o.mixer_inject, &o.ffn_inject, &o.rms}) *p = take<float>(c, R * kStreams);
-    o.ngram_work = take<float>(c, 2 * R * s.hyper());
-    o.low = take<float>(c, R * s.rank);
-    o.blocks = take<uint8_t>(c, blocks_of(std::max<int64_t>(R, kDraftColumns), std::max<int64_t>({E, s.value_cols(), s.q_cols()})));
-    o.z = take<float>(c, R * s.value_cols());
-    o.q_gate = take<float>(c, 2 * R * s.q_cols()), o.q = take<float>(c, R * s.q_cols());
-    o.k = take<float>(c, R * s.kv_cols()), o.v = take<float>(c, R * s.kv_cols());
-    o.idx_q = take<float>(c, R * kIdxHeads * kIdxDim);
-    o.idx_blocks = cache_cells(s, set) / a.idx_block + 2, o.chosen_cells = bk::qsa_selection_width(bk::kTopkMaxCells, a);
-    o.scores = take<float>(c, R * o.idx_blocks), o.chosen = take<int32_t>(c, R * o.chosen_cells);
-    o.attn_work = take<float>(c, R * (int64_t) bk::qsa_decode_attn_scratch_floats(o.chosen_cells, a));
-    o.attended = take<float>(c, R * s.q_cols()), o.gated = take<float>(c, R * s.q_cols());
-    o.route = take<float>(c, R * s.experts), o.share = take<float>(c, P), o.ids = take<int32_t>(c, P);
-    o.expert_blocks = take<uint8_t>(c, blocks_of(R, E)), o.shared_blocks = take<uint8_t>(c, blocks_of(R, std::max(E, (int64_t) s.ff)));
-    o.expert_work = reinterpret_cast<float*>(take<uint8_t>(c, (int64_t) bk::native_expert_scratch_bytes(P, s.ff)));
-    o.pairs = take<float>(c, P * E);
-    o.shared_hidden = take<float>(c, R * s.ff), o.shared_up = take<float>(c, R * s.ff), o.shared_gate = take<float>(c, R);
-    o.logits = take<float>(c, R * s.vocab);
-    return o;
-}
+int64_t blocks_of(int64_t rows, int64_t cols) { return (int64_t) bk::native_q8_1_bytes((int) cols, (int) rows); }
 
 DraftScratch lay_draft(const Spec& s, const Settings& set, const Scratch& window, Cursor& c) {
     const int64_t R = set.rows, S = R + set.drafts, E = s.width, K = s.used;
@@ -111,6 +84,36 @@ int64_t cache_cells(const Spec& s, const Settings& set) {
     return (int64_t) next::round_up((uint64_t) set.context, (uint64_t) attention_shapes(s).page_size);
 }
 
+Scratch lay_scratch(const Spec& s, const Settings& set, Cursor& c) {
+    const int64_t R = set.rows, E = s.width, P = R * s.used;
+    const bk::QsaShapes a = attention_shapes(s);
+    Scratch o;
+    o.rows = set.rows;
+    o.tokens = take<int32_t>(c, R), o.step = take<int32_t>(c, R * bk::kStepCount);
+    o.pos = take<int32_t>(c, R * (s.heads + kKvHeads + kIdxHeads)), o.pos_k = o.pos + R * s.heads, o.pos_i = o.pos_k + R * kKvHeads;
+    for (float** p : {&o.embedded, &o.mixed, &o.update, &o.shared, &o.ngram, &o.ngram_value, &o.final}) *p = take<float>(c, R * E);
+    for (float** p : {&o.streams, &o.normed, &o.ngram_key}) *p = take<float>(c, R * s.hyper());
+    for (float** p : {&o.mixer_inject, &o.ffn_inject, &o.rms}) *p = take<float>(c, R * kStreams);
+    o.ngram_work = take<float>(c, 2 * R * s.hyper());
+    o.low = take<float>(c, R * s.rank);
+    o.blocks = take<uint8_t>(c, blocks_of(std::max<int64_t>(R, kDraftColumns), std::max<int64_t>({E, s.value_cols(), s.q_cols()})));
+    o.z = take<float>(c, R * s.value_cols());
+    o.q_gate = take<float>(c, 2 * R * s.q_cols()), o.q = take<float>(c, R * s.q_cols());
+    o.k = take<float>(c, R * s.kv_cols()), o.v = take<float>(c, R * s.kv_cols());
+    o.idx_q = take<float>(c, R * kIdxHeads * kIdxDim);
+    o.idx_blocks = cache_cells(s, set) / a.idx_block + 2, o.chosen_cells = bk::qsa_selection_width(bk::kTopkMaxCells, a);
+    o.scores = take<float>(c, R * o.idx_blocks), o.chosen = take<int32_t>(c, R * o.chosen_cells);
+    o.attn_work = take<float>(c, R * (int64_t) bk::qsa_decode_attn_scratch_floats(o.chosen_cells, a));
+    o.attended = take<float>(c, R * s.q_cols()), o.gated = take<float>(c, R * s.q_cols());
+    o.route = take<float>(c, R * s.experts), o.share = take<float>(c, P), o.ids = take<int32_t>(c, P);
+    o.expert_blocks = take<uint8_t>(c, blocks_of(R, E)), o.shared_blocks = take<uint8_t>(c, blocks_of(R, std::max(E, (int64_t) s.ff)));
+    o.expert_work = reinterpret_cast<float*>(take<uint8_t>(c, (int64_t) bk::native_expert_scratch_bytes(P, s.ff)));
+    o.pairs = take<float>(c, P * E);
+    o.shared_hidden = take<float>(c, R * s.ff), o.shared_up = take<float>(c, R * s.ff), o.shared_gate = take<float>(c, R);
+    o.logits = take<float>(c, R * s.vocab);
+    return o;
+}
+
 Work lay_work(const Spec& s, const Settings& set, Cursor& c) {
     Work w;
     w.window = lay_scratch(s, set, c);
@@ -149,6 +152,12 @@ Exchange lay_exchange(const Spec& s, const Settings& set, Cursor& m) {
     x.drafted = take<int32_t>(m, set.drafts), x.draft_chances = take<float>(m, set.drafts);
     return x;
 }
+
+uint8_t* blocks_of_inputs(const Spec& s, const Exchange& io, int most_rows, int layer) {
+    return io.input_blocks + layer * blocks_of(most_rows, s.width);
+}
+
+uint64_t beside_tier(const Settings& set) { return set.reserve + kPrograms + core::pin_mapping_bytes(set.ram_budget); }
 
 GrowingArrays cache_arrays(const Spec& s, const Settings& set) {
     const bk::QsaShapes a = attention_shapes(s);

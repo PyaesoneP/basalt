@@ -129,12 +129,8 @@ void Window::delta_net(const DeltaNetWeights& w, int index) const {
     float* const conv_in = const_cast<float*>(at.qkv);
     overlapping().launch<&bk::dense_tc_pair>(w.qkv.type, w.qkv.w, conv_in, (int) w.qkv.rows, w.z.type, w.z.w, s.z, (int) w.z.rows,
                                              s.blocks, sp.width, rows);
-    bk::DecRecArgs a;
-    a.state = at.state, a.qkv = conv_in, a.conv_w = w.conv, a.x = s.mixed;
-    a.w_alpha = w.alpha.w16(), a.w_beta = w.beta.w16(), a.ab_f16 = w.alpha.type == kTypeF16;
-    a.dt = w.dt, a.ssm_a = w.a, a.z = s.z, a.gamma = w.norm;
-    a.h = const_cast<float*>(at.h), a.gate = const_cast<float*>(at.gate), a.beta = const_cast<float*>(at.beta), a.yq = s.blocks;
-    a.C = at.C, a.n_embd = sp.width, a.h_k = at.h_k, a.h_v = at.h_v, a.eps = kEps;
+    bk::DecRecArgs a = recurrence(w, at.state);
+    a.qkv = conv_in, a.h = const_cast<float*>(at.h), a.gate = const_cast<float*>(at.gate), a.beta = const_cast<float*>(at.beta);
     overlapping().launch<&bk::dec_gdn_rec>(a, rows);
     product(overlapping(), w.out, s.blocks, s.update);
 }
@@ -181,18 +177,12 @@ void Window::attention(const AttentionWeights& w, int index) const {
     keys(w, index);
     product(overlapping(), w.q, s.blocks, s.q_gate);
     main().wait(kIndexQueriesOut);
-    bk::QsaDecQPost q;
-    q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = s.pos, q.q_norm = w.q_norm;
-    q.q_idx = s.idx_q, q.pos_i = s.pos_i, q.idx_q_norm = w.idx_q_norm, q.eps = kEps;
-    main().launch<&bk::qsa_dec_q_post>(q, rows, a, c.rope);
+    main().launch<&bk::qsa_dec_q_post>(queries(w, s), rows, a, c.rope);
     main().wait(kKeysIn);
     main().wait(kIndexed);
     overlapping().launch<&bk::qsa_block_scores>(k.pooled, k.dead, s.idx_q, s.step, rows, s.idx_blocks, a, s.scores, kHere, -1, true);
     overlapping().launch<&bk::qsa_block_topk>(s.scores, s.step, rows, s.idx_blocks, s.chosen_cells, a, s.chosen, kHere, -1);
-    bk::QsaAttnPools pools;
-    pools.k_pool = k.k, pools.v_pool = k.v, pools.k_q = k.k_codes, pools.v_q = k.v_codes;
-    pools.k_scale = k.k_scales, pools.v_scale = k.v_scales, pools.page_table = c.state.pages;
-    overlapping().launch<&bk::qsa_dec_attn>(s.q, pools, s.chosen, s.step, s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
+    overlapping().launch<&bk::qsa_dec_attn>(s.q, pools(k), s.chosen, s.step, s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
                                             s.q_gate, s.gated, s.blocks, nullptr);
     product(overlapping(), w.out, s.blocks, s.update);
 }
@@ -235,7 +225,7 @@ bk::DmRouteArgs Window::tiers(int l) const {
     a.res0 = t.slot + at, a.cache_base = t.slots, a.slot_off = t.slot_at, a.blob = (long long) sp.max_blob;
     a.plan = t.plan, a.xq = s.expert_blocks, a.xq_pub = t.ring_blocks;
     a.ring_m = c.io.rings + l, a.x_m = c.io.inputs + held * sp.width;
-    a.xq_m = c.io.input_blocks + held * (int64_t) bk::native_q8_1_bytes(sp.width), a.rows = true;
+    a.xq_m = blocks_of_inputs(sp, c.io, s.rows, l), a.rows = true;
     a.host_seq_m = c.io.rung, a.ring = (uint32_t) l + 1, a.ctr = t.arrivals;
     if (t.ram != nullptr) a.stage_src = t.ram + at, a.stage_k = t.share + (int64_t) l * (bk::kDmCap + 1);
     return a;

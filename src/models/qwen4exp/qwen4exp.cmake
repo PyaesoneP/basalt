@@ -225,5 +225,6 @@ target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 add_library(qwen4exp_calc STATIC
     src/models/qwen4exp/next/calc/draft.cpp src/models/qwen4exp/next/calc/memory.cpp src/models/qwen4exp/next/calc/settings.cpp src/models/qwen4exp/next/calc/spec.cpp
     src/models/qwen4exp/next/calc/weights.cpp src/models/qwen4exp/next/calc/window.cpp src/models/qwen4exp/next/calc/staging.cpp
-    src/models/qwen4exp/next/calc/state.cpp src/models/qwen4exp/next/calc/ngrams.cpp)
+    src/models/qwen4exp/next/calc/state.cpp src/models/qwen4exp/next/calc/ngrams.cpp
+    src/models/qwen4exp/next/calc/ahead.cpp src/models/qwen4exp/next/calc/warm.cpp)
 target_link_libraries(qwen4exp_calc PUBLIC next_calc model_qwen4exp_kernels kernels kernels_cpu core)

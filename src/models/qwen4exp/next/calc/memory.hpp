@@ -17,6 +17,7 @@ int64_t draft_inputs_size(const Spec& s, const Settings& set);
 /// The positions a context's caches have: whole pages.
 int64_t cache_cells(const Spec& s, const Settings& set);
 
+Scratch lay_scratch(const Spec& s, const Settings& set, next::Cursor& c);
 /// The buffers of windows and of the conversation; the caches' arrays are bound by bind_caches.
 struct Work {
     Scratch window;
@@ -30,6 +31,12 @@ Work lay_work(const Spec& s, const Settings& set, next::Cursor& c);
 ExpertTables lay_tables(const Spec& s, const Settings& set, int64_t slots, int staging, next::Cursor& c);
 /// What windows and the CPU hand each other, in mapped RAM.
 Exchange lay_exchange(const Spec& s, const Settings& set, next::Cursor& mapped);
+/// Where a layer's input rows are in 8-bit blocks, in an exchange for windows of up to `most_rows`.
+uint8_t* blocks_of_inputs(const Spec& s, const Exchange& io, int most_rows, int layer);
+
+/// The bytes of the card the VRAM tier leaves free: the reserve, the recorded programs, and what the card's page tables take
+/// for a RAM copy it reads.
+uint64_t beside_tier(const Settings& set);
 
 /// The caches' arrays that grow with the positions: the bytes a page of each takes, and the bytes past the last page.
 /// Every attention layer's come first, then the drafter's, then the rotary table's two.

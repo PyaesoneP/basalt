@@ -1,9 +1,14 @@
 // tests/models/qwen4exp/next/calc_test.cpp - the Qwen4 family's calculations on a small pack: its metadata, where its
 // weights and buffers go, and the programs of a window.
+#include "models/qwen4exp/next/calc/ahead.hpp"
 #include "models/qwen4exp/next/calc/draft.hpp"
 #include "models/qwen4exp/next/calc/memory.hpp"
+#include "models/qwen4exp/next/calc/ngrams.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/calc/spec.hpp"
+#include "models/qwen4exp/next/calc/staging.hpp"
+#include "models/qwen4exp/next/calc/state.hpp"
+#include "models/qwen4exp/next/calc/warm.hpp"
 #include "models/qwen4exp/next/calc/weights.hpp"
 #include "models/qwen4exp/next/calc/window.hpp"
 #include "models/qwen4exp/next/data/streams.hpp"
@@ -11,8 +16,11 @@
 #include "tiny.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -243,6 +251,104 @@ void inputs() {
     check(commit_words(2, 5000, 4, 9) == std::vector<int32_t>({2, 1, 5000, 5001, -1, -1, 9}), "a commit's words");
 }
 
+void ngrams() {
+    const int32_t tokens[] = {11, 12, 13};
+    check(past_after(kNoPast, tokens, 0) == kNoPast && past_after(kNoPast, tokens, 1) == Past{-1, 11} && past_after({9, 10}, tokens, 1) == Past{10, 11} &&
+              past_after({9, 10}, tokens, 3) == Past{12, 13}, "the two tokens before a position");
+    const bk::PleConsts c = bk::ple_artifact_consts();
+    const std::vector<uint32_t> all = ngram_rows_of({11, 12, 13}, {9, 10}, c), last = ngram_rows_of({13}, {11, 12}, c);
+    check(all.size() == 3 * 16 && std::equal(last.begin(), last.end(), all.begin() + 32), "a token's rows do not depend on how the text is cut");
+    check(ngram_rows_of({13}, {10, 12}, c) != last, "but on the two tokens before it");
+}
+
+void state() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const Settings set = given(2, 3);
+    next::Cursor at{1 << 20};
+    const Work w = lay_work(s, set, at);
+    std::vector<uint8_t> host(state_bytes(s));
+    const next::Program save = state_program(s, w.state, host.data(), true), load = state_program(s, w.state, host.data(), false);
+    check(save.size() == 2 + 3 * 12 && load.size() == save.size(), "every part of the state is copied");
+    const uint8_t* end = host.data();
+    bool mirrored = true;
+    for (size_t i = 0; i < save.size(); ++i) {
+        mirrored &= save[i].copy.to == end && load[i].copy.from == end && save[i].copy.from == load[i].copy.to && save[i].copy.bytes == load[i].copy.bytes;
+        end += save[i].copy.bytes;
+    }
+    check(mirrored, "one after another, and back to where they were");
+    check((const uint8_t*) past_in(s, host.data()) == end && end + sizeof(Past) == host.data() + host.size(), "the tokens before it are the last bytes");
+}
+
+void staging() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const int slots = staging_slots(s);
+    const std::vector<int32_t> share = staged_shares(s);
+    check(slots >= 1 && slots <= bk::kDmStageMax && slots * bk::dec_moe_stage_stride((int64_t) s.max_blob) <= 16 * (int64_t) s.max_blob, "the staging's slots");
+    check(share.size() == s.layers.size() * (bk::kDmCap + 1), "a count for each number of misses of each layer");
+    bool within = true;
+    for (size_t i = 0; i < share.size(); ++i) within &= share[i] >= 0 && share[i] <= slots && share[i] <= (int) (i % (bk::kDmCap + 1));
+    check(within, "no more than there are misses or slots");
+}
+
+void ahead() {
+    const Spec s = tiny::read(tiny::keys(), tiny::whole(), tiny::experts()).spec;
+    const int rows = 2, width = 64, experts = 24;
+    std::mt19937 rng(5);
+    std::uniform_int_distribution<int> code(-7, 7), byte(-90, 90);
+    // a router whose values are whole steps of its blocks' scales comes back as it was
+    RouterGuess g = empty_guess(2, experts, width);
+    std::vector<float> router((size_t) experts * width);
+    std::vector<uint16_t> bits(router.size());
+    for (size_t i = 0; i < router.size(); ++i) {
+        router[i] = i % 32 == 0 ? 7.0f : (float) code(rng);
+        bits[i] = (uint16_t) (std::bit_cast<uint32_t>(router[i]) >> 16);   // BF16
+    }
+    put_router(g, 1, bits.data(), false);
+    std::vector<uint8_t> blocks((size_t) rows * width / 32 * 36);
+    std::vector<float> want((size_t) rows * experts), got(want.size());
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < width / 32; ++b) {
+            uint8_t* const at = blocks.data() + (r * (width / 32) + b) * 36;
+            const uint16_t half = 0x3800;   // 0.5
+            std::memcpy(at, &half, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int v = byte(rng);
+                at[4 + i] = (uint8_t) (int8_t) v;
+                for (int e = 0; e < experts; ++e) want[(size_t) (r * experts + e)] += 0.5f * (float) v * router[(size_t) (e * width + b * 32 + i)];
+            }
+        }
+    for (int e = 0; e < experts; e += 5) bk::cpu::nibble_rows(router_of(g, 1), blocks.data(), rows, e, std::min(e + 5, experts), got.data(), experts);
+    check(got == want, "the guess's scores are the router's");
+    // the likeliest expert by hand
+    const std::vector<float> scores = {5, 4, 0, 1, /* row 1 */ 4, 0, 5, 1};
+    const std::vector<int32_t> none(4, -1), first{0, -1, -1, -1}, all(4, 3);
+    check(likeliest_off_card(scores.data(), 2, 4, 2, none.data()) == 0, "the most weight over the rows");
+    check(likeliest_off_card(scores.data(), 2, 4, 2, first.data()) == 2, "that the card does not hold");
+    check(likeliest_off_card(scores.data(), 2, 4, 2, all.data()) == -1, "or none");
+    // the read-ahead's program: on its own stream alone, into its own rows and the state it only reads
+    const Pack pack = tiny::read(tiny::keys(), tiny::whole(), tiny::experts());
+    next::Cursor card, ram;
+    const WeightPlan w = place_weights(pack, false, card, ram);
+    const Settings set = given(2, 3);
+    next::Cursor at{1 << 20}, m{1 << 20};
+    const Work work = lay_work(s, set, at);
+    const uint64_t own = at.at;
+    const AheadScratch a = lay_ahead(s, set, at);
+    const uint64_t end = at.at;
+    const ExpertTables tables = lay_tables(s, set, 8, 0, at);
+    const Exchange io = lay_exchange(s, set, m);
+    std::vector<float> to((size_t) (set.rows * s.experts));
+    const Card c{s, w.at, work.state, work.records, tables, io, set.rope, 46, true};
+    const next::Program p = ahead_program(c, work.window, a, 1, 2, to.data());
+    bool alone = true, inside = true;
+    for (const next::Step& step : p) {
+        alone &= step.stream == kAhead && step.op != next::Op::Signal && step.op != next::Op::Wait;
+        if (step.op == next::Op::Copy && step.copy.way == next::Way::CardToCard) inside &= (uint64_t) step.copy.to >= own && (uint64_t) step.copy.to < end;
+    }
+    check(alone && inside, "the guess runs on a stream of its own, into rows of its own");
+    check(p.back().op == next::Op::Copy && p.back().copy.to == to.data() && p.back().copy.bytes == 2 * (size_t) s.experts * 4, "its scores go to RAM");
+}
+
 }  // namespace
 
 int main() {
@@ -254,6 +360,10 @@ int main() {
     window();
     drafts();
     inputs();
+    ngrams();
+    state();
+    staging();
+    ahead();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
 }

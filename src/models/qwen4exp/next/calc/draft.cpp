@@ -128,10 +128,7 @@ void Draft::attention(const void* blocks) const {
     then(main()).launch<&bk::qsa_dec_q_post>(q, rows, a, c.rope);
     then(main()).launch<&bk::window_ids>(const_cast<int32_t*>(step()), rows, (int) s.chosen_cells, d.cells, s.chosen_cells);
     join();
-    bk::QsaAttnPools pools;
-    pools.k_pool = k.k, pools.v_pool = k.v, pools.k_q = k.k_codes, pools.v_q = k.v_codes;
-    pools.k_scale = k.k_scales, pools.v_scale = k.v_scales, pools.page_table = c.state.pages;
-    start(main()).launch<&bk::qsa_dec_attn>(s.q, pools, d.cells, step(), s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
+    start(main()).launch<&bk::qsa_dec_attn>(s.q, pools(k), d.cells, step(), s.chosen_cells, a, s.attn_work, s.attended, rows, kHere,
                                             s.q_gate, s.gated, s.blocks, nullptr);
     product(then(main()), w.out, s.blocks, s.update);
 }
