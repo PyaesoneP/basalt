@@ -20,10 +20,14 @@ constexpr int kMostReadRows = 32768;
 /// From here on a group reads its layers' experts whole and ahead of their routing: nearly all of them are routed.
 constexpr int64_t kWholeLayers = 2048;
 
+/// A chunk's rows at most with all experts in RAM: few enough that a chunk's n-gram rows are read while the one before it
+/// computes, and enough that this takes as long as the experts take into the card.
+constexpr int kRowsFromRam = 6400;
+
 /// The least tier that a chunk can borrow from.
 uint64_t least_tier(const Spec& s, const Settings& set);
-/// `n` rows with a tier of `tier` bytes to borrow from: in one chunk where it fits, for an expert is widened once for each
-/// chunk; else in groups of chunks that each find a layer's experts in the ring.
-ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier);
+/// `n` rows with a tier of `tier` bytes to borrow from: in one chunk where it fits, for the drive is then read once; else in
+/// groups of chunks that each find a layer's experts in the ring. `in_ram`: no expert is on the drive alone.
+ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier, bool in_ram);
 
 }  // namespace basalt::qwen4exp

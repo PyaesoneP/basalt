@@ -24,6 +24,8 @@ constexpr uint64_t slot_room(uint64_t room, uint64_t granule, uint64_t past) {
 }
 /// Of a tier's bytes, the most that work between windows borrows.
 constexpr int kLentPercent = 85;
+/// The first slot such work may borrow.
+inline int64_t first_lent(const VramTier& t) { return t.slots * (100 - kLentPercent) / 100; }
 /// The slots that lie whole in the first `room` bytes.
 int64_t slots_within(const std::vector<uint64_t>& at, uint64_t room);
 /// The last slots that make `bytes` in one piece, at least one.

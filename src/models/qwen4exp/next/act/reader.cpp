@@ -33,7 +33,7 @@ struct Reader::Pass {
     const next::ReadGroup* after;   ///< the next one, or null
     bool whole;                     ///< the layers' experts are fed ahead of their routing
     float* waiting;                 ///< the chunks' streams between two layers (null: one chunk, on the card)
-    std::vector<int> first_slice;   ///< [chunk] of the n-gram rows
+    std::vector<int> first_slice;   ///< [chunk] of the read's n-gram rows
     int64_t offset() const { return g.pos - job.pos; }
     ChunkAt at(size_t i) const {
         const next::Chunk& ch = g.chunks[i];
@@ -74,12 +74,15 @@ void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const
         b_.blas = blas_;
         entry_of_.assign(s_.layers.size() * (size_t) s_.experts, -1), layer_end_.assign(s_.layers.size(), 0);
         routed_.assign(entry_of_.size(), 0);
-        for (size_t i = 0; i < groups.size(); ++i) {
-            const next::ReadGroup& g = groups[i];
-            const bool whole = g.rows >= kWholeLayers;
-            if (i == 0 && whole) feed_whole();
-            if (!whole) std::fill(entry_of_.begin(), entry_of_.end(), -1);
-            run_group({c, job, stops, g, i + 1 < groups.size() ? &groups[i + 1] : nullptr, whole, waiting, {}}, watch);
+        std::vector<Pass> passes;
+        for (size_t i = 0; i < groups.size(); ++i)
+            passes.push_back({c, job, stops, groups[i], i + 1 < groups.size() ? &groups[i + 1] : nullptr, groups[i].rows >= kWholeLayers, waiting, {}});
+        open_ngrams(passes);
+        for (const Pass& pass : passes) {
+            const next::ReadGroup& g = pass.g;
+            if (pass.offset() == 0 && pass.whole) feed_whole();
+            if (!pass.whole) std::fill(entry_of_.begin(), entry_of_.end(), -1);
+            run_group(pass, watch);
             if (watch.progress) watch.progress(g.pos + g.rows - job.pos);
         }
     } catch (...) {
@@ -133,21 +136,28 @@ void Reader::feed_whole() {
 
 // ---- a group
 
-void Reader::run_group(const Pass& group, const next::ReadWatch& watch) {
-    Pass g = group;
+/// The n-gram rows of every group are read ahead, so that one's are on their way while the group before it computes.
+void Reader::open_ngrams(std::vector<Pass>& passes) {
+    std::vector<NgramSlice> slices;
+    for (Pass& g : passes) {
+        for (size_t i = 0; i < g.g.chunks.size(); ++i) {
+            g.first_slice.push_back((int) slices.size());
+            const ChunkAt at = g.at(i);
+            for (const next::Stretch& x : at.stretches)
+                for (int r = 0; r < x.rows; r += NgramSlices::kSliceRows)
+                    slices.push_back({g.offset() + at.row + x.first + r, std::min(NgramSlices::kSliceRows, x.rows - r)});
+        }
+    }
+    const Job& job = passes.front().job;
+    slices_.open({job.tokens, job.tokens + job.rows}, job.past, std::move(slices));
+}
+
+void Reader::run_group(const Pass& g, const next::ReadWatch& watch) {
     const int32_t* const tokens = g.job.tokens + g.offset();
     const bool more = g.offset() + g.g.rows < g.job.rows;
     const ReadInputs in = read_inputs(s_, tokens, g.g.rows, more ? tokens[g.g.rows] : 0, g.g.pos);
     card_.upload(b_.tokens, in.tokens.data(), in.tokens.size() * 4);
     card_.upload(b_.step, in.step.data(), in.step.size() * 4);
-    std::vector<NgramSlice> slices;
-    for (size_t i = 0; i < g.g.chunks.size(); ++i) {
-        g.first_slice.push_back((int) slices.size());
-        const ChunkAt at = g.at(i);
-        for (const next::Stretch& x : at.stretches)
-            for (int r = 0; r < x.rows; r += NgramSlices::kSliceRows) slices.push_back({at.row + x.first + r, std::min(NgramSlices::kSliceRows, x.rows - r)});
-    }
-    slices_.open({tokens, tokens + g.g.rows}, past_after(g.job.past, g.job.tokens, g.offset()), std::move(slices));
     normed_ = false;
     for (int l = 0; l < (int) s_.layers.size(); ++l) {
         core::progress_beat();

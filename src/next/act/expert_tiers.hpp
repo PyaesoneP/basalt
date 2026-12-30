@@ -56,6 +56,8 @@ public:
     /// The most a budget can be now with `headroom` bytes left free.
     uint64_t ram_room(uint64_t headroom) const;
     ExpertMemory memory() const;
+    /// Whether the RAM copy has every expert that is not in a slot which stays when slots are lent.
+    bool ram_has_the_rest() const;
     /// Around a suspension of the process: the RAM copy is no longer page-locked for the card, and is again.
     void unlock_ram();
     void lock_ram();

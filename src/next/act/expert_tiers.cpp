@@ -285,10 +285,10 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     std::string err;
     core::ResidentCopy& ram = src_.ram();
     if (follows()) ram.set_spares(following_.most * kMoreSwaps);
-    const int64_t lent_from = tier_.slots * (100 - kLentPercent) / 100;   // RAM with room to spare keeps these slots' experts too
     core::CardExperts held{tier_.slots, tier_.slot_of, true, {}};
     for (int64_t s = 0; s < tier_.slots; ++s) held.at.push_back(base() + tier_.at[(size_t) s]);
-    if (!ram.pin_cache_complement(held, err, true, lent_from, headroom, budget, &ranking_)) {
+    // (RAM with room to spare keeps the experts of slots that are lent too)
+    if (!ram.pin_cache_complement(held, err, true, first_lent(tier_), headroom, budget, &ranking_)) {
         basalt::log::warn(m_.tag, "no RAM expert tier (%s): the rest are read from the pack", err.c_str());
         return false;
     }
@@ -301,6 +301,17 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     }
     ram_at_.assign(tier_.slot_of.size(), 0);
     places_ = ~0ull;   // read before the first window
+    return true;
+}
+
+bool ExpertTiers::ram_has_the_rest() const {
+    if (!src_.ram().complement_ready()) return false;
+    const int64_t lent = first_lent(tier_);
+    for (int layer = 0; layer < tier_.live; ++layer)
+        for (int e = 0; e < tier_.experts; ++e) {
+            const int32_t slot = tier_.slot_of[index_of(tier_, {layer, e})];
+            if ((slot < 0 || slot >= lent) && !src_.ram().has_resident(layer, e)) return false;
+        }
     return true;
 }
 

@@ -34,25 +34,27 @@ uint64_t least_tier(const Spec& s, const Settings& set) {
     return (kPassing * s.max_blob + buffers(s, set, kGrid, kGrid, false)) / next::kLentPercent * 100 + 100;
 }
 
-ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier) {
+ReadSizes read_sizes(const Spec& s, const Settings& set, int64_t n, uint64_t tier, bool in_ram) {
     const uint64_t room = tier / 100 * next::kLentPercent, passing = kPassing * s.max_blob;
     const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;   // (a blob's room is lost where the ring turns)
     const auto rounded = [](int64_t rows) { return (int64_t) next::round_up((uint64_t) rows, kGrid); };
     const auto one_chunk = [&](int64_t rows) { return ReadSizes{(int) rows, 1, rows, passing, buffers(s, set, rows, rows, false)}; };
     if (set.read_rows == 0 || room <= passing) return {};
 
-    const int64_t most = rounded(set.read_rows > 0 ? set.read_rows : set.read_most);
+    const auto evenly = [&](int64_t rows, int64_t chunk) {   // (so that the last is no sliver)
+        const int64_t chunks = (rows + chunk - 1) / chunk;
+        return std::min(chunk, rounded((rows + chunks - 1) / chunks));
+    };
+    const int64_t most = rounded(set.read_rows > 0 ? set.read_rows : in_ram ? std::min<int64_t>(set.read_most, kRowsFromRam) : set.read_most);
     const int64_t alone = rows_within(s, set, room - passing, 0, most);
     if (alone == 0) return {};
-    if (n <= alone) return one_chunk(rounded(n));
+    if (n <= alone || in_ram) return one_chunk(evenly(n, alone));
 
     const int64_t together = std::min(n, set.read_group);
     const int64_t shared = room > layer && together > 0 ? rows_within(s, set, room - layer, together, most) : 0;
     if (shared == 0 || together <= alone) return one_chunk(alone);
-    const int64_t chunks = (together + shared - 1) / shared;
-    const int64_t rows = std::min(shared, rounded((together + chunks - 1) / chunks));   // (even, so that the last is no sliver)
-    const int64_t group = std::max(rows, together);
-    return {(int) rows, (int) chunks, group, layer, buffers(s, set, rows, group, true)};
+    const int64_t rows = evenly(together, shared), group = std::max(rows, together);
+    return {(int) rows, (int) ((together + shared - 1) / shared), group, layer, buffers(s, set, rows, group, true)};
 }
 
 }  // namespace basalt::qwen4exp

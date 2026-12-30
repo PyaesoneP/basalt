@@ -26,7 +26,7 @@ public:
     ~Reader();
 
     /// How a read of `n` rows would go now.
-    ReadSizes sizes(int64_t n) const { return read_sizes(model_.spec(), model_.settings(), n, experts_.tiers().slot_bytes()); }
+    ReadSizes sizes(int64_t n) const { return read_sizes(model_.spec(), model_.settings(), n, experts_.tiers().slot_bytes(), experts_.tiers().ram_has_the_rest()); }
 
     struct Job {
         const int32_t* tokens = nullptr;
@@ -41,6 +41,7 @@ public:
 
 private:
     struct Pass;   // one group
+    void open_ngrams(std::vector<Pass>& passes);
     void run_group(const Pass& g, const next::ReadWatch& watch);
     void run_layer(const Pass& g, int layer, size_t chunk);
     void run_ngrams(const Pass& g, const ChunkAt& at, int slice);

@@ -94,7 +94,7 @@ void sizes() {
     const uint64_t layer = (uint64_t) (s.experts + 1) * s.max_blob;
     for (const uint64_t tier : {0ull, 600ull << 20, 2ull << 30, 4ull << 30, 8ull << 30})
         for (const int64_t n : {65, 300, 2000, 5000, 20000, 60000, 130000}) {
-            const ReadSizes z = read_sizes(s, set, n, tier);
+            const ReadSizes z = read_sizes(s, set, n, tier, false);
             const std::string at = std::to_string(n) + " rows, " + std::to_string(tier >> 20) + " MiB";
             check(z.rows > 0 || tier < 1ull << 30, "chunks fit: " + at);
             if (z.rows == 0) continue;
@@ -103,13 +103,18 @@ void sizes() {
             check(z.chunks == 1 || (z.ring >= layer && (int64_t) z.chunks * z.rows >= z.group), "a layer's experts stay for all of a group's chunks: " + at);
             check(z.buffers == next::measure([&](next::Cursor& c) { (void) lay_read(s, set, z.rows, z.group, z.chunks > 1, c); }), "the buffers' bytes: " + at);
         }
-    check(read_sizes(s, set, 300, 4ull << 30).chunks == 1 && read_sizes(s, set, 300, 4ull << 30).rows == 512, "a short prompt is one chunk of its own size");
-    check(read_sizes(s, set, 60000, 4ull << 30).chunks > 1, "a long one is several");
-    check(read_sizes(s, given(0), 5000, 4ull << 30).rows == 0, "--prefill 0: none");
-    const ReadSizes cut = read_sizes(s, given(1000), 5000, 4ull << 30), even = read_sizes(s, given(1792), 8999, 4ull << 30);
+    check(read_sizes(s, set, 300, 4ull << 30, false).chunks == 1 && read_sizes(s, set, 300, 4ull << 30, false).rows == 512, "a short prompt is one chunk of its own size");
+    check(read_sizes(s, set, 60000, 4ull << 30, false).chunks > 1, "a long one is several");
+    check(read_sizes(s, given(0), 5000, 4ull << 30, false).rows == 0, "--prefill 0: none");
+    const ReadSizes cut = read_sizes(s, given(1000), 5000, 4ull << 30, false), even = read_sizes(s, given(1792), 8999, 4ull << 30, false);
     check(cut.rows == 1024 && cut.chunks == 5, "--prefill N: chunks of N, in whole blocks");
     check(even.rows == 1536 && even.chunks == 6, "and even ones, so that the last is no sliver");
-    check(read_sizes(s, given(-1, 0), 60000, 4ull << 30).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
+    check(read_sizes(s, given(-1, 0), 60000, 4ull << 30, false).chunks == 1, "--prefill-layer-major 0: a chunk at a time");
+    const ReadSizes ram = read_sizes(s, set, 19119, 4ull << 30, true);
+    check(ram.rows == 6400 && ram.chunks == 1 && ram.group == ram.rows, "with every expert in RAM a chunk is a group of its own");
+    check(read_sizes(s, set, 7000, 4ull << 30, true).rows == 3584, "and they are even");
+    check(read_sizes(s, set, 300, 4ull << 30, true).rows == 512, "a short prompt stays one chunk");
+    check(read_sizes(s, given(9728), 19119, 4ull << 30, true).rows == 9728, "--prefill N goes for these too");
 }
 
 struct Order {
