@@ -50,9 +50,9 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
 # the scalar references run on any x86-64 and the engine picks a kernel only after asking the CPU.
 add_library(kernels_cpu STATIC src/kernels/cpu/pool.cpp
             src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
-            src/kernels/cpu/q2_avx2_vnni.cpp)
+            src/kernels/cpu/q2_avx2_vnni.cpp src/kernels/cpu/nibble_rows.cpp)
 target_include_directories(kernels_cpu PUBLIC include)
-set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/nibble_rows.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the FP8 block matvec: its AVX2 + FMA path (the scalar one is kept for a CPU without them, see fp8block.cpp)
 set_source_files_properties(src/kernels/cpu/fp8block.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
