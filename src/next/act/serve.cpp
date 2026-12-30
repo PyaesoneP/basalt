@@ -104,7 +104,6 @@ private:
 
     void go_back(const Text& prompt, const Resume& to);
     int64_t read(const Job& j, int64_t from, Clock::time_point t0);
-    int64_t read_part(const Job& j, int64_t from, const std::vector<int64_t>& stops, const ReadWatch& watch);
     Text write(Job& j, Report& r);
     int hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead);
     Text score(const Job& j, Report& r);
@@ -326,61 +325,43 @@ void Server::go_back(const Text& prompt, const Resume& to) {
     if (state != nullptr) engine_.load_state(to.at, state);
 }
 
-/// Reads the prompt but for its last token, which starts the first window. The rows read before a stop came.
+/// Reads the prompt but for its last token, which starts the first window, and keeps a checkpoint at each of its stops. The
+/// rows read before a stop came.
 int64_t Server::read(const Job& j, int64_t from, Clock::time_point t0) {
-    const int64_t n = (int64_t) j.prompt.ids.size();
-    int64_t at = from, reached = from;
+    const int64_t n = (int64_t) j.prompt.ids.size(), last = n - 1;
+    if (from >= last) return n - from;
+    int64_t reached = from;
     const auto progress = [&](int64_t rows) {
-        reached = at + rows;
+        reached = from + rows;
         emit_text(progress_line(reached, from, n, ms_since(t0)));
         core::progress_beat();
     };
-    const std::vector<int64_t> stops =
-        o_.prompt_cache > 0 ? stop_positions(turn_stops(j.prompt, from, j.ask.reply, ids_, o_.prompt_cache_root)) : std::vector<int64_t>{};
-    while (at < n - 1) {
-        const int64_t to = read_part(j, at, stops, {progress, [&] { return halted(); }});
-        if (to < 0) return std::clamp<int64_t>(reached - from, 0, n - from);
-        progress(to - at);
-        at = to;
-    }
-    return n - from;
-}
-
-/// Reads up to the next stop, or past them all to the end where the engine takes them on its way, and keeps a checkpoint
-/// of each stop reached. The position reached; -1 when the request was ended in the middle.
-int64_t Server::read_part(const Job& j, int64_t from, const std::vector<int64_t>& stops, const ReadWatch& watch) {
-    const int64_t last = (int64_t) j.prompt.ids.size() - 1;
-    const bool one = engine_.reads_layers(last - from);
-    int64_t to = last;
-    Stops inside;
-    for (const int64_t s : stops) {
-        if (s <= from || s >= to) continue;
-        if (!one) to = s;
-        else inside.at.push_back(s), inside.to.push_back(checkpoints_.take());
-    }
+    Stops stops;
+    if (o_.prompt_cache > 0)
+        for (const int64_t s : stop_positions(turn_stops(j.prompt, from, j.ask.reply, ids_, o_.prompt_cache_root)))
+            if (s > from && s <= last) stops.at.push_back(s), stops.to.push_back(checkpoints_.take());
     bool read = true;
     try {
-        engine_.read(j.prompt.ids.data() + from, to - from, from, last - from, j.overlays, inside, watch);
+        engine_.read(j.prompt.ids.data() + from, last - from, from, last - from, j.overlays, stops, {progress, [&] { return halted(); }});
     } catch (const Failure&) {
-        if (!halted()) throw;
         read = false;
+        if (!halted()) {
+            for (uint8_t* const block : stops.to) checkpoints_.give_back(block);
+            throw;
+        }
     }
     if (!read || halted()) {
-        for (uint8_t* const block : inside.to) checkpoints_.give_back(block);
-        return -1;
+        for (uint8_t* const block : stops.to) checkpoints_.give_back(block);
+        return std::clamp<int64_t>(reached - from, 0, n - from);
     }
-    if (std::find(stops.begin(), stops.end(), to) != stops.end()) {
-        inside.at.push_back(to), inside.to.push_back(checkpoints_.take());
-        engine_.save_state(to, inside.to.back());
-        engine_.finish_save();
-    }
-    for (size_t i = 0; i < inside.at.size(); ++i) {
-        Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + inside.at[i]}, {}};
+    progress(last - from);
+    for (size_t i = 0; i < stops.at.size(); ++i) {
+        Text held{{j.prompt.ids.begin(), j.prompt.ids.begin() + stops.at[i]}, {}};
         for (const Image& image : j.prompt.images)
-            if (image.start < inside.at[i]) held.images.push_back(image);
-        checkpoints_.keep(std::move(held), inside.to[i]);
+            if (image.start < stops.at[i]) held.images.push_back(image);
+        checkpoints_.keep(std::move(held), stops.to[i]);
     }
-    return to;
+    return n - from;
 }
 
 // ---- its reply

@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
+#include "next/calc/read_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -202,14 +203,12 @@ next::Drafts Session::draft_end(const std::function<bool(const float*, int, int)
 
 // ---- prompts
 
-bool Session::reads_layers(int64_t n) const { return reader_ != nullptr && n >= kLayersFrom; }
-
 void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<Overlay>& pictures,
                    const next::Stops& stops, const next::ReadWatch& watch) {
     if (n < 1) return;
     if (pos + n > set_.context) throw Failure("mistral5: the prompt runs past the context", true);
     fit(pos + std::max(n, total), true);
-    if (reads_layers(n)) {
+    if (reader_ != nullptr && n >= kLayersFrom) {
         const std::vector<ReadGroup> groups = reader_->prepare(pos, n, stops.at);
         settle_at(pos);
         c_.known = false;
@@ -219,10 +218,10 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
     }
     constexpr int64_t kReport = 8 * kRows;
     int64_t told = 0;
-    for (int64_t at = 0; at < n;) {
-        const int rows = (int) std::min<int64_t>(kRows, n - at);
-        forward(tokens + at, rows, pos + at, 0, pictures);
-        at += rows;
+    for (const ReadGroup& g : next::plan_read(pos, n, stops.at, kRows, 1)) {
+        forward(tokens + (g.pos - pos), (int) g.rows, g.pos, 0, pictures);
+        const int64_t at = g.pos + g.rows - pos;
+        if (const int stop = g.chunks.front().stop; stop >= 0) save_state(pos + at, stops.to[(size_t) stop]);
         if (watch.stop && watch.stop()) {
             card_.finish(kMain);
             throw Failure("mistral5: the read was stopped");
@@ -247,8 +246,6 @@ void Session::load_state(int64_t pos, const uint8_t* from) {
     card_.finish(kMain);
     c_ = {pos, 0, true};
 }
-
-void Session::finish_save() { card_.finish(kMain); }
 
 void Session::borrow(uint64_t bytes, const std::function<void(uint8_t*)>& work) {
     const std::vector<unsigned long long> slots = experts_->lend();

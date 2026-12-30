@@ -30,9 +30,7 @@ public:
     virtual void rest() {}
     /// The memory of a conversation at `pos`; what it has past that is given back when `shrink`.
     virtual void fit(int64_t pos, bool shrink) = 0;
-    /// Whether a read of `n` rows takes the prompt path, whose groups end only at its stops.
-    virtual bool reads_layers(int64_t n) const = 0;
-    /// Rows [pos, pos + n) read, with memory for `total` rows from `pos` on.
+    /// Rows [pos, pos + n) read, with memory for `total` rows from `pos` on, and the running state saved at each stop.
     virtual void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<Overlay>& pictures,
                       const Stops& stops, const ReadWatch& watch) = 0;
 
@@ -51,10 +49,7 @@ public:
     /// The drafts, each step only while `worth` says a window can still hold the draft before it.
     virtual Drafts draft_end(const std::function<bool(const float* chance, int made, int most)>& worth) = 0;
 
-    /// The running state at `pos` on its way into `to`; landed after finish_save.
-    virtual void save_state(int64_t pos, uint8_t* to) = 0;
-    virtual void finish_save() = 0;
-    /// The conversation at `pos` with the state saved there; its caches still hold the rows below.
+    /// The conversation at `pos` with the state a read saved there; its caches still hold the rows below.
     virtual void load_state(int64_t pos, const uint8_t* from) = 0;
 
     /// The pictures of these image files, as the model reads them; refused by a model that was started without them.

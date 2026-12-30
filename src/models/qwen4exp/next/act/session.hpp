@@ -30,7 +30,6 @@ public:
     const next::EngineFacts& facts() const override { return facts_; }
     void rest() override { experts_->tiers().rerank_ram(); }
     void fit(int64_t pos, bool shrink) override { caches_.fit(pos, shrink); }
-    bool reads_layers(int64_t) const override { return false; }
     void read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
               const next::Stops& stops, const next::ReadWatch& watch) override;
 
@@ -43,8 +42,6 @@ public:
     void draft_begin(int32_t anchor, int64_t pos, int n) override;
     next::Drafts draft_end(const std::function<bool(const float* chance, int made, int most)>& worth) override;
 
-    void save_state(int64_t pos, uint8_t* to) override;
-    void finish_save() override { card_.finish(kMain); }
     void load_state(int64_t pos, const uint8_t* from) override;
 
     std::vector<next::Picture> encode(const std::vector<next::ImageFile>& files) override;
@@ -67,6 +64,7 @@ private:
     const int32_t* forward(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     const int32_t* launch(const std::vector<int32_t>& tokens, int64_t pos, bool drawn);
     void draft_step(int step);
+    void save_state(int64_t pos, uint8_t* to);
 
     std::unique_ptr<Model> model_;
     const Spec& s_;

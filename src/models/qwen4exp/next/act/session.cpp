@@ -17,6 +17,7 @@
 #include "next/calc/expert_counts.hpp"
 #include "next/calc/memory.hpp"
 #include "next/calc/program.hpp"
+#include "next/calc/read_plan.hpp"
 #include "next/calc/report.hpp"
 #include "next/data/memory.hpp"
 
@@ -252,19 +253,20 @@ const int32_t* Session::window(const int32_t* tokens, int rows, int64_t pos, con
 }
 
 void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total, const std::vector<next::Overlay>& pictures,
-                   const next::Stops&, const next::ReadWatch& watch) {
+                   const next::Stops& stops, const next::ReadWatch& watch) {
     if (n < 1) return;
     if (pos + n > set_.context) throw Failure("qwen4exp: the prompt runs past the context", true);
     if (!pictures.empty()) throw Failure("qwen4exp: this engine was started without --vision", true);
     fit(pos + std::max(n, total), true);
     draws_.clear();
-    for (int64_t at = 0; at < n;) {
-        const int64_t rows = std::min<int64_t>(set_.rows, n - at);
-        forward({tokens + at, tokens + at + rows}, pos + at, false);
-        at += rows;
+    for (const next::ReadGroup& g : next::plan_read(pos, n, stops.at, set_.rows, 1)) {
+        const int64_t first = g.pos - pos, read = first + g.rows;
+        forward({tokens + first, tokens + read}, g.pos, false);
+        if (const int stop = g.chunks.front().stop; stop >= 0) save_state(pos + read, stops.to[(size_t) stop]);
         if (watch.stop && watch.stop()) throw Failure("qwen4exp: the read was stopped");
-        if (watch.progress) watch.progress(at);
+        if (watch.progress) watch.progress(read);
     }
+    if (!stops.at.empty()) card_.finish(kMain);   // the saved states have landed
 }
 
 // ---- the drafter
