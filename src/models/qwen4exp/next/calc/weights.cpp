@@ -46,6 +46,7 @@ struct Placer {
         if (t == nullptr) return {};
         const uint64_t bytes = t->type == kTypeF32 || (plain && !is_plain16(t->type)) ? 0 : matrix_bytes(t->type, rows, cols);
         if (bytes == 0) return fail(under + name + " is of type " + std::to_string(t->type) + ", which its product does not take"), Matrix{};
+        if (is_plain16(t->type) && t->type != pack.spec.plain) return fail(under + name + " is not of the 16-bit format of the pack's other matrices"), Matrix{};
         return {put(name, bytes, Widen::None), t->type, rows, cols, bytes};
     }
     /// A vector its reader takes as F32.
@@ -83,7 +84,6 @@ DeltaNetWeights delta_net(const Placer& p, const Spec& s) {
     d.qkv = p.matrix("attn_qkv.weight", s.conv_cols(), s.width), d.z = p.matrix("attn_gate.weight", s.value_cols(), s.width);
     d.out = p.matrix("ssm_out.weight", s.width, s.value_cols());
     d.alpha = p.matrix("ssm_alpha.weight", s.delta_heads, s.width, true), d.beta = p.matrix("ssm_beta.weight", s.delta_heads, s.width, true);
-    if (d.alpha.type != d.beta.type) p.fail(p.under + "ssm_alpha.weight and ssm_beta.weight are not of one format");
     d.conv = p.f32("ssm_conv1d.weight", s.conv_cols() * kDeltaConv), d.norm = p.f32("ssm_norm.weight", kDeltaDim);
     d.dt = p.f32("ssm_dt.bias", s.delta_heads), d.a = p.f32("ssm_a", s.delta_heads, Widen::NegExp);
     return d;
@@ -119,8 +119,8 @@ NgramWeights ngram(const Placer& p, const Spec& s) {
     n.norm_conv = p.f32("ple_norm_conv.weight", s.hyper(), Widen::OnePlus);
     const auto conv = p.pack.tensors.find(p.under + "ple_conv1d.weight");
     n.conv_f16 = conv != p.pack.tensors.end() && conv->second.type == kTypeF16;
-    if (n.conv_f16) n.conv = p.matrix("ple_conv1d.weight", s.hyper(), 4, true).w;
-    else n.conv = p.f32("ple_conv1d.weight", s.hyper() * 4);
+    if (!n.conv_f16) n.conv = p.f32("ple_conv1d.weight", s.hyper() * 4);
+    else if (p.find("ple_conv1d.weight", s.hyper(), 4) != nullptr) n.conv = p.put("ple_conv1d.weight", (uint64_t) s.hyper() * 8, Widen::None);
     return n;
 }
 

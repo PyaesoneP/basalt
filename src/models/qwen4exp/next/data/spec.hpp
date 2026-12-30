@@ -47,6 +47,7 @@ struct Spec {
     int delta_layers = 0, attn_layers = 0;
     std::vector<bk::cpu::NativeFmt> expert_fmt;   ///< per layer
     uint64_t max_blob = 0;
+    int plain = kTypeF16;                ///< the format of its matrices of 16-bit values
     int draft_experts = 0, draft_expert_type = 0;   ///< the drafter's (0 experts: the pack has none)
     uint64_t draft_blob = 0;
 

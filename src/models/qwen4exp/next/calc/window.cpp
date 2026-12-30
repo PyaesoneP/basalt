@@ -2,7 +2,6 @@
 #include "models/qwen4exp/next/calc/window.hpp"
 
 #include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -30,6 +29,7 @@ using next::Start;
 namespace {
 
 constexpr int kCommitBlocks = 32, kStageBlocks = 8;
+constexpr int kStagedGroups = 4;   // a layer rarely has more staged experts
 
 /// The DeltaNet layers whose commit runs beside the next window: all but the first.
 bool commits_late(const Layer& l) { return l.mixer == Mixer::DeltaNet && l.state > 0; }
@@ -68,11 +68,13 @@ struct Window : Parts {
     void ngram_join(const NgramWeights& w) const;
     void mixer(int l) const;
     void delta_net(const DeltaNetWeights& w, int index) const;
+    void plain_delta_net(const DeltaNetWeights& w, const bk::GdnCommitLayers& at) const;
     void keys(const AttentionWeights& w, int index) const;
     void attention(const AttentionWeights& w, int index) const;
     void route(int l) const;
     bk::DmRouteArgs tiers(int l) const;
     bk::GdnLazyPf warmed(int l) const;
+    void grouped(int l, const bk::DmTailLists& list, int side_by_side) const;
     void experts(int l) const;
     void head() const;
 };
@@ -93,8 +95,10 @@ void Window::ngram_rows() const {
     side.wait(kNgramFork);
     side.launch<&bk::wait_flag_ge>(c.io.ngram_in, 1u);
     side.launch<&bk::copy_from_mapped>(s.ngram, c.io.ngram, (int64_t) rows * c.spec.width);
-    plain_product(side, c.w.ngram.key, s.ngram, s.ngram_key);
-    plain_product(side, c.w.ngram.value, s.ngram, s.ngram_value);
+    const Rows in{s.ngram_blocks, s.ngram};
+    if (!c.w.ngram.key.plain()) side.launch<&bk::native_quantize_q8_1>(s.ngram, s.ngram_blocks, c.spec.width, rows);
+    product(side, c.w.ngram.key, in, s.ngram_key);
+    product(side, c.w.ngram.value, in, s.ngram_value);
     side.signal(kNgramJoin);
 }
 
@@ -116,7 +120,7 @@ void Window::mixer(int l) const {
     h.apply = l > 0 && !w.layer.ngram && !layer(l - 1).steered;
     h.bo_prev = s.update, h.inj_prev = s.ffn_inject, h.inject_out = s.mixer_inject;
     h.xq = s.blocks, h.next_early = true;
-    main().starting(h.apply ? Start::Overlap : Start::OverlapInner).launch<&bk::hc_fused_read>(h);
+    launch(main().starting(h.apply ? Start::Overlap : Start::OverlapInner), h);
     if (commits_late(w.layer)) main().wait(kLazyJoin);   // its commit may still be on its way
     if (w.layer.mixer == Mixer::DeltaNet) delta_net(w.delta, w.layer.state);
     else attention(w.attn, w.layer.state);
@@ -125,13 +129,36 @@ void Window::mixer(int l) const {
 void Window::delta_net(const DeltaNetWeights& w, int index) const {
     const Spec& sp = c.spec;
     const bk::GdnCommitLayers at = commits(c, index, 1);
+    if (w.qkv.plain()) return plain_delta_net(w, at);
+    const Rows in{s.blocks, s.mixed};
     float* const conv_in = const_cast<float*>(at.qkv);
-    overlapping().launch<&bk::dense_tc_pair>(w.qkv.type, w.qkv.w, conv_in, (int) w.qkv.rows, w.z.type, w.z.w, s.z, (int) w.z.rows,
-                                             s.blocks, sp.width, rows);
+    if (bk::dense_tc_pair_supported(w.qkv.type, w.z.type, sp.width)) {
+        overlapping().launch<&bk::dense_tc_pair>(w.qkv.type, w.qkv.w, conv_in, (int) w.qkv.rows, w.z.type, w.z.w, s.z, (int) w.z.rows,
+                                                 s.blocks, sp.width, rows);
+    } else {
+        product(overlapping(), w.qkv, in, conv_in);
+        product(overlapping(), w.z, in, s.z);
+    }
     bk::DecRecArgs a = recurrence(w, at.state);
     a.qkv = conv_in, a.h = const_cast<float*>(at.h), a.gate = const_cast<float*>(at.gate), a.beta = const_cast<float*>(at.beta);
     overlapping().launch<&bk::dec_gdn_rec>(a, rows);
-    product(overlapping(), w.out, s.blocks, s.update);
+    product(overlapping(), w.out, {s.blocks}, s.update);
+}
+
+/// One of 16-bit matrices, whose products take their rows as they are.
+void Window::plain_delta_net(const DeltaNetWeights& w, const bk::GdnCommitLayers& at) const {
+    const Spec& sp = c.spec;
+    const Rows in{nullptr, s.mixed};
+    float *const conv_in = const_cast<float*>(at.qkv), *const conv = const_cast<float*>(at.h);
+    float *const gate = const_cast<float*>(at.gate), *const beta = const_cast<float*>(at.beta);
+    product(main(), w.qkv, in, conv_in);
+    main().launch<&bk::gdn_conv_l2_multi>(at.state + sp.delta_state(), conv_in, w.conv, conv, at.C, 2 * kDeltaKeys, kEps, rows, kHere, 0);
+    main().launch<&bk::gdn_ab_multi>(s.mixed, w.alpha.w16(), w.beta.w16(), plain_format(w.alpha), w.dt, w.a, gate, beta, sp.width,
+                                     sp.delta_heads, rows);
+    product(main(), w.z, in, s.z);
+    main().launch<&bk::gdn_step_norm_multi>(at.state, conv, at.C, gate, beta, s.z, w.norm, kEps, s.value, kDeltaKeys, sp.delta_heads, rows,
+                                            nullptr, kHere, 0);
+    product(main(), w.out, {nullptr, s.value}, s.update);
 }
 
 bk::QsaDecKvPost appended(const Card& c, const Scratch& s, const AttentionWeights& w, int index) {
@@ -151,17 +178,18 @@ bk::QsaDecKvPost appended(const Card& c, const Scratch& s, const AttentionWeight
 void Window::keys(const AttentionWeights& w, int index) const {
     const On keys = on(p, kKeys), values = on(p, kValues), indexer = on(p, kIndex);
     const auto first = [](On o) { return o.starting(Start::OverlapInner); };
+    const Rows in{s.blocks, s.mixed};
     bk::QsaDecKvPost rows_in = appended(c, s, w, index), index_in = rows_in;
     rows_in.part = 1, index_in.part = 2;
     main().signal(kMixerRead);
     for (const On& o : {keys, values, indexer}) o.wait(kMixerRead);
-    product(first(values), w.v, s.blocks, s.v);
+    product(first(values), w.v, in, s.v);
     values.signal(kValuesOut);
-    product(first(indexer), w.idx_k, s.blocks, const_cast<float*>(index_in.idx_raw));
+    product(first(indexer), w.idx_k, in, const_cast<float*>(index_in.idx_raw));
     indexer.launch<&bk::qsa_dec_kv_post>(index_in, rows, attention_shapes(c.spec), c.rope);
     indexer.signal(kIndexed);
-    product(first(values), w.idx_q, s.blocks, s.idx_q);
-    product(first(keys), w.k, s.blocks, s.k);
+    product(first(values), w.idx_q, in, s.idx_q);
+    product(first(keys), w.k, in, s.k);
     keys.wait(kValuesOut);
     append(keys, rows_in, c.state.kv[(size_t) index]);
     keys.signal(kKeysIn);
@@ -172,7 +200,7 @@ void Window::attention(const AttentionWeights& w, int index) const {
     const bk::QsaShapes a = attention_shapes(c.spec);
     const KvCache& k = c.state.kv[(size_t) index];
     keys(w, index);
-    product(overlapping(), w.q, s.blocks, s.q_gate);
+    product(overlapping(), w.q, {s.blocks, s.mixed}, s.q_gate);
     main().wait(kIndexQueriesOut);
     main().launch<&bk::qsa_dec_q_post>(queries(w, k, s), rows, a, c.rope);
     main().wait(kKeysIn);
@@ -180,7 +208,7 @@ void Window::attention(const AttentionWeights& w, int index) const {
     overlapping().launch<&bk::qsa_block_scores>(k.pooled, k.dead, s.idx_q, s.step, rows, s.idx_blocks, a, s.scores, kHere, -1, true);
     overlapping().launch<&bk::qsa_block_topk>(s.scores, s.step, rows, s.idx_blocks, s.chosen_cells, a, s.chosen, kHere, -1);
     attend(overlapping(), overlapping(), k, s.chosen, s.step, s.blocks);
-    product(overlapping(), w.out, s.blocks, s.update);
+    product(overlapping(), w.out, {s.blocks, s.gated}, s.update);
 }
 
 /// The feed-forward half's read and its router, then each side's part of the experts: the card's plan here, the ring for
@@ -188,7 +216,7 @@ void Window::attention(const AttentionWeights& w, int index) const {
 void Window::route(int l) const {
     const LayerWeights& w = layer(l);
     const float* const after = l + 1 < layers() ? layer(l + 1).mixer_read.norm : c.w.head_read.norm;
-    overlapping().launch<&bk::hc_fused_read>(ffn_read(w.ffn_read, w.ffn, after));
+    launch(overlapping(), ffn_read(w.ffn_read, w.ffn, after));
     bk::ResidentTabs held;
     held.add(c.experts.slot + (int64_t) l * c.spec.experts);
     if (c.routes.prior > 0) main().launch<&bk::route_prior_top10>(s.route, held, c.routes.prior, s.ids, s.share, rows, nullptr);
@@ -241,7 +269,7 @@ bk::GdnLazyPf Window::warmed(int l) const {
     const auto add = [&](const void* at, uint64_t bytes) {
         if (bytes / 16 > 0) a.p[n] = at, a.n[n++] = bytes / 16 * 16;
     };
-    const auto matrix = [&](const Matrix& m) { add(m.w, (uint64_t) bk::iq_row_bytes(m.type, m.cols) * (uint64_t) m.rows); };
+    const auto matrix = [&](const Matrix& m) { add(m.w, m.plain() ? m.bytes : (uint64_t) bk::iq_row_bytes(m.type, m.cols) * (uint64_t) m.rows); };
     if (w.layer.mixer == Mixer::DeltaNet) for (const Matrix* m : {&w.delta.qkv, &w.delta.z, &w.delta.out}) matrix(*m);
     else for (const Matrix* m : {&w.attn.q, &w.attn.k, &w.attn.v, &w.attn.idx_q, &w.attn.idx_k, &w.attn.out}) matrix(*m);
     for (const Mix* m : {&w.ffn_read.down, &w.ffn_read.inject, &w.ffn_read.up}) add(m->codes, m->bytes);
@@ -249,6 +277,16 @@ bk::GdnLazyPf Window::warmed(int l) const {
     a.ids = s.ids, a.n_ids = rows * c.spec.used, a.n_expert = c.spec.experts;
     a.ptab = c.experts.card + (int64_t) l * c.spec.experts;
     return a;
+}
+
+/// The pairs of one list of the card's plan. Up to `side_by_side` experts have blocks of their own; the results do not depend on it.
+void Window::grouped(int l, const bk::DmTailLists& list, int side_by_side) const {
+    const bk::cpu::NativeFmt& f = c.spec.expert_fmt[(size_t) l];
+    const int pairs = rows * c.spec.used;
+    if (f.fp8) return main().launch<&bk::dec_moe_fp8_tail>(list, s.mixed, s.expert_work, s.pairs, c.spec.width, c.spec.ff, pairs);
+    if (f.exl3) return main().launch<&bk::dec_moe_exl3_tail>(list, expert_layout(f), s.expert_blocks, s.expert_work, s.pairs, c.experts.tail_sync);
+    main().launch<&bk::native_expert_grouped>(expert_layout(f), list.ptr, list.start, list.n_groups, list.dst, list.tok, pairs, pairs,
+                                              s.expert_blocks, s.expert_work, s.pairs, kHere, side_by_side);
 }
 
 /// The card's own experts, the staged ones once they are there, and the layer's update from them and the CPU's.
@@ -264,15 +302,11 @@ void Window::experts(int l) const {
                                             t.cpu_seen, ring, c.blocks, warmed(l));
         late.signal(kLazyJoin);
     }
-    const bk::NativeExpertLayout form = expert_layout(c.spec.expert_fmt[(size_t) l]);
-    const auto run = [&](const bk::DmTailLists& lists) {
-        main().launch<&bk::dec_moe_exl3_tail>(lists, form, s.expert_blocks, s.expert_work, s.pairs, t.tail_sync);
-    };
     bk::DmPlan* const m = t.plan;
-    run({m->ptr, m->start, m->counts, m->dst, m->tok});
+    grouped(l, {m->ptr, m->start, m->counts, m->dst, m->tok}, rows * c.spec.used);
     if (t.ram != nullptr) {
         main().wait(kStageJoin);
-        run({m->sptr, m->sstart, m->scounts, m->sdst, m->stok});
+        grouped(l, {m->sptr, m->sstart, m->scounts, m->sdst, m->stok}, kStagedGroups);
     }
     main().wait(kSharedJoin);
     main().wait(kRingJoin);
@@ -287,25 +321,19 @@ void Window::head() const {
     if (commits_beside(layers() - 2) && !commits_late(layer(layers() - 1).layer)) main().wait(kLazyJoin);
     bk::HcFusedArgs h = head_read(c.w.head_read);
     h.apply = !layer(layers() - 1).steered;
-    main().launch<&bk::hc_fused_read>(h);
-    product(main(), c.w.head.m, s.blocks, s.logits);
+    launch(main(), h);
+    head_product(main(), {s.blocks, s.final}, s.logits);
 }
 
 }  // namespace
 
-std::string window_refusal(const Spec& s, const Weights& w) {
-    const auto exl3 = [](const Matrix& m) { return bk::exl3n::is_type(m.type); };
+std::string window_refusal(const Spec& s) {
     for (size_t l = 0; l < s.expert_fmt.size(); ++l) {
         const bk::cpu::NativeFmt& f = s.expert_fmt[l];
-        const LayerWeights& at = w.layers[l];
-        const bool mixer = at.layer.mixer == Mixer::DeltaNet
-            ? exl3(at.delta.qkv) && exl3(at.delta.z) && exl3(at.delta.out)
-            : exl3(at.attn.q) && exl3(at.attn.k) && exl3(at.attn.v) && exl3(at.attn.out) && exl3(at.attn.idx_q) && exl3(at.attn.idx_k);
-        if (!f.exl3 || !bk::dec_moe_tail_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) || !mixer || !exl3(at.ffn.gate))
-            return "layer " + std::to_string(l) + " is not of EXL3 matrices, the only ones this engine's windows run";
+        const bool taken = f.exl3 || f.fp8 ? bk::dec_moe_tail_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)
+                                           : bk::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type);
+        if (!taken) return "layer " + std::to_string(l) + ": no kernel takes its experts' format";
     }
-    if (!exl3(w.head.m)) return "the output head is no EXL3 matrix, the only one this engine's windows run";
-    if (!w.ngram.key.plain()) return "the n-gram key matrix is not of 16-bit values, the only ones this engine's windows run";
     return {};
 }
 

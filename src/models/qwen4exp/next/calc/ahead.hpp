@@ -11,6 +11,8 @@
 #include "next/data/memory.hpp"
 #include "next/data/program.hpp"
 
+#include <string>
+
 namespace basalt::qwen4exp {
 
 /// The pass's own rows; what a window writes into its records too.
@@ -20,6 +22,9 @@ struct AheadScratch {
     float *gates = nullptr, *betas = nullptr;        ///< [rows][delta_heads]
     float* out = nullptr;                            ///< [rows][value_cols] a DeltaNet's output before its norm
 };
+/// Why the pass does not run with these weights (empty: it does).
+std::string ahead_refusal(const Spec& s, const Weights& w);
+
 AheadScratch lay_ahead(const Spec& s, const Settings& set, next::Cursor& c);
 
 /// The scores of the router core::kReadAheadLead layers after `layer`, which the window in flight has just routed, into

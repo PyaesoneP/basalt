@@ -534,3 +534,6 @@ basalt_test(qwen4exp_calc_test cpu SOURCES tests/models/qwen4exp/next/calc_test.
 # a prompt read in chunks: their sizes, the rows by expert, the buffers, the programs
 basalt_test(qwen4exp_read_test cpu SOURCES tests/models/qwen4exp/next/read_test.cpp INCLUDES tests/models/qwen4exp/next
             LIBS qwen4exp_calc)
+# a small model of random weights in every kind of pack: windows and prompt chunks against each other
+basalt_test(qwen4exp_formats_test gpu SOURCES tests/models/qwen4exp/next/formats_test.cpp INCLUDES tests/models/qwen4exp/next
+            LIBS qwen4exp_act ggml_quants TIMEOUT 300)

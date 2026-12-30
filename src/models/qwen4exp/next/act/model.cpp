@@ -6,7 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/qwen4exp/next/act/vector_file.hpp"
-#include "models/qwen4exp/next/calc/draft.hpp"
+#include "models/qwen4exp/next/calc/ahead.hpp"
 #include "models/qwen4exp/next/calc/settings.hpp"
 #include "models/qwen4exp/next/calc/spec.hpp"
 #include "models/qwen4exp/next/calc/steering.hpp"
@@ -83,7 +83,7 @@ Model::Model(const std::string& path, const Flags& flags) : pack_(open_pack(file
     const bool drafts = settings_.drafts > 0;
     next::Cursor on_card, in_ram;
     plan_ = place_weights(pack_, drafts, on_card, in_ram);
-    for (const std::string& why : {plan_.error, window_refusal(pack_.spec, plan_.at), drafts ? draft_refusal(plan_.at) : std::string()})
+    for (const std::string& why : {plan_.error, window_refusal(pack_.spec), settings_.read_ahead ? ahead_refusal(pack_.spec, plan_.at) : ""})
         if (!why.empty()) throw Failure(why);
     card_ = next::Region::on_card(on_card.at, "out of device memory for the weights");
     ram_ = next::Region::on_host(in_ram.at, next::Host::Mapped, "cannot page-lock the token embedding");

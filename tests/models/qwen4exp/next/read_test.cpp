@@ -139,10 +139,6 @@ void programs() {
     const ExpertTables t = lay_tables(s, set, 100, 0, at);
     const Exchange x = lay_exchange(s, set, mapped);
     const Card c{s, w, o.state, o.records, t, x, set.rope, set.routes, 46, false};
-    check(read_refusal(s, w).empty(), "the pack's prompts are read in chunks: " + read_refusal(s, w));
-    Weights other = w;
-    other.layers[3].attn.q.type = 14;
-    check(!read_refusal(s, other).empty(), "a matrix of another format is refused");
 
     const ReadBuffers b = lay_read(s, set, 1024, 3000, true, lent);
     const ReadExchange io = lay_read_exchange(s, 1024, mapped);

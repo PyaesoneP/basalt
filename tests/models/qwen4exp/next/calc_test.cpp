@@ -108,7 +108,7 @@ void weights() {
     check(has(place_weights(less, false, c, r).error, "blk.7.attn_k.weight is missing"), "a missing tensor is named");
     less = p;
     less.tensors.at("blk.0.ssm_alpha.weight").type = kTypeBf16;
-    check(has(place_weights(less, false, c, r).error, "not of one format"), "a DeltaNet's gates are of one format");
+    check(has(place_weights(less, false, c, r).error, "not of the 16-bit format"), "a DeltaNet's gates are of one format");
 }
 
 void widening() {

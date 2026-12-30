@@ -129,6 +129,8 @@ Pack read_pack(const PackParts& parts) {
     const auto head = p.tensors.find("output.weight");
     if (head == p.tensors.end()) return fail("output.weight is missing");
     s.vocab = (int) head->second.rows;
+    const auto router = p.tensors.find("blk.0.ffn_gate_inp.weight");
+    if (router != p.tensors.end() && is_plain16(router->second.type)) s.plain = router->second.type;
     if (!parts.experts.native || parts.experts.fmt.size() != s.layers.size() || parts.experts.n_expert != s.experts)
         return fail("experts.layout does not describe this model's experts");
     s.expert_fmt = parts.experts.fmt, s.max_blob = parts.experts.max_blob;

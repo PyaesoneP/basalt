@@ -24,7 +24,7 @@ struct Scratch {
     float *mixer_inject = nullptr, *ffn_inject = nullptr;          ///< [kStreams]
     float *low = nullptr, *rms = nullptr, *normed = nullptr;       ///< [rank], [kStreams], [hyper]
     void* blocks = nullptr;                                        ///< a product's input rows in 8-bit blocks
-    float* z = nullptr;                                            ///< [value_cols] a DeltaNet's gate
+    float *z = nullptr, *value = nullptr;                          ///< [value_cols] a DeltaNet's gate, its output
     // an attention's
     float *q_gate = nullptr, *q = nullptr, *k = nullptr, *v = nullptr;   ///< q_gate: each head's query, then its gate
     float *idx_q = nullptr, *scores = nullptr;                     ///< [kIdxHeads][kIdxDim], [idx_blocks]
@@ -41,6 +41,7 @@ struct Scratch {
     // the n-gram rows'
     float *ngram = nullptr, *ngram_key = nullptr, *ngram_value = nullptr;   ///< [width], [hyper], [width]
     float* ngram_work = nullptr;                                   ///< 2 [hyper]
+    void* ngram_blocks = nullptr;                                  ///< the rows in 8-bit blocks
     // the head's
     float *final = nullptr, *logits = nullptr;                     ///< [width], [vocab]
 };
@@ -57,6 +58,7 @@ struct DraftScratch {
     int32_t* cells = nullptr;                                      ///< [s.chosen_cells] the positions a step attends to
     unsigned long long* group = nullptr;                           ///< [used] a step's experts, by address
     int32_t *group_start = nullptr, *group_counts = nullptr, *group_dst = nullptr, *group_row = nullptr;
+    float* act_scales = nullptr;                                   ///< [width / 32] of the experts' input blocks
     int32_t* picked = nullptr;
     float* chance = nullptr;
 };
@@ -75,7 +77,7 @@ struct ReadBuffers {
     int32_t *tokens = nullptr, *step = nullptr;                    ///< [group + 1], [group][bk::kStepCount]: a whole group's
     float* streams[2] = {};                                        ///< [hyper]; the second for groups of several chunks
     float* rms = nullptr;                                          ///< [kStreams]
-    uint16_t* mixed = nullptr;                                     ///< [width] a half's input, F16
+    uint16_t *mixed = nullptr, *mixed_bf16 = nullptr;              ///< [width] a half's input, F16, and BF16 where a matrix takes that
     float *update = nullptr, *inject = nullptr;                    ///< [width], [kStreams]
     uint16_t* wide = nullptr;                                      ///< [wide_values] rows of a matrix as F16
     int64_t wide_values = 0;

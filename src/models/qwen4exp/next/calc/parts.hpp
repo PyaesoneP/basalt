@@ -1,7 +1,9 @@
 // src/models/qwen4exp/next/calc/parts.hpp - the steps windows and the drafter share.
 #pragma once
 
+#include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
@@ -9,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "models/qwen4exp/next/data/card.hpp"
@@ -35,6 +38,20 @@ inline bk::QsaAttnPools pools(const State& st, const KvCache& k) {
     return a;
 }
 
+/// The rows a product reads: a quantized matrix takes them in 8-bit blocks, one of 16-bit values as they are.
+struct Rows {
+    void* blocks = nullptr;
+    const float* values = nullptr;
+};
+
+/// Whether one kernel does a read with all that comes with it.
+inline bool reads_fused(const Spec& s) { return bk::hc_fused_covers(s.width, s.rank, s.experts, s.used); }
+
+/// Whether the tensor cores' kernel for the GGUF formats takes the matrix (EXL3 has kernels of its own).
+inline bool on_tensor_cores(const Matrix& m) {
+    return !bk::exl3n::is_type(m.type) && bk::dense_tc_type_on(m.type) && bk::dense_tc_supported(m.type, (int) m.cols, (int) m.rows, m.w);
+}
+
 /// A program under construction over `rows` rows of the scratch: each function appends one part of it to `p`.
 struct Parts {
     const Card& c;
@@ -45,11 +62,16 @@ struct Parts {
     next::On main() const { return next::on(p, kMain); }
     next::On overlapping() const { return main().starting(next::Start::Overlap); }
 
-    void product(next::On to, const Matrix& m, const void* x, float* y) const {
-        to.launch<&bk::native_mmvq>(m.type, m.w, x, y, (int) m.cols, (int) m.rows, rows);
+    void product(next::On to, const Matrix& m, const Rows& x, float* y) const {
+        if (m.plain()) to.launch<&bk::bf16_gemv_fp32_mmvf_multi>(x.values, m.cols, m.w16(), plain_format(m), y, m.rows, m.cols, m.rows, rows);
+        else if (on_tensor_cores(m)) to.launch<&bk::dense_tc>(m.type, m.w, x.blocks, y, (int) m.cols, (int) m.rows, rows);
+        else to.launch<&bk::native_mmvq>(m.type, m.w, x.blocks, y, (int) m.cols, (int) m.rows, rows);
     }
-    void plain_product(next::On to, const Matrix& m, const float* x, float* y) const {
-        to.launch<&bk::bf16_gemv_fp32_mmvf_multi>(x, m.cols, m.w16(), plain_format(m), y, m.rows, m.cols, m.rows, rows);
+    /// The output head's: its rows are read once for the window, and its values are the format's own kernel's.
+    void head_product(next::On to, const Rows& x, float* logits) const {
+        const Matrix& m = c.w.head.m;
+        if (m.plain() || !on_tensor_cores(m)) return product(to, m, x, logits);
+        to.launch<&bk::native_mmvq>(m.type, m.w, x.blocks, logits, (int) m.cols, (int) m.rows, rows);
     }
 
     /// The streams' read by `r`: the 8-bit copies of its matrices are all there is of them. `next_norm`: the next read's.
@@ -63,6 +85,17 @@ struct Parts {
         h.eps = kEps, h.lo = s.low, h.rs = s.rms, h.xn = s.normed, h.mixed = s.mixed;
         h.pf[0] = next_norm, h.pf_bytes[0] = next_norm == nullptr ? 0 : (size_t) c.spec.hyper() * sizeof(float);
         return h;
+    }
+    /// A read, its router and the 8-bit blocks of its row.
+    void launch(next::On to, const bk::HcFusedArgs& h) const {
+        const int E = c.spec.width, N = c.spec.experts;
+        if (reads_fused(c.spec)) return to.launch<&bk::hc_fused_read>(h);
+        to.launch<&bk::hc8_read>(h, E, kStreams, c.spec.rank);
+        if (h.w_router != nullptr) {
+            to.launch<&bk::bf16_gemv_fp32_mmvf_multi>(h.mixed, E, h.w_router, h.router_f16 ? bk::W16::F16 : bk::W16::Bf16, h.logits, N, E, N, h.T);
+            to.launch<&bk::router_top10>(h.logits, h.T, N, c.spec.used, h.ids, h.weights);
+        }
+        if (h.xq != nullptr) to.launch<&bk::native_quantize_q8_1>(h.mixed, h.xq, E, h.T);
     }
     /// The feed-forward half's: the mixer's update goes in first, and the router runs behind it.
     bk::HcFusedArgs ffn_read(const Read& r, const FfnWeights& w, const float* next_norm) const {
@@ -129,11 +162,21 @@ struct Parts {
         return q;
     }
     void shared_expert(next::On to, const FfnWeights& w) const {
+        if (w.gate.plain()) return plain_shared_expert(to, w);
         bk::NativeSharedWeights by;
         by.gate_type = w.gate.type, by.gate_data = w.gate.w, by.up_type = w.up.type, by.up_data = w.up.w;
         by.down_type = w.down.type, by.down_data = w.down.w, by.q8_1 = s.shared_blocks;
         to.launch<&bk::shared_expert_multi>(rows, s.mixed, by, w.shared_gate.w16(), plain_format(w.shared_gate), s.shared_hidden, s.shared_up,
                                             s.shared_gate, s.shared, c.spec.width, c.spec.ff);
+    }
+    void plain_shared_expert(next::On to, const FfnWeights& w) const {
+        const Rows in{nullptr, s.mixed};
+        product(to, w.gate, in, s.shared_hidden);
+        product(to, w.up, in, s.shared_up);
+        to.launch<&bk::shared_swiglu_f32>(s.shared_hidden, s.shared_up, s.shared_hidden, (int64_t) rows * c.spec.ff);
+        product(to, w.down, {nullptr, s.shared_hidden}, s.shared);
+        product(to, w.shared_gate, in, s.shared_gate);
+        to.launch<&bk::shared_sigmoid_rows_f32>(s.shared, s.shared_gate, rows, c.spec.width);
     }
 };
 

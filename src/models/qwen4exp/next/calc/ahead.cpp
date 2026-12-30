@@ -43,7 +43,7 @@ void Ahead::mixer_half(const LayerWeights& w) const {
     bk::HcFusedArgs h = read(w.mixer_read, nullptr);
     h.apply = true, h.bo_prev = s.update, h.inj_prev = s.ffn_inject, h.inject_out = s.mixer_inject;
     h.xq = s.blocks, h.side = true;
-    here().launch<&bk::hc_fused_read>(h);
+    launch(here(), h);
     if (w.layer.mixer == Mixer::DeltaNet) delta_net(w.delta, w.layer.state);
     else attention(w.attn, w.layer.state);
 }
@@ -58,31 +58,38 @@ void Ahead::delta_net(const DeltaNetWeights& w, int index) const {
     r.early_trigger = false;
     here().launch<&bk::dec_gdn_rec_split>(r, rows);
     here().launch<&bk::dec_gdn_rec_norm>(r, rows);
-    product(here(), w.out, s.blocks, s.update);
+    product(here(), w.out, {s.blocks}, s.update);
 }
 
 /// Over the positions the cache holds: the window alone appends its own.
 void Ahead::attention(const AttentionWeights& w, int index) const {
     const bk::QsaShapes q = attention_shapes(c.spec);
     const KvCache& k = c.state.kv[(size_t) index];
-    product(here(), w.q, s.blocks, s.q_gate);
-    product(here(), w.idx_q, s.blocks, s.idx_q);
+    product(here(), w.q, {s.blocks, s.mixed}, s.q_gate);
+    product(here(), w.idx_q, {s.blocks, s.mixed}, s.idx_q);
     here().launch<&bk::qsa_dec_q_post>(queries(w, k, window), rows, q, c.rope);
     here().launch<&bk::qsa_block_scores>(k.pooled, k.dead, s.idx_q, window.step, rows, s.idx_blocks, q, s.scores, kHere, -1, true);
     here().launch<&bk::qsa_block_topk_ref>(s.scores, window.step, rows, s.idx_blocks, s.chosen_cells, q, s.chosen);
     attend(here(), here(), k, s.chosen, window.step, nullptr);
     here().launch<&bk::native_quantize_q8_1>(s.gated, s.blocks, (int) c.spec.q_cols(), rows);
-    product(here(), w.out, s.blocks, s.update);
+    product(here(), w.out, {s.blocks, s.gated}, s.update);
 }
 
 void Ahead::ffn_half(const LayerWeights& w, bool routes) const {
     bk::HcFusedArgs h = ffn_read(w.ffn_read, w.ffn, nullptr);
     if (!routes) h.w_router = nullptr, h.logits = h.weights = nullptr, h.ids = nullptr;
     h.xq = s.blocks, h.side = true;
-    here().launch<&bk::hc_fused_read>(h);
+    launch(here(), h);
 }
 
 }  // namespace
+
+std::string ahead_refusal(const Spec& s, const Weights& w) {
+    for (const LayerWeights& l : w.layers)
+        if (l.layer.mixer == Mixer::DeltaNet && !bk::dense_tc_pair_supported(l.delta.qkv.type, l.delta.z.type, s.width))
+            return "--read-ahead gpu does not take the format of this pack's DeltaNet projections";
+    return {};
+}
 
 AheadScratch lay_ahead(const Spec& s, const Settings& set, next::Cursor& c) {
     const int64_t R = set.rows;

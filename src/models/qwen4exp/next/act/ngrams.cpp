@@ -13,9 +13,11 @@ Ngrams::Ngrams(const core::ModelFile& file, const NgramReads& how) {
     io.max_inflight = (uint32_t) how.inflight, io.cache_rows = (uint64_t) how.cached;
     const core::FileRange rows = file.range("ngram");
     const std::string index = section_text(file, "ngram.idx");
-    if (rows.empty() || index.empty()) throw next::Failure("the pack has no n-gram table of its own (sections ngram and ngram.idx)");
     std::string err;
-    if (!table_.open_exl3(index, rows.path, rows.offset, rows.bytes, "ngram.idx", err, io)) throw next::Failure(err);
+    const bool open = index.empty() ? file.register_gguf_view(err) && table_.open(file.path(), err, io)   // (it is among the pack's tensors)
+        : index.starts_with("basalt fp8 ngram") ? table_.open_fp8(index, "ngram.idx", err, io)
+                                                : table_.open_exl3(index, rows.path, rows.offset, rows.bytes, "ngram.idx", err, io);
+    if (!open) throw next::Failure(err);
     if (how.in_ram && !table_.locked()) basalt::log::warn("basalt qwen4exp", "the n-gram table is not locked in RAM: its rows may be read from the drive again");
     consts_ = table_.consts();
 }

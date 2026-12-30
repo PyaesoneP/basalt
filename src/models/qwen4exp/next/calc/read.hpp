@@ -26,9 +26,6 @@ struct ChunkAt {
     std::vector<next::Stretch> stretches{};
 };
 
-/// Why chunks cannot run with these weights (empty: they can).
-std::string read_refusal(const Spec& s, const Weights& w);
-
 /// A group's inputs for ReadBuffers::tokens and ::step: its `rows` tokens and the one after them (or 0), then the steps.
 struct ReadInputs {
     std::vector<int32_t> tokens, step;

@@ -8,13 +8,9 @@
 #include "models/qwen4exp/next/data/settings.hpp"
 #include "next/data/program.hpp"
 
-#include <string>
 #include <vector>
 
 namespace basalt::qwen4exp {
-
-/// Why the drafter does not run these weights, or nothing.
-std::string draft_refusal(const Weights& w);
 
 /// `rows` rows into the drafter's cache: their streams at `from`, their inputs in d.io.
 next::Program catch_up_program(const Card& c, const DraftScratch& d, const float* from, int rows);

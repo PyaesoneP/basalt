@@ -6,6 +6,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "models/qwen4exp/next/calc/kv_rows.hpp"
 #include "next/calc/memory.hpp"
 
@@ -37,6 +38,7 @@ DraftScratch lay_draft(const Spec& s, const Settings& set, const Scratch& window
     d.s.attn_work = take<float>(c, (int64_t) bk::qsa_decode_attn_scratch_floats(d.s.chosen_cells, a));
     d.group = take<unsigned long long>(c, K), d.group_start = take<int32_t>(c, K + 1), d.group_counts = take<int32_t>(c, 4);
     d.group_dst = take<int32_t>(c, K), d.group_row = take<int32_t>(c, K);
+    d.act_scales = take<float>(c, E / 32);
     d.picked = take<int32_t>(c, 1), d.chance = take<float>(c, 1);
     return d;
 }
@@ -96,10 +98,10 @@ Scratch lay_scratch(const Spec& s, const Settings& set, Cursor& c) {
     for (float** p : {&o.embedded, &o.mixed, &o.update, &o.shared, &o.ngram, &o.ngram_value, &o.final}) *p = take<float>(c, R * E);
     for (float** p : {&o.streams, &o.normed, &o.ngram_key}) *p = take<float>(c, R * s.hyper());
     for (float** p : {&o.mixer_inject, &o.ffn_inject, &o.rms}) *p = take<float>(c, R * kStreams);
-    o.ngram_work = take<float>(c, 2 * R * s.hyper());
+    o.ngram_work = take<float>(c, 2 * R * s.hyper()), o.ngram_blocks = take<uint8_t>(c, blocks_of(R, E));
     o.low = take<float>(c, R * s.rank);
     o.blocks = take<uint8_t>(c, blocks_of(std::max<int64_t>(R, kDraftColumns), std::max<int64_t>({E, s.value_cols(), s.q_cols()})));
-    o.z = take<float>(c, R * s.value_cols());
+    o.z = take<float>(c, R * s.value_cols()), o.value = take<float>(c, R * s.value_cols());
     o.q_gate = take<float>(c, 2 * R * s.q_cols()), o.q = take<float>(c, R * s.q_cols());
     o.k = take<float>(c, R * s.kv_cols()), o.v = take<float>(c, R * s.kv_cols());
     o.idx_q = take<float>(c, R * kIdxHeads * kIdxDim);
@@ -109,7 +111,8 @@ Scratch lay_scratch(const Spec& s, const Settings& set, Cursor& c) {
     o.attended = take<float>(c, R * s.q_cols()), o.gated = take<float>(c, R * s.q_cols());
     o.route = take<float>(c, R * s.experts), o.share = take<float>(c, P), o.ids = take<int32_t>(c, P);
     o.expert_blocks = take<uint8_t>(c, blocks_of(R, E)), o.shared_blocks = take<uint8_t>(c, blocks_of(R, std::max(E, (int64_t) s.ff)));
-    o.expert_work = reinterpret_cast<float*>(take<uint8_t>(c, (int64_t) bk::native_expert_scratch_bytes(P, s.ff)));
+    o.expert_work = reinterpret_cast<float*>(take<uint8_t>(c, (int64_t) std::max<uint64_t>(bk::native_expert_scratch_bytes(P, s.ff),
+                                                                                           bk::moe_hit_grouped_scratch_bytes(P, E, s.ff))));
     o.pairs = take<float>(c, P * E);
     o.shared_hidden = take<float>(c, R * s.ff), o.shared_up = take<float>(c, R * s.ff), o.shared_gate = take<float>(c, R);
     o.logits = take<float>(c, R * s.vocab);
@@ -164,7 +167,8 @@ ReadBuffers lay_read(const Spec& s, const Settings& set, int rows, int64_t group
     o.tokens = take<int32_t>(c, group + 1), o.step = take<int32_t>(c, group * bk::kStepCount);
     o.streams[0] = take<float>(c, R * s.hyper());
     if (several) o.streams[1] = take<float>(c, R * s.hyper());
-    o.rms = take<float>(c, R * kStreams), o.mixed = take<uint16_t>(c, R * E), o.update = take<float>(c, R * E), o.inject = take<float>(c, R * kStreams);
+    o.rms = take<float>(c, R * kStreams), o.mixed = take<uint16_t>(c, R * E),
+    o.mixed_bf16 = s.plain == kTypeBf16 ? take<uint16_t>(c, R * E) : nullptr, o.update = take<float>(c, R * E), o.inject = take<float>(c, R * kStreams);
     o.wide_values = 32ll << 20, o.wide = take<uint16_t>(c, o.wide_values);
     o.blas.work = take<uint8_t>(c, (int64_t) kProductWork), o.blas.work_bytes = kProductWork;
     if (splits_kv(set)) {

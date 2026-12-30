@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
@@ -57,7 +58,7 @@ struct Draft : Parts {
     void warm() const;
     void mixer_read() const;
     void keys() const;
-    void attention(const void* blocks) const;
+    void attention(void* blocks) const;
     void experts() const;
     void draw(int step, bool goes_on) const;
 };
@@ -70,7 +71,7 @@ void Draft::from_token() const {
     start(side()).launch<&bk::iq_embed_rows>(e.type, e.rows, e.row_bytes, d.tokens, rows, c.spec.width, s.embedded, kHere, e.first, e.n_first);
     then(side()).launch<&bk::native_qsa_rms_norm_weighted>(s.embedded, w.embedding_norm, s.embedded, c.spec.width, rows, kEps);
     then(side()).launch<&bk::native_quantize_q8_1>(s.embedded, d.side_blocks, c.spec.width, rows);
-    product(then(side()), w.from_embedding, d.side_blocks, d.from_embedding);
+    product(then(side()), w.from_embedding, {d.side_blocks, s.embedded}, d.from_embedding);
 }
 
 /// The streams' side, each stream of each row through the same matrix.
@@ -81,7 +82,7 @@ void Draft::from_streams(On to, const float* streams, void* blocks) const {
         const int n = std::min(kDraftColumns, rows * kStreams - at);
         const int64_t offset = (int64_t) at * c.spec.width;
         to.launch<&bk::native_quantize_q8_1>(d.streams_normed + offset, blocks, c.spec.width, n);
-        to.launch<&bk::native_mmvq>(m.type, m.w, blocks, d.from_streams + offset, (int) m.cols, (int) m.rows, n);
+        Parts{c, s, p, n}.product(to, m, {blocks, d.streams_normed + offset}, d.from_streams + offset);
     }
 }
 
@@ -100,15 +101,16 @@ void Draft::mixer_read() const {
     then(main()).launch<&bk::add_streams_broadcast>(d.from_streams, d.from_embedding, s.streams, c.spec.width, kStreams, rows);
     bk::HcFusedArgs h = read(layer().mixer_read, nullptr);
     h.inject_out = s.mixer_inject, h.xq = s.blocks, h.next_early = chained;
-    then(main()).launch<&bk::hc_fused_read>(h);
+    launch(then(main()), h);
 }
 
 /// The rows' keys and values into the cache, beside what follows until join().
 void Draft::keys() const {
     const AttentionWeights& w = layer().attn;
     fork();
-    product(start(side()), w.k, s.blocks, s.k);
-    product(then(side()), w.v, s.blocks, s.v);
+    const Rows in{s.blocks, s.mixed};
+    product(start(side()), w.k, in, s.k);
+    product(then(side()), w.v, in, s.v);
     bk::QsaDecKvPost a;
     a.kcur = s.k, a.vcur = s.v, a.pos_k = pos(), a.pos_stride = c.spec.heads, a.k_norm = w.k_norm, a.steps = step();
     a.page_table = c.state.pages, a.eps = kEps;
@@ -116,31 +118,38 @@ void Draft::keys() const {
 }
 
 /// The row's query, whose input `blocks` holds, over the last positions of the cache.
-void Draft::attention(const void* blocks) const {
+void Draft::attention(void* blocks) const {
     const AttentionWeights& w = layer().attn;
     const bk::QsaShapes a = attention_shapes(c.spec);
     const KvCache& k = c.state.draft_kv;
-    product(then(main()), w.q, blocks, s.q_gate);
+    product(then(main()), w.q, {blocks, s.mixed}, s.q_gate);
     bk::QsaDecQPost q;
     q.q_full = s.q_gate, q.qcur = s.q, q.pos_q = pos(), q.q_norm = w.q_norm, q.eps = kEps, q.rot = rotated(k.k.fmt);
     then(main()).launch<&bk::qsa_dec_q_post>(q, rows, a, c.rope);
     then(main()).launch<&bk::window_ids>(const_cast<int32_t*>(step()), rows, (int) s.chosen_cells, d.cells, s.chosen_cells);
     join();
     attend(start(main()), then(main()), k, d.cells, step(), s.blocks);
-    product(then(main()), w.out, s.blocks, s.update);
+    product(then(main()), w.out, {s.blocks, s.gated}, s.update);
 }
 
 /// The feed-forward half: all of the drafter's experts are on the card.
 void Draft::experts() const {
     const FfnWeights& w = layer().ffn;
     const int64_t E = c.spec.width, K = c.spec.used;
-    then(main()).launch<&bk::hc_fused_read>(ffn_read(layer().ffn_read, w, nullptr));
+    launch(then(main()), ffn_read(layer().ffn_read, w, nullptr));
     fork();
     main().launch<&bk::moe_group_resident>(s.ids, (int) K, (int) K, c.w.draft.experts, (int64_t) c.spec.draft_blob, d.group, d.group_start,
                                            d.group_counts, d.group_dst, d.group_row);
-    main().launch<&bk::native_quantize_q8_1>(s.mixed, s.expert_blocks, (int) E, rows);
-    main().launch<&bk::native_expert_grouped>(expert_form(c.spec), d.group, d.group_start, d.group_counts, d.group_dst, d.group_row, K, K,
-                                              s.expert_blocks, s.expert_work, s.pairs, kHere, 0);
+    if (c.spec.draft_expert_type == 0) {
+        auto* const blocks = static_cast<uint8_t*>(s.expert_blocks);
+        main().launch<&bk::quantize_q8_0_scaled>(s.mixed, blocks, d.act_scales, E);
+        main().launch<&bk::moe_grouped_s2>(d.group, d.group_start, d.group_counts, d.group_dst, d.group_row, K, K, blocks, d.act_scales,
+                                           s.expert_work, s.pairs);
+    } else {
+        main().launch<&bk::native_quantize_q8_1>(s.mixed, s.expert_blocks, (int) E, rows);
+        main().launch<&bk::native_expert_grouped>(expert_form(c.spec), d.group, d.group_start, d.group_counts, d.group_dst, d.group_row, K, K,
+                                                  s.expert_blocks, s.expert_work, s.pairs, kHere, 0);
+    }
     shared_expert(side(), w);
     join();
     main().launch<&bk::native_moe_combine>(s.pairs, s.share, s.shared, s.update, E, K);
@@ -150,12 +159,12 @@ void Draft::experts() const {
 void Draft::draw(int step, bool goes_on) const {
     bk::HcFusedArgs h = head_read(c.w.draft.head_read);
     h.next_early = true;
-    then(main()).launch<&bk::hc_fused_read>(h);
+    launch(then(main()), h);
     if (goes_on) {
         fork();
         from_streams(side(), s.streams, d.side_blocks);
     }
-    product(overlapping(), c.w.head.m, s.blocks, s.logits);
+    head_product(overlapping(), {s.blocks, s.final}, s.logits);
     overlapping().launch<&bk::sample_greedy_top_prob>(s.logits, rows, c.spec.vocab, nullptr, d.picked, d.chance);
     if (goes_on) join();
     main().launch<&bk::mtp_step_end>(d.picked, d.row + 1, d.tokens, c.io.drafted, step, d.chance, c.io.draft_chances, nullptr, 0, nullptr, nullptr);
@@ -172,13 +181,6 @@ void catch_up(const Draft& rows, const float* from) {
 }
 
 }  // namespace
-
-std::string draft_refusal(const Weights& w) {
-    const AttentionWeights& a = w.draft.layer.attn;
-    for (const Matrix* m : {&w.draft.from_embedding, &w.draft.from_streams, &a.q, &a.k, &a.v, &a.out})
-        if (!bk::exl3n::is_type(m->type)) return "the drafter is not of EXL3 matrices, the only ones this engine drafts with";
-    return {};
-}
 
 Program catch_up_program(const Card& c, const DraftScratch& d, const float* from, int rows) {
     Program p;

@@ -1,5 +1,5 @@
-// tests/models/qwen4exp/next/tiny.hpp - a pack's metadata, tensor table and drafter index in the family's 2560-wide shape, for
-// the tests of the pure code. No tensor has bytes.
+// tests/models/qwen4exp/next/tiny.hpp - a pack's metadata, tensor table and drafter index in one of the family's shapes, for
+// the tests. No tensor has bytes.
 #pragma once
 
 #include "basalt/kernels/exl3_native.hpp"
@@ -13,10 +13,17 @@ namespace basalt::qwen4exp::tiny {
 
 constexpr int kX3 = 172;   ///< an EXL3 type for its products
 
-inline std::map<std::string, std::string> keys() {
-    return {{"block_count", "48"}, {"embedding_length", "2560"}, {"attention.head_count", "24"}, {"ssm.time_step_rank", "48"},
-            {"expert_feed_forward_length", "640"}, {"hyper_connection.low_rank", "320"}, {"expert_used_count", "10"},
-            {"expert_count", "512"}, {"context_length", "262144"}};
+/// The forms of a pack's matrices: the products', the ones its readers take in 16 bits, the head's and the embedding's, and
+/// that of the shared expert's down matrix, whose rows are short of whole blocks in some.
+struct Forms {
+    int products = kX3, plain = kTypeF16, head = kX3, embedding = kTypeBf16, down = kX3;
+};
+
+inline std::map<std::string, std::string> keys(const Shape& s = models::qwen4exp::kFlash) {
+    const auto n = [](int v) { return std::to_string(v); };
+    return {{"block_count", n(s.layers)}, {"embedding_length", n(s.embd)}, {"attention.head_count", n(s.heads)}, {"ssm.time_step_rank", n(s.gdn_v)},
+            {"expert_feed_forward_length", n(s.ff)}, {"hyper_connection.low_rank", n(s.lr)}, {"expert_used_count", n(s.k)},
+            {"expert_count", n(s.ne)}, {"context_length", "262144"}};
 }
 
 inline bk::cpu::ExpertLayout experts(int layers = 48) {
@@ -68,38 +75,46 @@ struct Source {
     }
 };
 
-inline Source whole() {
+/// The model's own tensors, the head's `vocab` rows long.
+inline Source trunk(const Shape& m = models::qwen4exp::kFlash, const Forms& f = {}, int64_t vocab = 9088) {
     Source s;
+    const int64_t E = m.embd, H = kStreams * E, V = m.value(), Q = m.heads * kHeadDim, C = m.conv(), K = kKvHeads * kHeadDim;
     const auto half = [&](const std::string& p) {
-        s.tensor(p + "norm.weight", kTypeF16, 10240);
-        s.mix(p + "down.weight", 320, 10240), s.mix(p + "up.weight", 10240, 320);
-        if (p.find("output") == std::string::npos) s.mix(p + "inject.weight", 4, 10240);
+        s.tensor(p + "norm.weight", kTypeF16, H);
+        s.mix(p + "down.weight", m.lr, (int) H), s.mix(p + "up.weight", (int) H, m.lr);
+        if (p.find("output") == std::string::npos) s.mix(p + "inject.weight", kStreams, (int) H);
     };
-    s.tensor("token_embd.weight", kTypeBf16, 2560, 9088), s.tensor("output.weight", kX3, 2560, 9088), half("output_hc_");
-    for (int l = 0; l < 48; ++l) {
+    s.tensor("token_embd.weight", f.embedding, E, vocab), s.tensor("output.weight", f.head, E, vocab), half("output_hc_");
+    for (int l = 0; l < m.layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         half(p + "hc_attn_"), half(p + "hc_ffn_");
-        s.tensor(p + "hc_attn_inject.weight", kTypeF16, 10240, 4), s.tensor(p + "hc_ffn_inject.weight", kTypeF16, 10240, 4);
-        s.tensor(p + "ffn_gate_inp.weight", kTypeF16, 2560, 512), s.tensor(p + "ffn_gate_inp_shexp.weight", kTypeF16, 2560);
-        s.tensor(p + "ffn_gate_shexp.weight", kX3, 2560, 640), s.tensor(p + "ffn_up_shexp.weight", kX3, 2560, 640);
-        s.tensor(p + "ffn_down_shexp.weight", kX3, 640, 2560);
+        s.tensor(p + "hc_attn_inject.weight", f.plain, H, kStreams), s.tensor(p + "hc_ffn_inject.weight", f.plain, H, kStreams);
+        s.tensor(p + "ffn_gate_inp.weight", f.plain, E, m.ne), s.tensor(p + "ffn_gate_inp_shexp.weight", f.plain, E);
+        s.tensor(p + "ffn_gate_shexp.weight", f.products, E, m.ff), s.tensor(p + "ffn_up_shexp.weight", f.products, E, m.ff);
+        s.tensor(p + "ffn_down_shexp.weight", f.down, m.ff, E);
         if (l % 4 == 3) {
-            s.tensor(p + "attn_q.weight", kX3, 2560, 12288), s.tensor(p + "attn_k.weight", kX3, 2560, 512), s.tensor(p + "attn_v.weight", kX3, 2560, 512);
-            s.tensor(p + "attn_output.weight", kX3, 6144, 2560);
-            s.tensor(p + "indexer.q_proj.weight", kX3, 2560, 512), s.tensor(p + "indexer.k_proj.weight", kX3, 2560, 128);
-            for (const char* n : {"attn_q_norm.weight", "attn_k_norm.weight"}) s.tensor(p + n, kTypeBf16, 256);
-            for (const char* n : {"indexer.q_norm.weight", "indexer.k_norm.weight"}) s.tensor(p + n, kTypeBf16, 128);
+            s.tensor(p + "attn_q.weight", f.products, E, 2 * Q), s.tensor(p + "attn_k.weight", f.products, E, K), s.tensor(p + "attn_v.weight", f.products, E, K);
+            s.tensor(p + "attn_output.weight", f.products, Q, E);
+            s.tensor(p + "indexer.q_proj.weight", f.products, E, kIdxHeads * kIdxDim), s.tensor(p + "indexer.k_proj.weight", f.products, E, kIdxDim);
+            for (const char* n : {"attn_q_norm.weight", "attn_k_norm.weight"}) s.tensor(p + n, kTypeBf16, kHeadDim);
+            for (const char* n : {"indexer.q_norm.weight", "indexer.k_norm.weight"}) s.tensor(p + n, kTypeBf16, kIdxDim);
         } else {
-            s.tensor(p + "attn_qkv.weight", kX3, 2560, 10240), s.tensor(p + "attn_gate.weight", kX3, 2560, 6144), s.tensor(p + "ssm_out.weight", kX3, 6144, 2560);
-            s.tensor(p + "ssm_alpha.weight", kTypeF16, 2560, 48), s.tensor(p + "ssm_beta.weight", kTypeF16, 2560, 48);
-            s.tensor(p + "ssm_conv1d.weight", kTypeBf16, 4, 10240), s.tensor(p + "ssm_norm.weight", kTypeBf16, 128);
-            s.tensor(p + "ssm_dt.bias", kTypeBf16, 48), s.tensor(p + "ssm_a", kTypeBf16, 48);
+            s.tensor(p + "attn_qkv.weight", f.products, E, C), s.tensor(p + "attn_gate.weight", f.products, E, V), s.tensor(p + "ssm_out.weight", f.products, V, E);
+            s.tensor(p + "ssm_alpha.weight", f.plain, E, m.gdn_v), s.tensor(p + "ssm_beta.weight", f.plain, E, m.gdn_v);
+            s.tensor(p + "ssm_conv1d.weight", kTypeBf16, 4, C), s.tensor(p + "ssm_norm.weight", kTypeBf16, kDeltaDim);
+            s.tensor(p + "ssm_dt.bias", kTypeBf16, m.gdn_v), s.tensor(p + "ssm_a", kTypeBf16, m.gdn_v);
         }
         if (l != 1) continue;
-        for (const char* n : {"ple_norm_conv.weight", "ple_norm_key.weight", "ple_norm_query.weight"}) s.tensor(p + n, kTypeBf16, 10240);
-        s.tensor(p + "ple_conv1d.weight", kTypeF16, 4, 10240), s.tensor(p + "ple_key.weight", kTypeF16, 2560, 10240);
-        s.tensor(p + "ple_value.weight", kTypeF16, 2560, 2560);
+        for (const char* n : {"ple_norm_conv.weight", "ple_norm_key.weight", "ple_norm_query.weight"}) s.tensor(p + n, kTypeBf16, H);
+        s.tensor(p + "ple_conv1d.weight", kTypeF16, 4, H), s.tensor(p + "ple_key.weight", f.plain, E, H);
+        s.tensor(p + "ple_value.weight", f.plain, E, E);
     }
+    return s;
+}
+
+/// The 2560-wide shape's, with a drafter.
+inline Source whole() {
+    Source s = trunk();
     const std::string x3 = "exl3_" + std::to_string(kX3);
     const auto x = [&](const std::string& n, int64_t cols, int64_t rows) { s.draft_tensor(n, x3, kX3, cols, rows); };
     x("fc_embedding.weight", 2560, 2560), x("fc_hidden.weight", 2560, 2560);

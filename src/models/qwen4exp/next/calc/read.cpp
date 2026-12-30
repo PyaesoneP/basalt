@@ -2,9 +2,12 @@
 #include "models/qwen4exp/next/calc/read.hpp"
 
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/exl3_native.hpp"
+#include "basalt/kernels/fp8block.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/f16_bf16.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -39,43 +42,59 @@ struct Reading {
 
     next::On main() const { return on(p, kMain); }
     float* streams() const { return b.streams[at.half]; }
+    bool f16() const { return c.spec.plain == kTypeF16; }   ///< the streams' reads in the format of the pack's 16-bit matrices
 
-    void product(const uint16_t* w, const uint16_t* x, float* y, int64_t rows, int64_t n, int64_t k, int64_t ldy = 0) const {
-        main().launch<&bk::row_product>(b.blas, bk::RowProduct{x, w, y, rows, n, k, ldy, bk::W16::F16, 0.f});
+    void product(const uint16_t* w, const uint16_t* x, float* y, int64_t rows, int64_t n, int64_t k, int64_t ldy = 0,
+                 bk::W16 fmt = bk::W16::F16) const {
+        main().launch<&bk::row_product>(b.blas, bk::RowProduct{x, w, y, rows, n, k, ldy, fmt, 0.f});
     }
-    /// y [rows][m.rows] = x [rows][m.cols] . m^T, an EXL3 matrix a slice of its rows at a time.
+    /// y [rows][m.rows] = x [rows][m.cols] . m^T, a quantized matrix a slice of its rows at a time; x in the format taken().
     void product(const Matrix& m, const uint16_t* x, float* y, int64_t rows, int64_t ldy = 0) const {
-        if (m.type == kTypeF16) return product(m.w16(), x, y, rows, m.rows, m.cols, ldy);
+        if (m.plain()) return product(m.w16(), x, y, rows, m.rows, m.cols, ldy, plain_format(m));
         const int64_t slice = b.wide_values / m.cols / 128 * 128;   // (EXL3's rotations span 128 rows)
         for (int64_t r = 0; r < m.rows; r += slice) {
             const int64_t n = std::min(slice, m.rows - r);
-            main().launch<&bk::exl3n::dequant_rows>(m.type, m.w, b.wide, false, (int) m.cols, (int) m.rows, (int) r, (int) n);
+            if (bk::exl3n::is_type(m.type))
+                main().launch<&bk::exl3n::dequant_rows>(m.type, m.w, b.wide, false, (int) m.cols, (int) m.rows, (int) r, (int) n);
+            else main().launch<&bk::dequant_f16>(m.type, m.w, r, n, m.cols, b.wide);
             product(b.wide, x, y + r, rows, n, m.cols, ldy > 0 ? ldy : m.rows);
         }
     }
+    /// The `n` F16 values at `x` as a product with `m` takes them: a matrix of BF16 values takes BF16 ones.
+    const uint16_t* taken(const Matrix& m, uint16_t* x, int64_t n) const {
+        if (m.type == kTypeBf16) main().launch<&bk::f16_to_bf16_inplace>(x, n);
+        return x;
+    }
+    void narrow(const Matrix& m, const float* x, uint16_t* to, int64_t n) const {
+        if (m.type == kTypeBf16) main().launch<&pk::to_bf16>(x, to, n, kHere, nullptr);
+        else main().launch<&pk::to_f16>(x, to, n);
+    }
+    /// The half's input for a product with `m`.
+    const uint16_t* mixed(const Matrix& m) const { return m.type == kTypeBf16 ? b.mixed_bf16 : b.mixed; }
     void product(const Mix& m, int rows_of_m, int cols, const uint16_t* x, float* y, int64_t rows) const {
         bk::Hc8View v;
         v.q = m.codes, v.s = m.scales, v.rows = rows_of_m, v.cols = cols, v.srow = (int) next::round_up((uint64_t) (cols / kMixGroup), 8);
         v.bytes = m.bytes, v.owned = true;
-        main().launch<&bk::hc8_dequant_f16>(v, 0, rows_of_m, b.wide);
-        product(b.wide, x, y, rows, rows_of_m, cols);
+        if (f16()) main().launch<&bk::hc8_dequant_f16>(v, 0, rows_of_m, b.wide);
+        else main().launch<&bk::hc8_dequant_bf16>(v, 0, rows_of_m, b.wide);
+        product(b.wide, x, y, rows, rows_of_m, cols, 0, f16() ? bk::W16::F16 : bk::W16::Bf16);
     }
 
     /// A half's input and inject weights from `from`'s rows.
     void read(const Read& r, float* from, int rows, bool normed, uint16_t* norms, float* low, uint16_t* low16, float* gates) const {
         const int hyper = (int) c.spec.hyper();
-        if (!normed) main().launch<&pk::gr_norm_rs>(from, r.norm, kEps, b.rms, norms, true, rows, kHere, nullptr);
+        if (!normed) main().launch<&pk::gr_norm_rs>(from, r.norm, kEps, b.rms, norms, f16(), rows, kHere, nullptr);
         product(r.down, c.spec.rank, hyper, norms, low, rows);
-        main().launch<&pk::gr_silu>(low, low16, true, rows, kHere, nullptr);
+        main().launch<&pk::gr_silu>(low, low16, f16(), rows, kHere, nullptr);
         product(r.up, hyper, c.spec.rank, low16, gates, rows);
-        main().launch<&pk::gr_mix_r>(from, b.rms, r.norm, gates, nullptr, nullptr, rows, kHere, b.mixed, nullptr);
+        main().launch<&pk::gr_mix_r>(from, b.rms, r.norm, gates, nullptr, b.mixed_bf16, rows, kHere, b.mixed, nullptr);
         if (r.inject_whole.w != nullptr) product(r.inject_whole, norms, b.inject, rows);
     }
     void read(const Read& r, bool normed) const { read(r, streams(), at.rows, normed, b.normed, b.low, b.low16, b.gates); }
     /// The half's update into the streams, with the norm of the read after it where nothing comes between.
     void write(const Read* next) const {
         if (next == nullptr) return main().launch<&pk::gr_write>(streams(), b.update, b.inject, kStreams, at.rows);
-        main().launch<&pk::gr_write_norm_rs>(streams(), b.update, b.inject, kStreams, next->norm, kEps, b.rms, b.normed, true, at.rows, kHere, nullptr);
+        main().launch<&pk::gr_write_norm_rs>(streams(), b.update, b.inject, kStreams, next->norm, kEps, b.rms, b.normed, f16(), at.rows, kHere, nullptr);
     }
 
     /// What the layer's mixer left up to the end of `x`, where it is kept.
@@ -91,10 +110,10 @@ struct Reading {
         const int heads = s.delta_heads;
         const int64_t across = s.conv_cols(), V = s.value_cols();
         float* const state = c.state.delta + layer.layer.state * s.delta_floats();
-        product(w.qkv, b.mixed, b.qkv, at.rows);
-        product(w.z, b.mixed, b.z, at.rows);
-        product(w.alpha, b.mixed, b.alpha_beta, at.rows, 2 * heads);
-        product(w.beta, b.mixed, b.alpha_beta + heads, at.rows, 2 * heads);
+        product(w.qkv, mixed(w.qkv), b.qkv, at.rows);
+        product(w.z, mixed(w.z), b.z, at.rows);
+        product(w.alpha, mixed(w.alpha), b.alpha_beta, at.rows, 2 * heads);
+        product(w.beta, mixed(w.beta), b.alpha_beta + heads, at.rows, 2 * heads);
         main().launch<&bk::gdn_gates>(b.alpha_beta, w.dt, w.a, b.gate, b.beta, at.rows, kHere, heads);
         for (const next::Stretch& x : at.stretches) {
             const int64_t f = x.first;
@@ -105,7 +124,7 @@ struct Reading {
                                                nullptr, nullptr, heads);
             keep(x, index);
         }
-        product(w.out, b.value16, b.update, at.rows);
+        product(w.out, taken(w.out, b.value16, at.rows * V), b.update, at.rows);
     }
 
     void turn(float* heads, int64_t n, RowFmt kept) const {
@@ -132,11 +151,11 @@ struct Reading {
         if (b.whole_k.at != nullptr) cache.k = b.whole_k, cache.v = b.whole_v;
         const bk::QsaShapes a = attention_shapes(s);
         const int64_t T = at.rows;
-        product(w.k, b.mixed, b.k, T);
-        product(w.v, b.mixed, b.v, T);
-        product(w.q, b.mixed, b.q_gate, T);
-        product(w.idx_k, b.mixed, b.idx_k, T);
-        product(w.idx_q, b.mixed, b.idx_q, T);
+        product(w.k, mixed(w.k), b.k, T);
+        product(w.v, mixed(w.v), b.v, T);
+        product(w.q, mixed(w.q), b.q_gate, T);
+        product(w.idx_k, mixed(w.idx_k), b.idx_k, T);
+        product(w.idx_q, mixed(w.idx_q), b.idx_q, T);
         main().launch<&pk::rms_rows>(b.k, w.k_norm, T * kKvHeads, kHeadDim, kHeadDim, kEps);
         main().launch<&pk::rope>(b.k, T, kKvHeads, kHeadDim, s.kv_cols(), at.pos, c.rope);
         keys_in(b.k, b.v, T, at.pos, cache);
@@ -157,7 +176,7 @@ struct Reading {
         main().launch<&bk::qsa_prompt_attn_batch>(b.q, pools(c.state, cache), b.chosen, step, b.chosen_cells, a, b.attended, T);
         turn(b.attended, T * s.heads, cache.v.fmt);
         main().launch<&pk::gate_attn>(b.attended, b.q_gate, b.gated, T);
-        product(w.out, b.gated, b.update, T);
+        product(w.out, taken(w.out, b.gated, T * s.q_cols()), b.update, T);
     }
     /// The cells each row attends to. From two_pass::kMinBlocks blocks on their scores are bounded first, and only those near
     /// the cut-off computed in full; the choice is the same.
@@ -179,37 +198,30 @@ struct Reading {
         }
     }
 
+    /// An expert's matrices as F16: b.expert_up, whose rows are the gate's and the up matrix's in turn, and b.expert_down.
+    void expert(const bk::cpu::NativeFmt& f, const uint8_t* blob) const {
+        const int width = c.spec.width, ff = c.spec.ff;
+        if (f.exl3) {
+            bk::exl3n::ExpertParts parts;
+            std::copy_n(f.x3_suh, 3, parts.suh), std::copy_n(f.x3_svh, 3, parts.svh), std::copy_n(f.x3_tr, 3, parts.tr);
+            return main().launch<&bk::exl3n::dequant_expert>(f.gu_type, parts, blob, width, ff, b.expert_up, b.expert_down);
+        }
+        if (f.fp8) return main().launch<&bk::fp8b::dequant_expert_f16>(width, ff, blob, b.expert_up, b.expert_down);
+        const auto* const scales = f.tail > 0 ? reinterpret_cast<const float*>(blob + f.bytes - f.tail) : nullptr;   // the gate's, up's, down's
+        main().launch<&bk::iq_dequant_gu_f16>(f.gu_type, blob, blob + f.up_off, ff, width, b.expert_up, kHere, scales, f.up_type);
+        main().launch<&bk::iq_dequant_f16>(f.d_type, blob + f.down_off, (int64_t) width * ff, b.expert_down, kHere,
+                                           scales == nullptr ? nullptr : scales + 2);
+    }
     void shared_expert(const FfnWeights& w) const {
-        product(w.gate, b.mixed, b.shared_gate, at.rows);
-        product(w.up, b.mixed, b.shared_up, at.rows);
+        product(w.gate, mixed(w.gate), b.shared_gate, at.rows);
+        product(w.up, mixed(w.up), b.shared_up, at.rows);
         main().launch<&pk::swiglu_pair>(b.shared_gate, b.shared_up, b.shared_hidden, at.rows);
-        product(w.down, b.shared_hidden, b.shared, at.rows);
-        product(w.shared_gate, b.mixed, b.shared_weight, at.rows);
+        product(w.down, taken(w.down, b.shared_hidden, (int64_t) at.rows * c.spec.ff), b.shared, at.rows);
+        product(w.shared_gate, mixed(w.shared_gate), b.shared_weight, at.rows);
     }
 };
 
 }  // namespace
-
-std::string read_refusal(const Spec& s, const Weights& w) {
-    const auto wide = [](const Matrix& m) { return m.type == kTypeF16 || bk::exl3n::is_type(m.type); };
-    const std::string form = " is of a format this engine's prompt chunks do not take";
-    if (s.heads != 24) return "prompt chunks take attentions of 24 heads";
-    for (const bk::cpu::NativeFmt& f : s.expert_fmt)
-        if (!f.exl3) return "an expert" + form;
-    if (w.ngram.key.type != kTypeF16 || w.ngram.value.type != kTypeF16) return "the n-gram projection" + form;
-    for (const LayerWeights& l : w.layers) {
-        const DeltaNetWeights& d = l.delta;
-        const AttentionWeights& a = l.attn;
-        const FfnWeights& f = l.ffn;
-        for (const Matrix* m : l.layer.mixer == Mixer::DeltaNet ? std::vector{&d.qkv, &d.z, &d.out, &d.alpha, &d.beta}
-                                                               : std::vector{&a.q, &a.k, &a.v, &a.out, &a.idx_q, &a.idx_k})
-            if (!wide(*m)) return "a mixer's matrix" + form;
-        for (const Matrix* m : {&f.router, &f.shared_gate, &f.gate, &f.up, &f.down})
-            if (!wide(*m)) return "a feed-forward matrix" + form;
-        if (l.mixer_read.inject_whole.type != kTypeF16 || l.ffn_read.inject_whole.type != kTypeF16) return "an inject matrix" + form;
-    }
-    return {};
-}
 
 ReadInputs read_inputs(const Spec& s, const int32_t* tokens, int64_t rows, int32_t next, int64_t pos) {
     const bk::QsaShapes a = attention_shapes(s);
@@ -244,9 +256,11 @@ Program ngram_program(const Card& c, const ReadBuffers& b, const ChunkAt& at, in
         float *const gated = next::take<float>(work, n * s.hyper()), *const value = next::take<float>(work, (int64_t) n * s.width);
         float* const gate = next::take<float>(work, (int64_t) n * kStreams);
         uint16_t* const half = next::take<uint16_t>(work, (int64_t) n * s.width);
-        r.main().launch<&pk::to_f16>(values + (int64_t) i * s.width, half, (int64_t) n * s.width);
-        r.product(c.w.ngram.key, half, key, n);
-        r.product(c.w.ngram.value, half, value, n);
+        const auto project = [&](const Matrix& m, float* to) {
+            r.narrow(m, values + (int64_t) i * s.width, half, (int64_t) n * s.width);
+            r.product(m, half, to, n);
+        };
+        project(c.w.ngram.key, key), project(c.w.ngram.value, value);
         r.main().launch<&bk::native_ple_postops_batch>(key, r.streams() + (first + i) * s.hyper(), value, c.state.ngram, ngram_weights(c.w.ngram), query,
                                                        gated, gate, n);
     }
@@ -263,7 +277,7 @@ Program mixer_program(const Card& c, const ReadBuffers& b, const ReadExchange& i
     r.write(&w.ffn_read);
     r.read(w.ffn_read, true);
     const int64_t pairs = (int64_t) at.rows * c.spec.used;
-    r.product(w.ffn.router, b.mixed, b.route, at.rows);
+    r.product(w.ffn.router, r.mixed(w.ffn.router), b.route, at.rows);
     r.main().launch<&pk::route>(b.route, b.ids, b.share, at.rows, c.spec.experts);
     r.main().launch<&pk::copy_i32>(io.ids, b.ids, pairs);
     r.main().signal(kRouted);
@@ -302,17 +316,13 @@ Program batch_program(const Card& c, const ReadBuffers& b, int layer, const std:
     const ChunkAt all{batch.pairs, 0, 0, 0};
     const Reading r{c, b, all, p};
     const Spec& s = c.spec;
-    const bk::cpu::NativeFmt& f = s.expert_fmt[(size_t) layer];
-    bk::exl3n::ExpertParts parts;
-    std::copy_n(f.x3_suh, 3, parts.suh), std::copy_n(f.x3_svh, 3, parts.svh), std::copy_n(f.x3_tr, 3, parts.tr);
     r.main().launch<&pk::gather_rows16>(b.mixed, b.row_of + batch.first_pair, b.inputs, batch.pairs, s.width);
     for (size_t i = batch.first; i < batch.last; ++i) {
         const ExpertRows& e = list[i];
         const int64_t from = e.first - batch.first_pair;
         float* const ups = b.ups + from * 2 * s.ff;
         uint16_t* const hidden = b.hidden + from * s.ff;
-        r.main().launch<&bk::exl3n::dequant_expert>(f.gu_type, parts, reinterpret_cast<const void*>(blobs[i - batch.first]), s.width, s.ff, b.expert_up,
-                                                   b.expert_down);
+        r.expert(s.expert_fmt[(size_t) layer], reinterpret_cast<const uint8_t*>(blobs[i - batch.first]));
         r.product(b.expert_up, b.inputs + from * s.width, ups, e.count, 2 * s.ff, s.width);
         r.main().launch<&pk::swiglu_interleaved>(ups, hidden, e.count);
         r.product(b.expert_down, hidden, b.pairs + (int64_t) e.first * s.width, e.count, s.width, s.ff);
@@ -378,15 +388,15 @@ Program draft_rows_program(const Card& c, const ReadBuffers& b, const ChunkAt& a
         float *const streams = r.streams() + i * H, *const embedded = b.update;
         r.main().launch<&bk::iq_embed_rows>(e.type, e.rows, e.row_bytes, b.tokens + at.row + i + 1, n, s.width, embedded, kHere, e.first, e.n_first);
         r.main().launch<&pk::rms_rows>(embedded, w.embedding_norm, n, E, E, kEps);
-        r.main().launch<&pk::to_f16>(embedded, o.half, n * E);
+        r.narrow(w.from_embedding, embedded, o.half, n * E);
         r.product(w.from_embedding, o.half, o.side, n);
         r.main().launch<&pk::rms_rows>(streams, w.streams_norm, n, H, H, kEps);
-        r.main().launch<&pk::to_f16>(streams, o.norms, n * H);
+        r.narrow(w.from_streams, streams, o.norms, n * H);
         r.product(w.from_streams, o.norms, o.across, (int64_t) n * kStreams);
         r.main().launch<&bk::add_streams_broadcast>(o.across, o.side, streams, E, kStreams, n);
         r.read(w.layer.mixer_read, streams, n, false, o.norms, o.low, o.low16, o.gates);
-        r.product(w.layer.attn.k, b.mixed, o.k, n);
-        r.product(w.layer.attn.v, b.mixed, o.v, n);
+        r.product(w.layer.attn.k, r.mixed(w.layer.attn.k), o.k, n);
+        r.product(w.layer.attn.v, r.mixed(w.layer.attn.v), o.v, n);
         r.main().launch<&pk::rms_rows>(o.k, w.layer.attn.k_norm, (int64_t) n * kKvHeads, kHeadDim, kHeadDim, kEps);
         r.main().launch<&pk::rope>(o.k, n, kKvHeads, kHeadDim, s.kv_cols(), at.pos + i, c.rope);
         r.keys_in(o.k, o.v, n, at.pos + i, c.state.draft_kv);

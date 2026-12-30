@@ -16,8 +16,8 @@
 
 namespace basalt::qwen4exp {
 
-/// Why windows do not run these weights, or nothing.
-std::string window_refusal(const Spec& s, const Weights& w);
+/// Why windows do not run this model's experts, or nothing: every other matrix that weights.hpp places has a product.
+std::string window_refusal(const Spec& s);
 
 /// A window of `rows` rows whose inputs are in the exchange: the logits of each in s.logits.
 next::Program window_program(const Card& c, const Scratch& s, int rows);

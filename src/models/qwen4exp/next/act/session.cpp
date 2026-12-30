@@ -81,9 +81,7 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
     const next::PoolStart pool = start.pool;
     experts_ = std::make_unique<Experts>(card_, s_, set_, tables_, io_, model_->file().range("experts"), std::move(start), model_->weights());
     if (set_.read_ahead) open_ahead();
-    if (const std::string why = read_refusal(s_, model_->weights()); why.empty()) reader_ = std::make_unique<Reader>(card_, *experts_, ngrams_, *model_);
-    else if (set_.pictures) throw Failure("pictures are read in chunks, which this pack does not take: " + why, true);
-    else basalt::log::warn(kTag, "prompts are read in windows: %s", why.c_str());
+    reader_ = std::make_unique<Reader>(card_, *experts_, ngrams_, *model_);
     fit(0, true);
     card_.finish_all();
     experts_->open_tier(caches_.share_with(experts_->tiers(), beside_tier(set_, experts_->ram_copy())));
@@ -91,7 +89,7 @@ Session::Session(std::unique_ptr<Model> model, next::ExpertStart start)
                                       pool.workers > 0 ? 0 : experts_->workers());
     // the more of the experts the CPU reads from RAM, the more a row costs
     facts_.drafts.caution = core::draft_cum_scale((float) ((double) experts_->tiers().ram_bytes() / (double) (s_.layers.size() * (size_t) s_.experts) / 1e6));
-    if (reader_) least_tier_ = least_tier(s_, set_);
+    least_tier_ = least_tier(s_, set_);
     ngrams_.stay_awake();
 }
 
@@ -275,7 +273,7 @@ void Session::read(const int32_t* tokens, int64_t n, int64_t pos, int64_t total,
     if (pos + n > set_.context) throw Failure("qwen4exp: the prompt runs past the context", true);
     fit(pos + std::max(n, total), true);
     draws_.clear();
-    const bool seen = !next::overlays_in(pictures, pos, n, (int) s_.width).empty(), chunks = reader_ && reader_->sizes(n).rows > 0;
+    const bool seen = !next::overlays_in(pictures, pos, n, (int) s_.width).empty(), chunks = reader_->sizes(n).rows > 0;
     if (seen && !chunks) throw Failure("the card has too few expert slots to read a picture in", true);
     if (chunks && (seen || n > set_.short_read)) return read_layers(tokens, n, pos, total, pictures, stops, watch);
     for (const next::ReadGroup& g : next::plan_read(pos, n, stops.at, set_.rows, 1)) {
