@@ -468,12 +468,9 @@ class BatchedRequest:
         self.reading = None
         if e.gen != self.born or not e.alive() or e._ctl_erred:     # nothing comes any more, or it ended on the engine's ERR
             return
-        if owed == "solo":
-            e._send("STOP")
-            e._drain_control("DONE", born=self.born)
-        else:
-            line = e._drain_control("BADM", born=self.born)
-            if line and line.startswith("BADM ") and line.split()[2:3] in (["1"], ["2"]):
-                self.reading = "slot"
-                return
+        e._send("STOP")
+        line = e._drain_control(*(["DONE"] if owed == "solo" else ["BADM", "BWAIT"]), born=self.born)
+        if line and line.startswith("BADM ") and line.split()[2:3] in (["1"], ["2"]):
+            self.reading = "slot"           # it was read to its end before the STOP
+            return
         self._carry(True)                   # a request that ran in earlier runs too

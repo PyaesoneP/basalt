@@ -838,15 +838,13 @@ class ProcessEngine:
             raise request_err(line[4:].strip())
         return False
 
-    def _drain_control(self, until: str, timeout: float = 300.0, born: int | None = None):
-        """Read control lines up to `until` (DONE or BADM) so the next request sees no leftovers; None if the engine
-        ended or `born` (the starting engine generation) is gone."""
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            if born is not None and (self.gen != born or not self.alive()):
-                return None
+    def _drain_control(self, *until: str, born: int):
+        """Read control lines up to one that starts with one of `until`, or ERR, so the next request sees no leftovers; None
+        if the engine ended or `born` (the starting engine generation) is gone. However long it takes: the next request
+        would take a late answer for its own, and an engine that hangs ends itself."""
+        while self.gen == born and self.alive():
             try:
-                line = self.lines.get(timeout=max(0.1, min(1.0, end - time.monotonic())))
+                line = self.lines.get(timeout=1.0)
             except queue.Empty:
                 continue
             if line is None:

@@ -1520,6 +1520,75 @@ class RestartRaces(unittest.TestCase):
         self.assertNotIn("reply=", sampling_keys({}))
 
 
+class LeavingAndWaiting(unittest.TestCase):
+    """A request that is closed while the engine owes it an answer, and one that waits for a slot."""
+
+    def engine(self, busy):
+        import queue
+        from serve.engine.process import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl, e.slot_cv, e.admission = threading.Lock(), threading.Condition(), AdmissionQueue()
+        e.lines, e.slot_q = queue.Queue(), [queue.Queue()]
+        e.batch, e.max_context, e.info, e.gen = 1, 4096, {"slot0_solo": 1}, 1
+        e.slot_busy, e.slot_held, e.slot_epoch, e.slot_used = [busy], [0], [0], [0.0]
+        e.slot_order, e.slot_owner, e.slot_thread, e.slot_live = [0], {}, [None], [None]
+        e.slot_ends = e.waiting = e.ctl_epoch = 0
+        e.wait_lens, e._yielded, e.sent = [], None, []
+        e._send, e.alive, e.eos_ids = e.sent.append, lambda: True, lambda: set()
+        e._meet = lambda handle, born: [0]
+        return e
+
+    def request(self, e):
+        return batched(e, list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, threading.Event(), None, None, None)
+
+    def close_while_admitted(self, *answer):
+        """Closes a request whose prompt is being read; `answer`: what the engine then says."""
+        e = self.engine(busy=False)
+        e._send = lambda line: (e.sent.append(line), e.slot_q[0].put("BDONE 0 1 cancel 1.0") if line == "BSTOP 0" else None)
+        e.lines.put("PP 10 60 1 1")
+        r = self.request(e)
+        self.assertIsNone(next(r))          # its chunk's heartbeat, inside the admission
+        self.assertTrue(e.sent[-1].startswith("BGEN 0 "), e.sent)
+        for line in answer:
+            e.lines.put(line)
+        closing = threading.Thread(target=r.close, daemon=True)
+        closing.start()
+        closing.join(5)
+        self.assertFalse(closing.is_alive(), "the close waits for an answer that has come")
+        self.assertTrue(e.lines.empty(), "an answer is left for the next request")
+        self.assertFalse(e.ctl.locked())
+        return e
+
+    def test_a_closed_admission_stops_the_read(self):
+        e = self.close_while_admitted("DONE 0 60 5.0 0.0 cancel 0 0 0", "BADM 0 0")
+        self.assertEqual(e.sent[1:], ["STOP"])
+        self.assertEqual(e.slot_busy, [False])
+
+    def test_a_closed_admission_without_room_is_over(self):
+        e = self.close_while_admitted("BWAIT 0")
+        self.assertEqual(e.slot_busy, [False])
+
+    def test_a_closed_admission_that_goes_on_is_stopped_in_its_slot(self):
+        e = self.close_while_admitted("DONE 0 60 5.0 0.0 length 0 0 0", "BADM 0 2")
+        self.assertEqual(e.sent[1:], ["STOP", "BSTOP 0"])
+        self.assertEqual(e.slot_busy, [False])
+
+    def test_a_closed_admission_takes_its_answer_however_late(self):
+        import itertools
+        e = self.engine(busy=False)
+        e.lines.put("PP 10 60 1 1")
+        r = self.request(e)
+        next(r)
+        said = threading.Timer(0.3, e.lines.put, ["BADM 0 0"])
+        said.start()
+        with mock.patch("serve.engine.process.time.monotonic", side_effect=itertools.count(0, 400).__next__):
+            r.close()
+        said.join()
+        self.assertEqual(e.sent[1:], ["STOP"])
+        self.assertTrue(e.lines.empty(), "an answer is left for the next request")
+
+
 class ConcurrencyLifecycleResources(unittest.TestCase):
     """Regression coverage for batch admission locking, ProcessEngine FD/EOF handling, _vram_command, and slot room."""
 
