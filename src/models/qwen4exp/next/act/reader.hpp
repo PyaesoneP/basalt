@@ -60,6 +60,7 @@ private:
     next::Region mapped_;
     ReadExchange io_;
     next::ExpertStream stream_;
+    int64_t ring_holds_ = 0;            // the entries in a row it has room for
     next::WaitingRows waiting_;
     NgramSlices slices_;
     std::vector<int64_t> entry_of_;     // [layer][expert] its entry in the stream, or -1

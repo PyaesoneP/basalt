@@ -317,7 +317,7 @@ public:
             for (const ExpertRows& e : list) blobs.push_back(m_.blobs.at() + m_.blob_at[(size_t) (e.expert % kBlobs)]);
             write_list(list, blobs, read_io_.first_pair, read_io_.blob_at);
             card_.run(order_program(s_, read_, read_io_, rows, (int) list.size()));
-            for (const ExpertBatch& batch : expert_batches(list, read_.batch_pairs, kExpertsTogether))
+            for (const ExpertBatch& batch : expert_batches(list, std::vector<int64_t>(list.size(), -1), read_.batch_pairs, kExpertsTogether, 1))
                 card_.run(batch_program(c, read_, l, rows, list, batch, blobs));
             card_.run(update_program(c, read_, at, l, norms_next(m_.plan.at, l)));
             card_.finish_all();

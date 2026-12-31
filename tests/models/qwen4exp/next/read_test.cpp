@@ -75,7 +75,14 @@ void sorting() {
         }
         const int most = rows + (int) (rng() % 500);
         size_t next = 0;
-        for (const ExpertBatch& b : expert_batches(list, most, 16)) {
+        std::vector<int64_t> entry;   // some experts are in a slot, others of the ring's no row asked for
+        int64_t fed = 100;
+        for (size_t i = 0; i < list.size(); ++i) fed += 1 + (int64_t) (rng() % 9), entry.push_back(rng() % 4 == 0 ? -1 : fed);
+        for (const ExpertBatch& b : expert_batches(list, entry, most, 16, 24)) {
+            int64_t from = 0, upto = 0;
+            for (size_t i = b.first; i < b.last; ++i)
+                if (entry[i] >= 0) from = upto > 0 ? from : entry[i], upto = entry[i] + 1;
+            check(b.from == from && b.upto == upto && upto - from <= 24, "a batch's entries fit in the ring");
             int pairs = 0;
             for (size_t i = b.first; i < b.last; ++i) pairs += list[i].count;
             check(b.first == next && b.last > b.first && b.last - b.first <= 16 && b.pairs == pairs && pairs <= most && b.first_pair == list[b.first].first,

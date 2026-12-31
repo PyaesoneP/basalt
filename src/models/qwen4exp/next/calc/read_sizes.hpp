@@ -13,6 +13,8 @@ struct ReadSizes {
     uint64_t ring = 0;           ///< bytes for the experts on their way through the card
     uint64_t buffers = 0;        ///< and for a chunk's buffers
     uint64_t bytes() const { return ring + buffers; }
+    /// The entries in a row that the ring always holds: one's room is lost where it turns.
+    int64_t holds(uint64_t most_bytes) const { return (int64_t) (ring / most_bytes) - 1; }
 };
 
 /// A chunk's rows at most.

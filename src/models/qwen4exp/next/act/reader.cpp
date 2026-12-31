@@ -68,6 +68,7 @@ void Reader::read(const Card& c, const Job& job, const next::Stops& stops, const
         experts_.begin_window();
         next::Cursor lent{experts_.tiers().lend_bytes(sizes.bytes())};
         stream_.open(lent.at, sizes.ring);
+        ring_holds_ = sizes.holds(s_.max_blob);
         lent.at += sizes.ring;
         b_ = lay_read(s_, model_.settings(), sizes.rows, sizes.group, sizes.chunks > 1, lent);
         bk::row_blas_work(blas_, b_.blas.work, b_.blas.work_bytes);
@@ -216,19 +217,19 @@ void Reader::run_experts(const Pass& g, int layer, const ChunkAt& at, bool last)
     const next::VramTier& tier = experts_.tiers().tier();
     const int32_t* const slots = experts_.slots_of(layer);
     std::vector<uint64_t> blobs;
-    std::vector<int64_t> upto;   // [list] the entries that have to be in the ring for it
+    std::vector<int64_t> entries;   // [list]
     for (const ExpertRows& e : list) {
         const int64_t entry = entry_of_[(size_t) layer * (size_t) s_.experts + (size_t) e.expert];
         blobs.push_back(entry >= 0 ? stream_.address(entry) : (uint64_t) experts_.tiers().base() + tier.at[(size_t) slots[e.expert]]);
-        upto.push_back(entry + 1);
+        entries.push_back(entry);
     }
     write_list(list, blobs, io_.first_pair, io_.blob_at);
     card_.run(order_program(s_, b_, io_, at.rows, (int) list.size()));
-    for (const ExpertBatch& batch : expert_batches(list, b_.batch_pairs, kExpertsTogether)) {
-        const int64_t need = *std::max_element(upto.begin() + (ptrdiff_t) batch.first, upto.begin() + (ptrdiff_t) batch.last);
-        stream_.take(need);
+    for (const ExpertBatch& batch : expert_batches(list, entries, b_.batch_pairs, kExpertsTogether, ring_holds_)) {
+        if (in_order && batch.from > 0) stream_.release(batch.from);   // (what no row asked for makes room for what it waits for)
+        stream_.take(batch.upto);
         card_.run(batch_program(g.c, b_, layer, at.rows, list, batch, blobs));
-        if (in_order && need > 0) stream_.release(need);
+        if (in_order && batch.upto > 0) stream_.release(batch.upto);
     }
     if (last) stream_.release(end);   // (and those no row asked for)
 }

@@ -34,11 +34,15 @@ void write_list(const std::vector<ExpertRows>& list, const std::vector<uint64_t>
     first_pair[list.size()] = list.back().first + list.back().count;
 }
 
-std::vector<ExpertBatch> expert_batches(const std::vector<ExpertRows>& list, int pairs, int experts) {
+std::vector<ExpertBatch> expert_batches(const std::vector<ExpertRows>& list, const std::vector<int64_t>& entry, int pairs, int experts, int64_t span) {
     std::vector<ExpertBatch> out;
     for (size_t i = 0; i < list.size(); ++i) {
-        if (out.empty() || out.back().pairs + list[i].count > pairs || (int) (i - out.back().first) == experts) out.push_back({i, i, list[i].first, 0});
-        out.back().last = i + 1, out.back().pairs += list[i].count;
+        const auto far = [&](const ExpertBatch& b) { return entry[i] >= 0 && b.upto > 0 && entry[i] + 1 - b.from > span; };
+        if (out.empty() || out.back().pairs + list[i].count > pairs || (int) (i - out.back().first) == experts || far(out.back()))
+            out.push_back({i, i, list[i].first, 0});
+        ExpertBatch& b = out.back();
+        b.last = i + 1, b.pairs += list[i].count;
+        if (entry[i] >= 0) b.from = b.upto > 0 ? b.from : entry[i], b.upto = entry[i] + 1;
     }
     return out;
 }
