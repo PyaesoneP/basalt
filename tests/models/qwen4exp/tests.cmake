@@ -350,6 +350,8 @@ basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp16_parity COMMAND qsa_dec_fused_parity 20 0 0 0 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp16_split_parity COMMAND qsa_dec_fused_parity 20 1 0 0 1)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_direct_parity COMMAND qsa_dec_fused_parity 20 0 0 0 2)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_direct_split_parity COMMAND qsa_dec_fused_parity 20 1 0 0 2)
 basalt_test(qsa_seg_parity gpu
             SOURCES tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
