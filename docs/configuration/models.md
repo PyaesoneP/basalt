@@ -6,13 +6,12 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 ```json
 {
   "version": 2,
-  "engine": { "conversation-cache-disk-mib": 32768, "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
-    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "0", "kv": "int8", "max-context": 262144, "parallel": 4,
-      "vision": "dynamic" },
-    { "alias": "A3B", "model": "Qwen4-35B-A3B-FP8.basalt", "gpu": "0", "max-context": 262144 }
+    { "alias": "Flash-Next", "model": "models/flash-next.basalt", "kv": "int8", "max-context": 262144, "kv-resident": 1 },
+    { "alias": "Mistral", "model": "models/mistral5-nano.basalt", "kv-resident": 1, "max-context": 1048576, "spec": 4 }
   ],
-  "server": { "host": "127.0.0.1", "port": 8080 }
+  "engine": { "ram-reserve-mib": 1024 },
+  "server": { "port": 8080 }
 }
 ```
 
@@ -20,10 +19,10 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `lazy`, `open`, `debug`, `request-lines`.
-- An entry may name its own engine binary, `engine-bin` (relative to the file); its flags are then checked against that binary's.
-  Without it, every model runs on `basalt serve`'s own binary.
-- An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `kv-pool`, `idle-sleep`,
-  `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
+- An entry may name its own engine, `engine-bin` (relative to the file). Its options are then checked against that program's.
+  Without it, a model runs on the program that was started with `serve`.
+- An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `idle-sleep`, `idle-unload`,
+  `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
@@ -34,7 +33,7 @@ Each entry is checked before anything loads, by the engine's own rules:
 
 | | Model entry or command line | Top-level `engine` |
 |---|---|---|
-| Flag the model's engine does not have | stops the start | left out for that model; a start line says so |
+| Option the model's engine does not have | stops the start | left out for that model; a start line says so |
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 
@@ -62,11 +61,11 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 | Conversations on disk | kept in each model's folder |
 | Conversations in RAM and slots | written to disk at exit when `conversation-cache-disk-mib` is on; otherwise lost |
 | Sleeping engine | wakes on the next request for it |
-| `POST /v1/vram` | the machine's; applies to each model that can resize its tier |
+| `POST /v1/vram` | the machine's; it applies to the model loaded next too |
 | Metrics | per model (`GET /metrics?model=NAME`) |
 
 `POST /v1/load` with `{"model": NAME}` swaps ahead of a request. `/health` and `/metrics` show the swap's progress. The console prints
-`[server] swap: Flash-Next -> A3B, 2 waiting`.
+`[server] swap: Flash-Next -> Mistral, 2 waiting`.
 
 ## Parking models in RAM
 

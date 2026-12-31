@@ -212,7 +212,7 @@ void usage() {
                  "                       RAM allows); adaptive swaps exchange them, so none is read from the file again.\n"
                  "  --resident-experts   (the default with an expert profile) the low-RAM resident mode: --mmap-experts --resident-cpu-experts\n"
                  "                       with the copy page-locked when possible, the RAM floor left free (see\n"
-                 "                       docs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\n"
+                 "                       docs/running.md, Memory), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\n"
                  "                       The copy leaves --ram-reserve-mib free beside what the engine takes after it,\n"
                  "                       and the OS file cache's floor while some experts stay in the file.\n"
                  "  --direct-cache-gib N  keep N GiB of RAM as an LRU cache of the experts read from the SSD, read unbuffered (no OS file\n"

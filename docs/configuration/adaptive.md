@@ -1,28 +1,24 @@
-# Adaptive expert tier
+# Swaps while decoding
 
-The GPU holds part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
-used experts into VRAM. The defaults are the fastest the project measured.
+The Qwen4 family. VRAM holds some of the experts, and which ones matter changes with the conversation. After every window a round
+exchanges a few: the experts used most lately that have no slot come in, and those used least go out.
 
-## How a round works
-
-Routing counts rank the experts not in VRAM. A round swaps the most-routed ones in for the least-routed resident ones. A server round
-takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. Every layer ranks
-together. Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
-drafts' outcomes, never the clock, so greedy output is the same run to run for the same session history (the same requests in the same order). A
-different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in `parallel`
-slots still depend on when each arrives.
-
-## Settings
-
-| Setting | Default | Trade-off |
+| Setting | Default | Meaning |
 | --- | --- | --- |
-| `adapt-every` | 1 on a server | Fewer, later rounds cost less link, but a topic change or a fresh engine waits N windows. |
-| `adapt-swaps` | 96 | Bigger rounds catch up faster and move more bytes (about 2.6 MiB per NVFP4 expert each way). The RAM copy keeps four times N free places for the evicted experts; when the RAM has no room beside the experts, the copy gives back the coldest ones to keep them and warns when it cannot. |
-| `adapt-decay` | 0.85 | Lower follows topic changes sooner. Higher keeps a long-run placement. |
-| `expert-profile-save` | off | Saves the placement; a continuing workload starts on it, a different one starts wrong. |
+| `adapt-swaps` | 8 | The most experts a round exchanges. When far more would be worth it, as after a change of subject, the next round may do four times as many. |
+| `adapt-every` | 1 | Windows between two rounds. |
+| `adapt-decay` | 0.85 | What a round leaves of the counts. Lower forgets sooner. |
 
-`hit=` in the `done` line counts only the VRAM lookups, so a higher `hit` is not always faster. Compare `tg`.
+- **Cost:** a swap copies an expert to the card, and the one that leaves goes back to the RAM copy. The copies run beside the windows.
+- **When it helps:** most where the RAM copy holds nearly every expert, as with Qwen4 A3B. An expert that has to come from the SSD
+  first is not worth a swap for one use.
+- **When to turn it off:** `"adapt-swaps": 0` keeps the start's placement, and so does the same text for the same request. The RAM
+  copy still follows the conversation between requests where the application cache is on.
+- **Repeatability:** rounds go by windows, not by the clock. The same requests in the same order give the same placement. A
+  different history gives another one, and an expert's last bits depend on where it is computed
+  ([what changes a reply](../precision/index.md#what-changes-a-reply)).
 
-## Cadence
+`expert-profile-save` writes what a run learned, and the next start places from it.
 
-A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link. [basalt-probe](../probe.md) tries these values on your machine, small rounds included.
+The `hit=` of a request's log line is the share of expert lookups that VRAM served. More is not always faster, since a round
+costs copies: compare the `tok/s`.
