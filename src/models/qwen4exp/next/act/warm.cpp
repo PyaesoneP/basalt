@@ -1,6 +1,7 @@
 // src/models/qwen4exp/next/act/warm.cpp - see warm.hpp.
 #include "models/qwen4exp/next/act/warm.hpp"
 
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "next/act/device.hpp"
 
@@ -11,6 +12,7 @@ namespace basalt::qwen4exp {
 namespace {
 constexpr int kAtOnce = 8;        // experts scored between two looks at `stop`
 constexpr size_t kPage = 4096, kLine = 64;
+static_assert(bk::kVerifyMaxT <= bk::cpu::kNibbleMostInputs, "a window's rows are scored in one call");
 }  // namespace
 
 Warm::Warm(bk::cpu::ExpertPool& pool, core::FileExpertSource& src, const Spec& spec, const Weights& weights, int most_rows)
