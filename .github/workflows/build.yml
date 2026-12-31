@@ -1,0 +1,82 @@
+name: build
+
+# The engines, compiled for sm_120 with warnings as errors, and the tests that need no card; the `gpu` tests run where there
+# is one. A change to nothing the compiler reads does not start it.
+on:
+  pull_request:
+    paths: &compiled
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!serve/**"
+      - "!tools/**"
+      - "!requirements*.txt"
+      - "!.github/**"
+      - ".github/workflows/build.yml"
+  push:
+    branches: [main]
+    paths: *compiled
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        models: [all, qwen4exp]   # and the one model that builds without the others
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: CUDA toolkit
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build cuda-nvcc-13-4 cuda-cudart-dev-13-4 libcublas-dev-13-4
+          echo /usr/local/cuda-13.4/bin >> "$GITHUB_PATH"
+
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+        with:
+          key: ${{ matrix.models }}
+          max-size: 2G
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DWERROR=ON
+          -DBASALT_MODELS=${{ matrix.models }}
+          -DBUILD_TESTING=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)" -- -k 0
+
+      - name: Every test is labelled cpu or gpu
+        run: |
+          ctest --test-dir build -N -LE 'cpu|gpu' | tee unlabelled.txt
+          grep -qx 'Total Tests: 0' unlabelled.txt
+
+      - name: CPU tests
+        run: ctest --test-dir build -L cpu -j "$(nproc)" --output-on-failure --timeout 300
