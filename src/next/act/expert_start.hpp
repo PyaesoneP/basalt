@@ -15,7 +15,7 @@ struct ExpertStart {
     uint64_t direct_cache = 0;   ///< --direct-cache-gib, in bytes
     PoolStart pool;
 };
-/// The ranking is what an earlier run saved, else the profile given, else the one at `shipped` (empty: none).
+/// The ranking is what an earlier run saved, else the profile given, else the file `shipped` where there is one.
 ExpertStart expert_start(const Options& o, const char* tag, int layers, int experts, const std::string& shipped = {});
 
 }  // namespace basalt::next

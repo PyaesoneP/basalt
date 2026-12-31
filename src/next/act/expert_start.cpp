@@ -30,8 +30,10 @@ ExpertStart expert_start(const Options& o, const char* tag, int layers, int expe
         log::warn(tag, "%s not used and not written over (%s): give this model its own --expert-profile-save", start.save_to.c_str(), err.c_str());
         start.save_to.clear(), start.ranking.clear();
     }
-    const std::string& given = o.expert_profile.empty() ? shipped : o.expert_profile;
-    if (!given.empty() && !read(given)) throw Failure(err);
+    const bool ships = !shipped.empty() && platform::file_size(shipped, bytes);
+    const std::string given = !o.expert_profile.empty() ? o.expert_profile : ships ? shipped : std::string();
+    if (given.empty()) log::info(tag, "no expert profile: nothing is ranked at the start");
+    else if (!read(given)) throw Failure(err);
     return start;
 }
 
