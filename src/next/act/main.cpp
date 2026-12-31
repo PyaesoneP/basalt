@@ -1,5 +1,6 @@
 // src/next/act/main.cpp - the program: the options read, the card chosen, the model started, then its requests or one prompt.
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
@@ -120,6 +121,8 @@ int run(const std::vector<std::string>& args) {
     if (const std::string why = refusal(o, model.entry.traits, ids); !why.empty()) throw Failure(why);
     if (!choose_card(o, model.entry.traits)) return 0;
     if (model.entry.open == nullptr) throw Failure("--model FILE.basalt is required");
+    if (!kernels::cpu::cpu_kernels_ok())
+        throw Failure("this CPU (" + kernels::cpu::cpu_name() + ") has no AVX2 with FMA and F16C, which the experts in RAM need");
 
     for (const Option* row : lossy_options(o, model.entry.traits.options))
         log::warn(kTag, "%s %s: the replies are no longer the model's own", row->name, row->lossy);
