@@ -34,7 +34,7 @@ void generate(Engine& engine, const Options& o, const std::vector<int32_t>& prom
     std::printf("\n");
     log::info("basalt generate", "prompt %zu tokens in %.2f s (%.1f tok/s); %lld tokens drawn, %.2f tok/s after the first",
               prompt.size(), read_s, (double) before / std::max(read_s, 1e-9), (long long) made,
-              (double) (made - 1) / std::max(since(t0) - first_s, 1e-9));
+              (double) std::max<int64_t>(made - 1, 0) / std::max(since(t0) - first_s, 1e-9));
     log::info("basalt generate", "%s", engine.work_line().c_str());
 }
 
