@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        models: [all, qwen4exp]   # and the one model that builds without the others
+        models: [all, qwen4exp, mistral5]   # together, and each without the other
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:

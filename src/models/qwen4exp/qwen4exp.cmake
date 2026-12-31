@@ -72,10 +72,6 @@ target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_q
 add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
 target_link_libraries(basalt-plan PRIVATE plan)
 
-add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
-
-target_link_libraries(basalt-device PRIVATE core)
-
 add_executable(basalt-load src/models/qwen4exp/plan/load_main.cpp)
 target_link_libraries(basalt-load PRIVATE core kernels)
 

@@ -20,8 +20,7 @@ The build commands are in the [README](../README.md#quick-start). The build fetc
 ## Options
 
 - `-DBASALT_MODELS=all`, or a list of `qwen4exp` (Flash-Next and Qwen4 A3B) and `mistral5`. Required. A model that is left out is not
-  compiled, and its packs are refused at the start. The build folder remembers the value. `mistral5` alone does not configure: build it with
-  `"qwen4exp;mistral5"`.
+  compiled, and its packs are refused at the start. The build folder remembers the value.
 - `-DWERROR=ON` makes the project's warnings errors, as CI does.
 - `-DBUILD_TESTING=ON` builds the tests.
 
