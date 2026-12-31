@@ -1588,6 +1588,21 @@ class LeavingAndWaiting(unittest.TestCase):
         self.assertEqual(e.sent[1:], ["STOP"])
         self.assertTrue(e.lines.empty(), "an answer is left for the next request")
 
+    def test_a_request_waiting_for_a_slot_sends_heartbeats(self):
+        import itertools
+        e = self.engine(busy=True)
+        got = []
+        r = self.request(e)
+        with mock.patch("serve.engine.batched.time.monotonic", side_effect=itertools.count(0, 11).__next__):
+            waiting = threading.Thread(target=lambda: got.append(next(r)), daemon=True)
+            waiting.start()
+            waiting.join(5)
+        self.assertEqual(got, [None])
+        self.assertTrue(e.slot_cv.acquire(timeout=1), "a heartbeat holds the slots' lock")
+        e.slot_cv.release()
+        r.close()
+        self.assertEqual(len(e.admission), 0)
+
 
 class ConcurrencyLifecycleResources(unittest.TestCase):
     """Regression coverage for batch admission locking, ProcessEngine FD/EOF handling, _vram_command, and slot room."""

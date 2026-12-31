@@ -235,7 +235,7 @@ class BatchedRequest:
     def _choose(self):
         """A slot: the one holding this prompt's start, else the longest unused. It never waits for one with the control lines
         in hand: a read that gave way waits in its slot for them, and only its end frees that slot."""
-        e = self.e
+        e, beat = self.e, time.monotonic()
         while self.slot is None:
             with e.slot_cv:
                 stale = any(not e.slot_busy[b] and e.slot_held[b] > 0 and (b >= len(self.epoch) or self.epoch[b] != e.slot_epoch[b])
@@ -244,9 +244,12 @@ class BatchedRequest:
                     if self.holding:
                         self._give_lines()
                         e.slot_cv.notify_all()
-                    e.slot_cv.wait(timeout=10.0)
+                    e.slot_cv.wait(timeout=1.0)
                     if self.cancel.is_set():
                         return None
+            if time.monotonic() - beat >= 10.0:
+                beat = time.monotonic()
+                yield None
             if stale:                       # what it covers of the prompt is asked again
                 if not self.holding and not (yield from self._take_lines()):
                     return None
