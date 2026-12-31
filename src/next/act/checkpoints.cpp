@@ -7,13 +7,15 @@
 
 namespace basalt::next {
 
-Checkpoints::Checkpoints(size_t bytes, int64_t most) : bytes_(bytes), most_(most) {
+Checkpoints::Checkpoints(size_t bytes, int64_t most, int64_t most_blocks) : bytes_(bytes), most_(most), most_blocks_(most_blocks) {
     std::vector<uint8_t*> blocks;
     for (int64_t i = 0; most > 0 && i <= most; ++i) blocks.push_back(take());
     free_ = std::move(blocks);
 }
 
 uint8_t* Checkpoints::take() {
+    if (free_.empty() && (int64_t) blocks_.size() >= most_blocks_ && !kept_.empty())
+        drop((size_t) checkpoint_to_drop(used(), (int64_t) kept_.size()));
     if (free_.empty()) {   // a read that passes several stops saves them all before it keeps the first
         blocks_.push_back(Region::on_host(bytes_, Host::Pinned, "cannot page-lock a conversation checkpoint"));
         return blocks_.back().as();
@@ -24,10 +26,14 @@ uint8_t* Checkpoints::take() {
 }
 
 void Checkpoints::keep(Text held, uint8_t* block) {
-    std::vector<uint64_t> used;
-    for (const Kept& k : kept_) used.push_back(k.used);
-    if (const int leaves = checkpoint_to_drop(used, most_); leaves >= 0) drop((size_t) leaves);
+    if (const int leaves = checkpoint_to_drop(used(), most_); leaves >= 0) drop((size_t) leaves);
     kept_.push_back({std::move(held), block, ++clock_});
+}
+
+std::vector<uint64_t> Checkpoints::used() const {
+    std::vector<uint64_t> out;
+    for (const Kept& k : kept_) out.push_back(k.used);
+    return out;
 }
 
 void Checkpoints::give_back(uint8_t* block) { free_.push_back(block); }

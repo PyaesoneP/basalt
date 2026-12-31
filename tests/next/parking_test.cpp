@@ -96,7 +96,7 @@ Text talk(int64_t n, int32_t seed) {
 /// One conversation gives way to another and comes back, all of it and at its checkpoint.
 void there_and_back(const ParkingRules& rules, const std::string& pack, bool again) {
     Card card(20000);
-    Checkpoints checkpoints(kState, 4);
+    Checkpoints checkpoints(kState, 4, 5);
     const Text a = talk(12001, 3), b = talk(9000, 11);
     std::vector<uint8_t> whole, early;
     {
@@ -132,7 +132,7 @@ void in_ram() {
     ParkingRules rules;
     rules.ram = 256 * kMiB, rules.most = 2;
     Card card(20000);
-    Checkpoints checkpoints(kState, 4);
+    Checkpoints checkpoints(kState, 4, 5);
     Parking parking(card, rules, "");
     const Text a = talk(3001, 3), b = talk(500, 11);
     uint8_t* const block = checkpoints.take();
@@ -158,12 +158,25 @@ void in_ram() {
     CHECK(parking.find(a).tokens == 0);
 }
 
+/// A read that saves several states at once gets no more blocks than there is RAM for: the ones kept give way, the root last.
+void in_a_small_pool() {
+    Checkpoints checkpoints(kState, 4, 5);
+    std::vector<uint8_t*> blocks, more;
+    for (int i = 0; i < 4; ++i) blocks.push_back(checkpoints.take()), checkpoints.keep(talk(100 * (i + 1), 3), blocks.back());
+    CHECK(checkpoints.size() == 4);
+    for (int i = 0; i < 3; ++i) more.push_back(checkpoints.take());
+    CHECK(checkpoints.size() == 2 && checkpoints.held()[0]->ids.size() == 100 && checkpoints.held()[1]->ids.size() == 400);
+    CHECK(more[1] == blocks[1] && more[2] == blocks[2]);
+    for (int i = 0; i < 3; ++i) checkpoints.keep(talk(100 * (i + 5), 3), more[(size_t) i]);
+    CHECK(checkpoints.size() == 4 && checkpoints.held()[0]->ids.size() == 100);
+}
+
 /// Two conversations take turns on the card: each comes back as it was, its copy taking only what is new.
 void in_turns() {
     ParkingRules rules;
     rules.ram = 256 * kMiB, rules.most = 2;
     Card card(20000);
-    Checkpoints checkpoints(kState, 4);
+    Checkpoints checkpoints(kState, 4, 5);
     Parking parking(card, rules, "");
     const Text all[2] = {talk(6000, 3), talk(6000, 11)};
     const auto start = [](const Text& t, int64_t n) { return Text{{t.ids.begin(), t.ids.begin() + n}, {}}; };
@@ -199,7 +212,7 @@ void in_turns() {
 }  // namespace
 
 int main() {
-    in_ram(), in_turns();
+    in_ram(), in_a_small_pool(), in_turns();
     const std::filesystem::path folder = std::filesystem::temp_directory_path() / ("parking_test_" + std::to_string((uintptr_t) &failures));
     std::filesystem::create_directories(folder);
     const std::string pack = (folder / "pack").string();

@@ -15,10 +15,12 @@ namespace basalt::next {
 
 class Checkpoints {
 public:
-    /// Room for `most` states of `bytes`, and for one more while it is saved.
-    Checkpoints(size_t bytes, int64_t most);
+    /// Room for `most` states of `bytes`, and for one more while it is saved. `most_blocks`: what there is RAM for in all.
+    Checkpoints(size_t bytes, int64_t most, int64_t most_blocks);
 
-    /// A block for a state that is about to be saved; keep() or give_back() ends it.
+    int64_t most() const { return most_; }
+    /// A block for a state that is about to be saved; keep() or give_back() ends it. One kept leaves for it where the RAM is
+    /// used up.
     uint8_t* take();
     /// The state in `block` is the conversation `held`; one kept over the most leaves.
     void keep(Text held, uint8_t* block);
@@ -41,9 +43,10 @@ private:
         uint64_t used = 0;
     };
     void drop(size_t index);
+    std::vector<uint64_t> used() const;
 
     size_t bytes_;
-    int64_t most_;
+    int64_t most_, most_blocks_;
     std::vector<Region> blocks_;
     std::vector<uint8_t*> free_;
     std::vector<Kept> kept_;

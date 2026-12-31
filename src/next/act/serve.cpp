@@ -73,7 +73,9 @@ int64_t checkpoints_kept(const Options& o, size_t bytes) {
 class Server {
 public:
     Server(Engine& engine, const Options& o, const TokenIds& ids, Texts& texts)
-        : engine_(engine), f_(engine.facts()), o_(o), ids_(ids), texts_(texts), checkpoints_(f_.state_bytes, checkpoints_kept(o, f_.state_bytes)),
+        : engine_(engine), f_(engine.facts()), o_(o), ids_(ids), texts_(texts),
+          checkpoints_(f_.state_bytes, checkpoints_kept(o, f_.state_bytes),
+                       (int64_t) (((uint64_t) o.checkpoint_pool_mib << 20) / std::max<size_t>(f_.state_bytes, 1))),
           parking_(engine, parking_rules(o, platform::ram_reserve()), o.model), writer_(engine, o, ids),
           pipe_(texts, kHeldPrompts), jobs_(f_, o, ids, texts, pipe_), ram_(platform::ram_reserve(), [this] { parking_.shed(); }) {}
 
@@ -450,7 +452,7 @@ int64_t Server::read(const Job& j, Report& r, Clock::time_point t0) {
     if (o_.prompt_cache > 0) {
         for (const int64_t s : stop_positions(turn_stops(j.prompt, from, j.ask.reply, ids_, o_.prompt_cache_root)))
             if (s > from && s <= last) stops.at.push_back(s);
-        stops.at = spaced_stops(stops.at, from, last, f_.keep_every, o_.prompt_cache - 1);
+        stops.at = spaced_stops(stops.at, from, last, f_.keep_every, checkpoints_.most() - 1);
         for (size_t i = 0; i < stops.at.size(); ++i) stops.to.push_back(checkpoints_.take());
     }
     const auto keep_reached = [&](int64_t upto) {
