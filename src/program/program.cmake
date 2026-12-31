@@ -60,6 +60,9 @@ add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
             src/program/tokenizer/pretok_cased.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
+# basalt-device: what the card is, and whether it works, without a model
+add_executable(basalt-device src/program/device_main.cpp)
+target_link_libraries(basalt-device PRIVATE core)
 add_executable(basalt-bench src/program/bench_main.cpp src/program/quality_suite.cpp)
 basalt_ship_to_bin(basalt-bench)
 # the image encoder sidecar, bin/basalt-vision (its own project, built with this one)

@@ -4,10 +4,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/exl3_native.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -38,16 +36,10 @@ bool Verifier::dm_init(std::string& err) {
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
-    // A layer's CUDA0 share runs the persistent kernels where dec_moe_formats_ok covers it, and the tail's own EXL3 or
-    // FP8 kernels otherwise (dec_moe_tail_formats_ok). The peer cards' persistent kernels cover dec_moe_formats_ok only,
-    // so with a peer card those other layers keep the tail off.
-    bool peered = peer_ != nullptr && peer_->valid();
-    for (PeerExperts* xpe : xpeers_) peered = peered || (xpe != nullptr && xpe->valid());
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) continue;
-        if (peered) why = "a peer card's kernels do not cover an expert format";
-        else if (!dec_moe_tail_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type))
+        if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) &&
+            !dec_moe_tail_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type))
             why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
@@ -61,20 +53,16 @@ bool Verifier::dm_init(std::string& err) {
     DecMoe* d = new DecMoe;
     dm_ = d;
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
-    d->rings = le_ - lb_;
+    d->rings = g.n_layers;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
-              cudaMalloc((void**) &d->res1, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->plan, sizeof(DmPlan)) == cudaSuccess &&
               cudaMalloc((void**) &d->ctr, 64) == cudaSuccess && cudaMemset(d->ctr, 0, 64) == cudaSuccess &&
-              cudaMemset(d->res1, 0xff, (size_t) LE * 4) == cudaSuccess &&
               mapped((size_t) d->rings * sizeof(DmRing), (void**) &d->h_ring, (void**) &d->m_ring) &&
               mapped((size_t) d->rings * d->x_stride * 4, (void**) &d->h_x, (void**) &d->m_x) &&
               mapped((size_t) d->rings * d->xq_stride, (void**) &d->h_xq, (void**) &d->m_xq) &&
-              mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
-              mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
-              cudaMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == cudaSuccess &&
+              mapped(64, (void**) &d->h_stop, (void**) &d->m_stop) &&
               cudaMalloc((void**) &d->vsync, (kDmCap + 2) * 4) == cudaSuccess &&
               cudaMemset(d->vsync, 0, (kDmCap + 2) * 4) == cudaSuccess &&
               cudaMalloc(&d->xq_pub, d->xq_stride) == cudaSuccess &&
@@ -87,7 +75,6 @@ bool Verifier::dm_init(std::string& err) {
         cudaGetLastError();
         d->landed_pin = nullptr;
     }
-    d->vram = -1;
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
         ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
              cudaMemcpy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -100,117 +87,34 @@ bool Verifier::dm_init(std::string& err) {
     if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
-    d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;
     d->shadow0.assign((size_t) LE, INT32_MIN);
-    d->shadow1.assign((size_t) LE, -1);
-    d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
+    d->pin_stride = (size_t) LE * 12;   // [res0 | ptab0] per slot
     if (cudaHostAlloc((void**) &d->pin, d->pin_stride * DecMoe::kPinSlots, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         d->pin = nullptr;
     }
-    // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16;
-    std::vector<int8_t> rq_h;
-    std::vector<float> rs_h;
-    std::vector<uint8_t> rq4_h;
-    std::vector<float> rs4_h;
-    const bool peer_on = peer_ != nullptr && peer_->valid();
-    const bool codes_ok = (cpu_warm || peer_on) &&
-                          router_codes(*wt_, g, peer_on ? &rq_h : nullptr, peer_on ? &rs_h : nullptr,
-                                       cpu_warm ? &rq4_h : nullptr, cpu_warm ? &rs4_h : nullptr);
-    const bool router_ok = peer_on && codes_ok;
-    if (peer_ != nullptr && peer_->valid()) {
-        const OnDevice on(peer_->device());
-        d->pdev = peer_->device();
-        std::vector<NativeExpertLayout> ls((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const auto& f = lay.fmt[(size_t) l];
-            ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-            d->pq2 |= f.gu_type == 42;
-        }
-        d->pblocks = dec_moe_peer_blocks(d->pq2);
-        ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
-             basalt::kernels::dec_moe_table_load(d->ps) &&
-             cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
-             cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
-             cudaMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-             cudaMemcpy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-             cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-             cudaMalloc((void**) &d->parr, 64) == cudaSuccess;
-        d->tag = true;
-        for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
-        if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
-        d->shadow1.assign((size_t) LE, INT32_MIN);
-        if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
-            basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
-        // further peers: a window, ring and doorbell each; cards that hold several peers split their blocks
-        std::vector<int> devs = {d->pdev};
-        for (PeerExperts* xpe : xpeers_)
-            if (xpe != nullptr && xpe->valid()) devs.push_back(xpe->device());
-        auto sharing = [&](int dev) { return (int) std::count(devs.begin(), devs.end(), dev); };
-        d->pblocks = std::max(1, d->pblocks / sharing(d->pdev));
-        for (PeerExperts* xpe : xpeers_) {
-            if (xpe == nullptr || !xpe->valid()) continue;
-            if ((int) d->xp.size() == kDmMaxX) {
-                basalt::log::warn("basalt verify", "the device plan serves %d further peers; the others' experts run on the CPU",
-                                  kDmMaxX);
-                break;
-            }
-            d->xp.emplace_back();
-            DecMoe::XPeer& x = d->xp.back();
-            x.peer = xpe;
-            x.dev = xpe->device();
-            {   // CUDA0 reads its residency
-                const OnDevice on0(device_);
-                ok = cudaMalloc((void**) &x.res, (size_t) LE * 4) == cudaSuccess &&
-                     cudaMemset(x.res, 0xff, (size_t) LE * 4) == cudaSuccess &&
-                     mapped((size_t) d->rings * sizeof(DmRing), (void**) &x.h_ring, (void**) &x.m_ring) &&
-                     mapped(256, (void**) &x.h_w, (void**) &x.m_w);
-            }
-            {
-                const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
-                ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
-                     basalt::kernels::dec_moe_table_load(x.ps) &&
-                     cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
-                     cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
-                     cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-                     cudaMemcpy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
-                     cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-                     cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-                     cudaMalloc((void**) &x.parr, 64) == cudaSuccess;
-                if (ok && router_ok && d->rq != nullptr) (void) warm_router(rq_h, rs_h, &x.rq, &x.rs);
-            }
-            x.shadow.assign((size_t) LE, INT32_MIN);
-            if (!ok) { err = "verify: device-planned MoE buffers of a further peer"; return false; }
-        }
+    if (warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16) {   // its predictor: every layer's router, quantized once
+        std::vector<uint8_t> router;
+        std::vector<float> scale;
+        if (router_codes(*wt_, g, router, scale))
+            d->warm = make_cpu_warm(lay, g, (int) K, warm_src_, std::move(router), std::move(scale));
     }
-    if (d->pdev >= 0) {
-        hs_init();
-        gs_init();
-    }
-    if (cpu_warm && codes_ok) {
-        d->warm = make_cpu_warm(lay, g, (int) K, warm_src_, std::move(rq4_h), std::move(rs4_h));
-    }
-    // The staged share: on one card, a window's layer with enough CPU misses sends some of them to CUDA0, copied over
-    // PCIe from their RAM copies into staging while the pool reads the rest.  An expert without a mapped RAM copy is
-    // never staged; the addresses are read again before a window when the source's places moved (a swap).  The count
-    // staged for m misses balances the pool's time for the rest against the copy's, both reading host memory at once,
-    // per layer: its blob's bytes at its format's pool rate (the EXL3 half codes run several times slower on the CPU).
-    // Layers of different sizes stage at the largest's stride.
-    bool stage = d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0);
+    // The staged share: a window's layer with enough CPU misses sends some of them to the card, copied over PCIe from
+    // their RAM copies into staging while the pool reads the rest.  An expert without a mapped RAM copy is never staged;
+    // the addresses are read again before a window when the source's places moved (a swap).  The count staged for m
+    // misses balances the pool's time for the rest against the copy's, both reading host memory at once, per layer: its
+    // blob's bytes at its format's pool rate (the EXL3 half codes run several times slower on the CPU).  Layers of
+    // different sizes stage at the largest's stride.
+    bool stage = warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0);
     for (int64_t l = 0; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes % 16 == 0;
     const int64_t stride = dec_moe_stage_stride((int64_t) lay.max_blob);
     const int stage_slots =
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
     if (stage && stage_slots >= 1) {
-        // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
-        // the combine's wait for them.  The pool rates: a layer's distinct CPU experts over its wall time with every
-        // worker (RTX 5070 Ti laptop, 16-thread AVX2 pool): 4-bit EXL3 about 59 us for 2.36 MiB, 3.5-bit about 300 us
-        // for 2.07 MiB.
+        // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and the
+        // combine's wait for them.  The pool's rates are a layer's distinct CPU experts over its wall time with every
+        // worker.
         constexpr double kPoolBytesPerUs = 45e3, kPoolHalfBytesPerUs = 7e3, kLinkBytesPerUs = 18e3, kPoolFixUs = 15.0,
                          kStageFixUs = 35.0;
         const int64_t W = kDmCap + 1;
@@ -253,16 +157,10 @@ bool Verifier::dm_init(std::string& err) {
                                     std::to_string(kt[(size_t) (l * W + 12)]) + " of 12";
             if (per.find(one) == std::string::npos) per += (per.empty() ? "" : ", ") + one;
         }
-        basalt::log::info("basalt verify", "the staged share: a layer's CPU misses partly copied to CUDA0 over PCIe (%s)",
+        basalt::log::info("basalt verify", "the staged share: a layer's CPU misses partly copied to the card over PCIe (%s)",
                           per.c_str());
     }
-    std::string served;
-    if (d->pdev >= 0) {
-        served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
-        for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
-        served += ")";
-    }
-    basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
+    basalt::log::info("basalt verify", "the MoE tail planned on the device");
     if (d->warm != nullptr)
         basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;
@@ -271,33 +169,14 @@ bool Verifier::dm_init(std::string& err) {
 void Verifier::dm_free() {
     DecMoe* d = dm_;
     if (d == nullptr) return;
-    hs_free();
-    gs_free();
     if (d->warm != nullptr) {
         warm_pool_->idle_stop();
         delete d->warm;
     }
-    if (d->pdev >= 0) {
-        const OnDevice on(d->pdev);
-        if (d->ps) { cudaStreamSynchronize(d->ps); cudaStreamDestroy(d->ps); }
-        for (void* p : {(void*) d->ptab, (void*) d->lay, d->pscr, (void*) d->parr, (void*) d->rq, (void*) d->rs})
-            if (p) cudaFree(p);
-    }
-    for (DecMoe::XPeer& x : d->xp) {
-        {
-            const OnDevice on(x.dev);
-            if (x.ps) { cudaStreamSynchronize(x.ps); cudaStreamDestroy(x.ps); }
-            for (void* p : {(void*) x.ptab, (void*) x.lay, x.pscr, (void*) x.parr, (void*) x.rq, (void*) x.rs})
-                if (p) cudaFree(p);
-        }
-        if (x.res) cudaFree(x.res);
-        for (void* h : {(void*) x.h_ring, (void*) x.h_w})
-            if (h) cudaFreeHost(h);
-    }
     if (d->st_s) { cudaStreamSynchronize(d->st_s); cudaStreamDestroy(d->st_s); }
     for (cudaEvent_t e : {d->st_fork, d->st_join, d->stage_copied})
         if (e) cudaEventDestroy(e);
-    for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
+    for (void* p : {(void*) d->res0, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off,
                     (void*) d->vsync, d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
                     (void*) d->stage_src, (void*) d->stage_k, (void*) d->route_counts})
@@ -305,7 +184,7 @@ void Verifier::dm_free() {
     if (d->stage_host) cudaFreeHost(d->stage_host);
     if (d->pin) cudaFreeHost(d->pin);
     if (d->landed_pin) cudaFreeHost(d->landed_pin);
-    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_w, (void*) d->h_rows})
+    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_stop})
         if (h) cudaFreeHost(h);
     delete d;
     dm_ = nullptr;

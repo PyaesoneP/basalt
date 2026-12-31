@@ -18,7 +18,7 @@ bool sync_device(const char* what, std::string& e) {
 // a view of the solo session carrying slot b's state: what the request path and the solo verifier work on for a
 // request that runs in that slot
 void QfnRuntime::make_view(basalt::core::SessionState& v, int b) {
-    const basalt::core::SessionState& t = *bslot_ss[0][(size_t) b];
+    const basalt::core::SessionState& t = *bslot_ss[(size_t) b];
     v = ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
@@ -31,28 +31,24 @@ void QfnRuntime::make_view(basalt::core::SessionState& v, int b) {
     v.ple.prev = v.ple_prev;
 }
 
-// the session a request just left behind (its prompt) -> slot b's sessions, on every stage
+// the session a request just left behind (its prompt) -> slot b's session
 bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) {
     const int64_t upto = (int64_t) ids.size();
-    for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        basalt::core::SessionState& from = k == 0 ? *rsp : stages[k - 1]->ss;
-        basalt::core::SessionState& to = *bslot_ss[k][(size_t) b];
-        if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
-        const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+    basalt::core::SessionState& from = *rsp;
+    basalt::core::SessionState& to = *bslot_ss[(size_t) b];
+    if (from.gdn_state != to.gdn_state) {   // else the same state (slot 0, or the request's own slot)
         // the elastic KV: the slot backs the copied cells and its room past them, and gives back the rest
-        if (k == 0 && (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)))
-            return false;
+        if (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)) return false;
         if (!sync_device("batch admission: device sync failed", e)) return false;
         basalt::core::ConversationCheckpoint ck;
         ck.ids = ids;
         if (!basalt::core::conversation_checkpoint_save(ck, from, g, e) ||
             !basalt::core::conversation_checkpoint_restore(ck, to, g, e))
             return false;
-        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-            if (!basalt::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                    to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+        for (int64_t j = 0; j < from.n_qsa; ++j)
+            if (!basalt::core::conversation_kv_copy(from.qsa_states[j],
+                                                    to.qsa_states[j], g, upto, true, e))
                 return false;
-        }
         if (!sync_device("batch admission: device sync failed", e)) return false;
     }
     if (batch_spec && !mtp.copy_store(mtp.main_store(), b, upto, e)) return false;   // the draft layer's K/V
@@ -62,48 +58,36 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
 bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
     slot_held = SlotHeld{};
     const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
-    slot_held.ck.resize(bslot_ss.size());
-    slot_held.kv.resize(bslot_ss.size());
-    for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
-        const basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
-        if (from.gdn_state == to.gdn_state) continue;
-        const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+    basalt::core::SessionState& from = *bslot_ss[(size_t) b];
+    if (from.gdn_state != rsp->gdn_state) {
         if (!sync_device("batch slot hold: device sync failed", e)) return false;
         if (at == nullptr) {
-            slot_held.ck[k].ids = bs[(size_t) b].ids;
-            if (!basalt::core::conversation_checkpoint_save(slot_held.ck[k], from, g, e)) return false;
+            slot_held.ck.ids = bs[(size_t) b].ids;
+            if (!basalt::core::conversation_checkpoint_save(slot_held.ck, from, g, e)) return false;
         }
-        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-            slot_held.kv[k].emplace_back();
-            if (!basalt::core::conversation_kv_save(slot_held.kv[k].back(), from.qsa_states[from.qsa_ord0 + j], g,
-                                                    upto, true, e))
+        for (int64_t j = 0; j < from.n_qsa; ++j) {
+            if (!basalt::core::conversation_kv_save(slot_held.kv.emplace_back(), from.qsa_states[j], g,
+                                                    upto, true, e) ||
+                !sync_device("batch slot hold: device sync failed", e))
                 return false;
-            if (!sync_device("batch slot hold: device sync failed", e)) return false;
         }
     }
     slot_held.b = b;
     return true;
 }
 
-// slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
-// conversation an idle slot holds reads on from there.  Every stage, the same calls.
+// slot b's session -> the request's (the reverse of copy_to_slot): a request that continues the conversation an idle
+// slot holds reads on from there.
 // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
 bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
     const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
-    if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
     const bool held = slot_held.b == b;
-    for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
-        basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
-        if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
-        const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+    basalt::core::SessionState& from = *bslot_ss[(size_t) b];
+    basalt::core::SessionState& to = *rsp;
+    if (from.gdn_state != to.gdn_state) {   // else the same state (slot 0, or the request's own slot)
         if (!sync_device("batch slot restore: device sync failed", e)) return false;
-        if (at != nullptr) {
-            if (!basalt::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
-                return false;
-        } else if (held) {
-            if (!basalt::core::conversation_checkpoint_restore(slot_held.ck[k], to, g, e)) return false;
+        if (at != nullptr || held) {
+            if (!basalt::core::conversation_checkpoint_restore(at != nullptr ? *at : slot_held.ck, to, g, e)) return false;
         } else {
             basalt::core::ConversationCheckpoint ck;
             ck.ids = bs[(size_t) b].ids;
@@ -111,12 +95,12 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
                 !basalt::core::conversation_checkpoint_restore(ck, to, g, e))
                 return false;
         }
-        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+        for (int64_t j = 0; j < from.n_qsa; ++j) {
             // the slot's cells straight into the request's session (a held slot's from its RAM copy)
-            if (held ? !basalt::core::conversation_kv_restore(slot_held.kv[k][(size_t) j],
-                                                              to.qsa_states[to.qsa_ord0 + j], g, upto, true, e)
-                     : !basalt::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                           to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+            if (held ? !basalt::core::conversation_kv_restore(slot_held.kv[(size_t) j], to.qsa_states[j],
+                                                              g, upto, true, e)
+                     : !basalt::core::conversation_kv_copy(from.qsa_states[j],
+                                                           to.qsa_states[j], g, upto, true, e))
                 return false;
         }
         if (!sync_device("batch slot restore: device sync failed", e)) return false;

@@ -5,7 +5,6 @@ namespace basalt::models::qwen4exp::generate {
 
 int token_path(Context& context) {
     auto& o = *context.o;
-    auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -15,22 +14,10 @@ int token_path(Context& context) {
     auto& main_cs = *context.main_cs;
     auto& db = *context.db;
     auto& d_parts = *context.d_parts;
-    auto& stages = *context.stages;
-    auto& stage_of = context.stage_of;
     auto& native_head = *context.native_head;
     auto& d_logits = *context.d_logits;
     auto& srcp = *context.srcp;
     auto& xcache = *context.xcache;
-
-    // ---- gpu-mode peer: an expert tier on each card after the main one (filled after the RAM complement below, from it),
-    // opened by the shared driver (TierPeers, model::PeerHooks)
-    basalt::core::PeerExperts peer;
-    std::vector<std::unique_ptr<basalt::core::PeerExperts>> xpeers;
-    TierPeers peers(peer, xpeers);
-    if (o.peer_device >= 1 && (profile.empty() || srcp == nullptr || o.expert_cache <= 0)) {
-        basalt::log::error("basalt generate", "a peer card (gpu-mode peer) needs an expert profile and the expert cache; run on one GPU (--gpu 0)");
-        return 1;
-    }
 
     Drive drive;
     drive.d.src = srcp;
@@ -238,8 +225,7 @@ int token_path(Context& context) {
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
-                const int st = multi_gpu ? stage_of(l) : 0;
-                const int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                const int32_t slot = xcache.slot_of(l, e);
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != basalt::core::kNotResident) ++resident;
             }
@@ -251,9 +237,9 @@ int token_path(Context& context) {
         }
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
-        // a file-backed arena: the experts no GPU holds are the ones the CPU pool and the prompt path will read - start
+        // a file-backed arena: the experts the GPU does not hold are the ones the CPU pool and the prompt path will read - start
         // reading them now instead of faulting them in 4 KB at a time mid-request
-        // ... and the ones a GPU holds are handed back first: the fill read the whole arena, and left mapped and
+        // ... and the ones it holds are handed back first: the fill read the whole arena, and left mapped and
         // referenced it crowds every other allocation into swap
         {
             uint64_t released = 0;
@@ -270,15 +256,6 @@ int token_path(Context& context) {
                     ++pf;
                 }
             (void) pf;
-        }
-        for (auto& st : stages) {   // layer split across GPUs: the same table on every device
-            const basalt::core::OnDevice on(st->dev);
-            if (cudaMalloc((void**) &st->d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
-                res_put(st->d_res) !=
-                    cudaSuccess) {
-                basalt::log::error("basalt generate", "layer split: CUDA%d residency table failed", st->dev);
-                return 1;
-            }
         }
         thits.cache_base = drive.d.cache_base;
         thits.blob = drive.d.cache_blob;
@@ -306,9 +283,6 @@ int token_path(Context& context) {
     int64_t phase_tokens = 0;
 
 
-    context.peer = &peer;
-    context.xpeers = &xpeers;
-    context.peers = &peers;
     context.drive = &drive;
     context.routing = &routing;
     context.gr = &gr;

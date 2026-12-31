@@ -89,15 +89,6 @@ public:
     /// The cumulative draft rule's threshold for the next draft() chain (default: the rule's own): the device stops the
     /// chain where the rule fails with it.
     void set_cum_th(float th) { cum_th_ = th; }
-    /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
-    /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
-    void set_host_th(float th) { host_th_ = th; }
-    /// An event behind everything queued on the drafter's stream so far (a window on this card waits for it: the chain's
-    /// kernels and a window's co-resident kernels must not share the card's SMs).
-    cudaEvent_t done_event();
-    /// After draft(): the chain's later drafts (indices from `have`) that have arrived, and how many there are in all.
-    /// It never waits: the host may be holding up a window on the same card.
-    int draft_more(int have, int32_t* drafts, float* probs);
     uint64_t vram_bytes() const { return vram_; }
     /// The draft layer's K/V state (read-only: the serve state check hashes it)
     const QsaState& kv_state() const { return st_; }
@@ -121,11 +112,7 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, int* n_drafts = nullptr);
 
-    /// Rows on another GPU brought to the drafter's card now (at most `kRelayRows`): `*staged` is what `prefill` then
-    /// takes in their place, with no copy from the other card left to do.
-    bool stage_rows(const float* R_rows, int n, const float** staged, std::string& err);
-
-    /// `draft` from rows that live elsewhere on the drafter's device: copied into the buffer the graphs read first.
+    /// `draft` from rows that live elsewhere on the device: copied into the buffer the graphs read first.
     bool draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                     float* probs = nullptr, int* n_drafts = nullptr);
 
@@ -235,13 +222,12 @@ private:
     std::function<void()> launch_hook_;
     void run_launch_hook() { if (launch_hook_) { auto f = std::move(launch_hook_); launch_hook_ = nullptr; f(); } }
     int max_t_ = 0;
-    int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
+    int device_ = -1;   ///< the device `load` ran on: the public calls switch to it
     int max_drafts_ = 1 << 30;
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
-    bool cs_busy_ = false;   ///< draft_rows returned early while trailing conditional nodes finish on cs_
-    cudaEvent_t ev_done_ = nullptr;
+    bool cs_busy_ = false;   ///< draft returned early while trailing conditional nodes finish on cs_
     // the branch stream of the round and chain graphs, its fork / join events, its Q8_1 input;
     // par_ while those graphs are recorded, pre_next_ / have_pre_ for the next step's hidden input computed beside the
     // head, fork_open_ while that branch is not joined yet
@@ -317,14 +303,6 @@ private:
     static constexpr int kKeepRows = 16;
     float* rkeep_ = nullptr;    ///< a window's rows, kept while the slots draft one after another
     float* rstage_ = nullptr;   ///< draft_seq's copy of the rows
-    // the window rows live on another GPU than the drafter (a layer split's last stage): `relay_src_` is where
-    // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows
-    const float* relay_src_ = nullptr;
-    float* own_R_ = nullptr;
-    float* relay_ = nullptr;
-    static constexpr int kRelayRows = 256;
-    bool draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
-                    int* n_drafts);   ///< `draft` with the rows already in the window buffer
     static constexpr int kPendRows = 32;
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
@@ -338,8 +316,6 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
-    float host_th_ = -1.0f;  // < 0: cum_th_
-    int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< --draft-log: the draft head's logits per chain step (pinned)
     int64_t diag_stride_ = 0;

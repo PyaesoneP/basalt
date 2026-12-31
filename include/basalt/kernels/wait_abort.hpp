@@ -15,8 +15,7 @@ constexpr unsigned kWaitMidChain = 1, kWaitCommitFinisher = 2, kWaitHostRelease 
 /// a bounded wait reads the word only once it has waited this long
 constexpr unsigned long long kWaitPollNs = 1000000ull;
 
-/// Allocate the word (mapped host memory, shared portable across cards when multi-GPU with per-device fallback) and
-/// its alias on the current device; outside a stream capture, once per device.  Returns false on failure after logging.
+/// Allocate the word (mapped host memory) and its alias on the current device; outside a stream capture, once per device.  Returns false on failure after logging.
 bool wait_abort_try_init();
 /// Non-throwing wrapper over wait_abort_try_init() for existing callers.
 void wait_abort_init();

@@ -16,7 +16,8 @@ from serve.api.documents import sources as document_sources
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.router import Router
-from serve.service import QUEUE_BEAT_S, Service
+from serve.service import Service
+from serve.turn import QUEUE_BEAT_S
 from serve.util.ui_state import UIState
 from serve.routes.chat import ChatRoutes, json_bytes
 from serve.routes.pages import PageRoutes

@@ -9,16 +9,12 @@ int resident_load(Context& context) {
     auto& g = *context.g;
     auto& profile = *context.profile;
     auto& expert_total_bytes = *context.expert_total_bytes;
-    auto& ss = *context.ss;
-    auto& stages = *context.stages;
-    auto& profile_all = *context.profile_all;
     auto& src = *context.src;
-    auto& srcp = *context.srcp;
     auto& auto_resident_bytes = *context.auto_resident_bytes;
     auto& xcache = *context.xcache;
+    auto& ss = *context.ss;
     auto& kv_tail_slots = *context.kv_tail_slots;
     auto& cache_fill_bytes = *context.cache_fill_bytes;
-    auto& peer = *context.peer;
     auto& measure_pinned_share = context.measure_pinned_share;
     auto& lend_pct_for_share = context.lend_pct_for_share;
     auto& auto_lend_pct = *context.auto_lend_pct;
@@ -26,9 +22,6 @@ int resident_load(Context& context) {
     auto& auto_ceiling = *context.auto_ceiling;
     auto& adapt_fast_on = *context.adapt_fast_on;
     auto& lend_from = *context.lend_from;
-    auto& stage_held = *context.stage_held;
-    auto& peer_only = *context.peer_only;
-    auto& peer_only_bytes = *context.peer_only_bytes;
 
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
     // hold are copied from the experts section into RAM once, so no decode or prompt step reads the file (the plain mmap
@@ -44,10 +37,7 @@ int resident_load(Context& context) {
                 "cannot determine the available RAM (no MemAvailable in /proc/meminfo, or a malformed cgroup memory "
                 "limit or memory.stat), which the resident RAM mode (--resident-experts) sizes its copy of the "
                 "experts from");
-        // --peer-exclusive: peer swaps take places too (an evicted peer expert goes to one)
-        if (adapt_fast_on)
-            src.ram().set_spares(o.peer_exclusive ? o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)
-                                            : o.adapt_swaps * kSatBoost);
+        if (adapt_fast_on) src.ram().set_spares(o.adapt_swaps * kSatBoost);
         // the copy leaves the reserve free (or the legacy headroom, when larger), and the driver's tracking of the
         // buffers whose RAM is held for them
         const uint64_t reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
@@ -59,14 +49,13 @@ int resident_load(Context& context) {
             basalt::log::error("basalt", "CPU expert residency: %s", err.c_str());
             return 1;
         }
-        // The experts no GPU tier holds, and the RAM there is for them: when the copy cannot hold them all, the rest
+        // The experts the GPU does not hold, and the RAM there is for them: when the copy cannot hold them all, the rest
         // are read from the file through the OS file cache, which keeps its floor free beside the reserve.  Every
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.ram().set_file_cache(*context.file_cache);
         {
-            const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
-            const uint64_t complement = expert_total_bytes - gpu_held;
+            const uint64_t complement = expert_total_bytes - std::min(expert_total_bytes, cache_fill_bytes);
             basalt::platform::HostMemory hm;
             const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
             const uint64_t cache_keep =
@@ -91,19 +80,16 @@ int resident_load(Context& context) {
                                   (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
             }
         }
-        std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
-        gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
-        const auto& rank = stages.empty() ? profile : profile_all;
-        bool resident_ok = src.ram().plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+        bool resident_ok = src.ram().plan_cache_complement(*context.reads, xcache.held(), err, o.resident_pin, lend_from,
+                                                     resident_headroom, o.resident_budget, &profile);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // the whole complement does not fit - keep what does, the hottest by the profile, through the budget
             // path (sized by the RAM alone) instead of none: the misses outside it read the same file bytes the mmap
             // fallback reads, so the answers are unchanged.  Nothing pinned: the fallback below.
             whole_err = err;
-            resident_ok = src.ram().plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
-                                                    basalt::core::ResidentCopy::kResidentWhatFits, &rank, o.serve);
+            resident_ok = src.ram().plan_cache_complement(*context.reads, xcache.held(), err, o.resident_pin, -1, resident_headroom,
+                                                    basalt::core::ResidentCopy::kResidentWhatFits, &profile, o.serve);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
                                      "are kept in RAM", whole_err.c_str(), (double) src.ram().resident_bytes() / 1073741824.0);
@@ -153,9 +139,16 @@ int resident_load(Context& context) {
             return 1;
         }
     }
-    // the peer's swaps keep their experts in RAM or on a GPU, never only in the file
-    if (o.peer_exclusive && peer.valid() && srcp == &src && src.ram().complement_ready()) peer.set_exclusive(&src);
-    return prompt_split(context);
+    // the largest chunk a prompt read takes now (the loan's chunk follows the slots left: see relend)
+    context.read_cap = [&]() -> int64_t {
+        return o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
+    };
+    // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
+    if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    for (auto& step : *context.after)
+        if (!step(err)) return fatal_start_error(err);
+    context.after->clear();
+    return dispatch(context);
 }
 
 }

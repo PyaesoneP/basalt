@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <mutex>
 #include <string>
@@ -519,10 +520,31 @@ void free_aligned(void* p) {
     std::free(p);
 }
 
+uint64_t free_hugepage_bytes(std::string_view buddyinfo) {
+    // "Node 0, zone   Normal  <free blocks of 4 KiB>  <of 8 KiB> ...": from the tenth number on a block holds whole 2 MiB pages
+    uint64_t bytes = 0;
+    while (!buddyinfo.empty()) {
+        const std::string_view line = buddyinfo.substr(0, buddyinfo.find('\n'));
+        buddyinfo.remove_prefix(std::min(buddyinfo.size(), line.size() + 1));
+        const size_t zone = line.find("zone");
+        if (zone == std::string_view::npos) continue;
+        std::istringstream words{std::string(line.substr(zone + 4))};
+        std::string name;
+        words >> name;
+        uint64_t blocks = 0;
+        for (int order = 0; words >> blocks; ++order)
+            if (order >= 9) bytes += blocks << (order + 12);
+    }
+    return bytes;
+}
+
 void advise_hugepages(void* p, uint64_t bytes) {
     constexpr uint64_t kHugePage = 2ull << 20;
-    if (p == nullptr || bytes < kHugePage) return;
-    (void) madvise(p, (size_t) bytes, MADV_HUGEPAGE);
+    std::ifstream in("/proc/buddyinfo");
+    const std::string info{std::istreambuf_iterator<char>(in), {}};
+    const uint64_t most = std::min(bytes, free_hugepage_bytes(info) / 10 * 9) / kHugePage * kHugePage;   // (others take some too)
+    if (p == nullptr || most == 0) return;
+    (void) madvise(p, (size_t) most, MADV_HUGEPAGE);
 }
 
 bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint64_t bytes) {

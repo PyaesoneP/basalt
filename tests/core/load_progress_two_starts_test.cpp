@@ -1,7 +1,7 @@
 // A second start in one process: its bar is its own.  The counters are per announcement, so a load that
 // follows another begins at 0 and climbs to its own total -- it does not inherit the first start's placed
-// bytes and trip the "placed more than the announced total" warning on its first byte.  The lines go to
-// stderr, read back from a file here.
+// bytes and trip the "placed more than the announced total" warning on its first byte, and neither does what is
+// read once a start's pass is over.  The lines go to stderr, read back from a file here.
 #include "basalt/core/load_progress.hpp"
 
 #include <cstdio>
@@ -23,6 +23,8 @@ int main() {
         LoadProgress::into("cuda0");
         LoadProgress::placed(total / 2, 0);
         LoadProgress::placed(total - total / 2, 0);
+        LoadProgress::pass_over();
+        LoadProgress::placed(9, 0);              // read after the start's pass: not counted
         LoadProgress::complete();
     }
     std::fflush(stderr);

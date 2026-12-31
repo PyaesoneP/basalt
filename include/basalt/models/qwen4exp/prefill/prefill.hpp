@@ -23,7 +23,6 @@
 #include <string>
 #include <vector>
 
-namespace basalt::core { class PeerExperts; }
 namespace basalt::kernels::cpu { class ExpertPool; }
 
 namespace basalt::prefill {
@@ -60,8 +59,7 @@ public:
     Prefill& operator=(const Prefill&) = delete;
 
     /// Frees every buffer, stream and event `init` made (as the destructor does) and starts over empty, so `init` can
-    /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
-    /// callbacks stay.  The device `init` ran on must be current.
+    /// run again - with a smaller chunk when the first one did not fit.  The callbacks stay.  The device `init` ran on must be current.
     void reset();
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
@@ -84,15 +82,14 @@ public:
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
-    /// next runs; the buffers and the layer range stay.
+    /// next runs; the buffers stay.
     void set_session(core::SessionState& ss);
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
     static void set_pinned_share(double share);
 
-    /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
-    /// computes the rows of its own); before init, which sizes the buffers by it.
+    /// The chunk size from which every expert streams (below it only the routed experts are staged); before init, which sizes the buffers by it.
     static constexpr int64_t kStreamAllMinDefault = 6144;
     /// The stream-all chunk size under a layer-major read (set_layer_major): its passes stream each expert once a group.
     static constexpr int64_t kLayerMajorStreamMin = 2048;
@@ -103,9 +100,8 @@ public:
     /// pinned host memory between layers (the full residual width, 40 KiB a token), so each layer's experts stream
     /// once per group instead of once per chunk.  The same arithmetic as chunk by chunk.  `on_chunk` then runs once
     /// per group, at its end (where every layer stands at the same position), with the group's last chunk, and
-    /// `should_stop` is asked between groups; a draft layer takes each chunk's rows through `on_chunk_rows`.  On one
-    /// card with the whole model in one stage and no peer card.  Before `init`:
-    /// it sizes the streamed ring (one slot per expert of a layer).
+    /// `should_stop` is asked between groups; a draft layer takes each chunk's rows through `on_chunk_rows`.  Before
+    /// `init`: it sizes the streamed ring (one slot per expert of a layer).
     static void set_layer_major(int64_t tokens);
     static int64_t layer_major();
     /// A layer-major read's groups of a prompt of `n` tokens: whole chunks of the chunk-by-chunk cut (the first `head`
@@ -145,35 +141,15 @@ public:
 
     const PrefillStats& stats() const { return stats_; }
 
-    /// Starts counting, per (layer, expert), the routed entries of the prompt rows this stage and the stages after it
-    /// read, from zero.  Call with the stream idle (between requests).
+    /// Starts counting, per (layer, expert), the routed entries of the prompt rows read, from zero.  Call with the stream idle (between requests).
     void route_hist_reset();
-    /// Adds the counts since `route_hist_reset` (n_layers x n_expert, each stage fills its own layers) into `out`
+    /// Adds the counts since `route_hist_reset` (n_layers x n_expert) into `out`
     /// and the prompt tokens they cover into `tokens`, and stops counting.  False when counting was not started.
     bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
 
-    /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
-    /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
-    bool set_peer(core::PeerExperts* peer, std::string& err);
-    /// The bytes `set_peer` takes on the peer card for chunks of up to `chunk` tokens (0: no peer share); the peer tier
-    /// leaves them free when it sizes itself.
-    static uint64_t peer_bytes(int64_t chunk);
-    /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
-    /// through host staging into the ring.  Independent of set_peer.
-    void set_ring_peer(core::PeerExperts* peer);
-    /// A stage on another card than the main one: an expert with no pinned host copy that the cache on `device` holds
-    /// (`res`: n_layers x n_expert slot or -1, read at every chunk) is copied from that card through host staging into
-    /// the ring.  Null `res`: none.
-    void set_ring_remote(const int32_t* res, const core::ExpertCache* cache, int device);
-    /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
-    /// card runs a stage of the same prompt.
-    void set_peer_share(bool on);
-    /// The longest routed-only chunk whose rows of its experts the peer computes (0: no peer share).
-    int64_t peer_routed_rows_max() const;
-
     /// The CPU expert pool (idle while a prompt is read). A chunk below stream_all_min() tokens hands it the
     /// non-resident experts with a host copy that few of its tokens route to, instead of streaming them; their rows
-    /// go to the tail of Dm unweighted, like the peer's, and the combine weights them. The share is set by
+    /// go to the tail of Dm unweighted, and the combine weights them. The share is set by
     /// set_cpu_share(). Only for a pool no other thread runs meanwhile. Null: every expert on the GPU.
     void set_cpu_pool(kernels::cpu::ExpertPool* pool);
     /// The share, 0 to 1 (default 0.6), of the streamed experts the CPU computes; 0 leaves them all to the GPU. Fixed
@@ -194,69 +170,29 @@ public:
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
-    /// with the GPU.  Not called under a layer split.
+    /// with the GPU.
     std::function<void(int64_t layers_done, int64_t n_layers, int64_t T, int64_t pos0)> on_layer;
-
-    /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
-    /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
-    /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
-    /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
-    std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
-    /// Layer split, a first stage with `set_keep_last`: checked at each chunk's end (the position reached) before the
-    /// chunk is handed on; true keeps that chunk as the last one and ends the run there.
-    std::function<bool(int64_t done)> keep_here;
-
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
     const float* const* embd_rows = nullptr;
 
-    /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
-    /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
-    /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
-    /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
-    /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
-    /// between runs (a successor set after `init` needs `reserve_hand_off` first).
-    void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
-    /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
-    bool reserve_hand_off(int64_t rows, std::string& err);
-    /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
-    /// reports it - for its card to read the later layers too (`continue_in_place`) once the later stages are done.
-    void set_keep_last(bool on) { keep_last_ = on; }
-    /// The next run reads the rows this stage's own buffers hold (the chunk it kept), not tokens or a hand-off.
-    void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; }
-    /// A later stage: the hand-off buffer it read its last chunk from (pinned host, the stage before's), or null.
-    const float* hand_in() const { return hand_in_; }
-    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, pinned host, null before any), and the rows of
-    /// the full residual width each holds.  A run writes a chunk's rows at the start of one of them.
-    float* hand_buffer(int b) const;
-    int64_t hand_rows() const;
-
 
 private:
     struct Run;
-    // Stage-1 pipeline: intermediate stages return after handing their chunk to
-    // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
-    bool drain_pipeline(std::string& err);
     bool layer_major_fits(int64_t n) const;
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
-    float* lm_out_ = nullptr;           ///< a layer-major pass: where each chunk's rows go at its end (host, pinned)
+    // a layer-major pass: the layers [pass_lb_, pass_le_) it runs (-1: to the last), the rows it reads (null: it embeds
+    // the tokens) and where each chunk's rows go at its end (host, pinned)
+    int64_t pass_lb_ = 0, pass_le_ = -1;
+    const float* lm_in_ = nullptr;
+    float* lm_out_ = nullptr;
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
-    int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
-    Prefill* next_ = nullptr;
-    bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
-    bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
-    bool keep_last_ = false;            ///< set_keep_last
-
-    std::string next_err_;
-    std::future<bool> next_run_;
-    int hand_buf_ = 0;
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)

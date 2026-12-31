@@ -55,9 +55,6 @@ int main() {
     check(f16_round(65519.0f) == 65504.0f, "f16_round keeps the largest finite half");
     check(f16_round(1.00048828125f) == 1.0f && f16_round(1.0014648f) == 1.0019531f, "f16_round ties to even");
 
-    (void) cpu_has_avx512_bf16();
-    check(true, "cpu_has_avx512_bf16 answers");
-
     check(std::bit_cast<float>(0x3f800000u) == 1.0f && std::bit_cast<uint32_t>(2.0f) == 0x40000000u, "std::bit_cast");
 
     // the flag only rises: concurrent raisers leave the largest value

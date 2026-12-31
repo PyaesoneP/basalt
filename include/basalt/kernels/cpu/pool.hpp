@@ -133,8 +133,7 @@ public:
     /// Row-range tasks per thread in each phase of the multi-token paths.  The cores differ in speed, so a thread
     /// that finishes early claims another: the more and smaller the tasks, the shorter the wait for the slowest one
     /// at the end of a phase, until the claim traffic and the short streams cost more than the tail they remove.
-    static constexpr int kTasksPerThread = 12;
-    static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
+    static constexpr int kTasksPerThread = 8;
     /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
     /// per worker index and must return soon after `stop` reads true.  Returns at once.  The next batch, `idle_stop`
     /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never

@@ -1,4 +1,4 @@
-// src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the main card (the qscale products MXFP8 as
+// src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the card (the qscale products MXFP8 as
 // released, the DeltaProduct projections, the head, the router, the latent projections and the small products BF16), the
 // token embedding in mapped host memory, the routed experts (MXFP4 as released) where Experts places them.
 #pragma once

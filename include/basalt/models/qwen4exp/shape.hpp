@@ -20,7 +20,7 @@ struct Shape {
     int k;        ///< experts the router picks per token
     int ne;       ///< routed experts per layer
     int layers;   ///< layers (every fourth is full attention)
-    const char* name;   ///< the model's name (--gpu-plan's "model", the GPU-mode refusals)
+    const char* name;   ///< the model's name (--gpu-plan's "model")
     constexpr int conv() const { return 2 * 128 * 16 + 128 * gdn_v; }   ///< GDN conv channels
     constexpr int value() const { return 128 * gdn_v; }                 ///< GDN value width (equals heads * 256)
 };

@@ -113,7 +113,7 @@ void full_session(int fmt, int mode, int experts) {
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
     SessionState ss;
     ss.max_cells=96; ss.qsa_states=&main.state;
-    ss.layer_hi=g.n_layers; ss.gdn_alloc=g.n_gdn_layers(); ss.qsa_alloc=g.n_qsa_layers();   // the whole-model carve
+    ss.n_gdn=g.n_gdn_layers(); ss.n_qsa=g.n_qsa_layers();
     std::string err;
     ConversationStateSizes sizes;
     check(conversation_state_sizes(g,sizes,err),"whole-session geometry sizes");
@@ -162,26 +162,26 @@ void full_session(int fmt, int mode, int experts) {
     checkpoints.push_back(std::move(checkpoint));
     const ConversationView view{ids,images,checkpoints,true};
     SavedConversation a,b,restored;
-    check(conversation_snapshot_save(a,view,ss,g,draft.state,err),"capture complete A");
+    check(conversation_snapshot_save(a,view,ss,g,&draft.state,err),"capture complete A");
     check(a.checkpoints[0].used == 17,"upstream checkpoint LRU stamp survives capture");
     fill(177);
-    check(conversation_snapshot_save(b,view,ss,g,draft.state,err),"capture complete B");
+    check(conversation_snapshot_save(b,view,ss,g,&draft.state,err),"capture complete B");
     check(a.live.state_d!=b.live.state_d,"different opening-state spare keys in regression fixture");
     auto bad=a; bad.kv.back().k.pop_back();
-    check(conversation_snapshot_restore(bad,ss,g,draft.state,err)==ConversationRestore::invalid,
+    check(conversation_snapshot_restore(bad,ss,g,&draft.state,err)==ConversationRestore::invalid,
           "reject invalid late draft before any main-layer write");
-    check(conversation_snapshot_save(restored,view,ss,g,draft.state,err),"capture B after refused restore");
+    check(conversation_snapshot_save(restored,view,ss,g,&draft.state,err),"capture B after refused restore");
     check(restored.live.state_a==b.live.state_a && restored.live.state_d==b.live.state_d &&
           equal(restored.kv[0],b.kv[0]) && equal(restored.kv[1],b.kv[1]),"refusal preserves all tested state");
-    check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore complete A");
-    check(conversation_snapshot_save(restored,view,ss,g,draft.state,err),"capture restored A");
+    check(conversation_snapshot_restore(a,ss,g,&draft.state,err)==ConversationRestore::restored,"restore complete A");
+    check(conversation_snapshot_save(restored,view,ss,g,&draft.state,err),"capture restored A");
     check(restored.live.state_a==a.live.state_a && restored.live.state_b==a.live.state_b && restored.live.state_c==a.live.state_c &&
           restored.live.state_d==a.live.state_d && restored.live.state_e==a.live.state_e &&
           equal(restored.kv[0],a.kv[0]) && equal(restored.kv[1],a.kv[1]),"whole-session A/B/A exactness including spare key");
     check(ss.ple_prev[0]==64 && ss.ple_prev[1]==65,"PLE token window reconstructed");
     for (int64_t dirty : {65, 3, 0}) {
-        check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore growth fixture base");
-        ConversationKvReuse reuse{a.kv,65,dirty,{}};
+        check(conversation_snapshot_restore(a,ss,g,&draft.state,err)==ConversationRestore::restored,"restore growth fixture base");
+        ConversationKvReuse reuse{a.kv,65,dirty};
         const uint8_t* original = nullptr;
         reuse.kv[0].k.visit(0,1,[&](const uint8_t* p,size_t,size_t){original=p;return true;});
         main.fill_after(91,dirty); draft.fill_after(91,std::max<int64_t>(0,dirty-1));
@@ -191,10 +191,10 @@ void full_session(int fmt, int mode, int experts) {
         cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
                               main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
         SavedConversation fresh,incremental;
-        check(conversation_snapshot_save(fresh,view,ss,g,draft.state,err),"full capture reference after growth or rewind");
+        check(conversation_snapshot_save(fresh,view,ss,g,&draft.state,err),"full capture reference after growth or rewind");
         size_t peak=0,reused=0;
-        check(conversation_snapshot_capture_bytes(reuse,view,ss,g,draft.state,peak,err),"admit incremental capture peak");
-        check(conversation_snapshot_save(incremental,view,ss,g,draft.state,err,std::move(reuse),&reused),"capture with retained pages");
+        check(conversation_snapshot_capture_bytes(reuse,view,ss,g,&draft.state,peak,err),"admit incremental capture peak");
+        check(conversation_snapshot_save(incremental,view,ss,g,&draft.state,err,std::move(reuse),&reused),"capture with retained pages");
         check(incremental.bytes() <= peak,"incremental allocation stays within admitted bound");
         check(incremental.live.state_a==fresh.live.state_a && incremental.live.state_b==fresh.live.state_b &&
               incremental.live.state_d==fresh.live.state_d && equal(incremental.kv[0],fresh.kv[0]) &&
@@ -203,52 +203,48 @@ void full_session(int fmt, int mode, int experts) {
         incremental.kv[0].k.visit(0,1,[&](const uint8_t* p,size_t,size_t){
             check(p==original,"growth never reallocates the retained payload");return true;
         });
-        check(conversation_snapshot_restore(incremental,ss,g,draft.state,err)==ConversationRestore::restored,"restore segmented incremental snapshot");
+        check(conversation_snapshot_restore(incremental,ss,g,&draft.state,err)==ConversationRestore::restored,"restore segmented incremental snapshot");
         uint64_t fingerprint=0;
         check(conversation_kv_verify(incremental.kv.back(),draft.state,g,70,false,fingerprint,err),"incremental draft authoritative and ring read-back");
         ids.resize(65);
     }
     {
-        // a layer split's later stage: the same image WITHOUT the draft layer's K/V (draft == nullptr)
-        check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A before stage images");
+        // a session without a drafter: the same image without the draft layer's K/V (draft == nullptr)
+        check(conversation_snapshot_restore(a,ss,g,&draft.state,err)==ConversationRestore::restored,"restore A before the draftless images");
         size_t with_draft=0,without=0;
-        check(conversation_snapshot_bytes(view,ss,g,draft.state,with_draft,err) &&
+        check(conversation_snapshot_bytes(view,ss,g,&draft.state,with_draft,err) &&
               conversation_snapshot_bytes(view,ss,g,nullptr,without,err) && without<with_draft,
-              "a stage image's estimate leaves the draft out");
-        SavedConversation stage,stage_b,stage_back;
-        check(conversation_snapshot_save(stage,view,ss,g,nullptr,err),"capture a stage image");
-        check(stage.kv.size()==a.kv.size()-1 && equal(stage.kv[0],a.kv[0]) && stage.live.state_a==a.live.state_a,
-              "a stage image holds the session's own layers, no draft");
-        check(stage.bytes()<a.bytes(),"a stage image is smaller by the draft ring");
-        check(conversation_snapshot_validate(stage,ss,g,nullptr,err),"validate a stage image without a draft");
-        check(!conversation_snapshot_validate(stage,ss,g,draft.state,err),"a stage image is refused where a draft is expected");
+              "a draftless image's estimate leaves the draft out");
+        SavedConversation bare,bare_b,bare_back;
+        check(conversation_snapshot_save(bare,view,ss,g,nullptr,err),"capture a draftless image");
+        check(bare.kv.size()==a.kv.size()-1 && equal(bare.kv[0],a.kv[0]) && bare.live.state_a==a.live.state_a,
+              "a draftless image holds the session's layers, no draft");
+        check(bare.bytes()<a.bytes(),"a draftless image is smaller by the draft ring");
+        check(conversation_snapshot_validate(bare,ss,g,nullptr,err),"validate an image without a draft");
+        check(!conversation_snapshot_validate(bare,ss,g,&draft.state,err),"a draftless image is refused where a draft is expected");
         check(!conversation_snapshot_validate(a,ss,g,nullptr,err),"an image with a draft is refused where none is expected");
         fill(201);
-        check(conversation_snapshot_save(stage_b,view,ss,g,nullptr,err),"capture another stage state");
+        check(conversation_snapshot_save(bare_b,view,ss,g,nullptr,err),"capture another state");
         check(conversation_snapshot_restore(a,ss,g,nullptr,err)==ConversationRestore::invalid,
-              "restoring a draft image as a stage image is refused before any write");
-        check(conversation_snapshot_save(stage_back,view,ss,g,nullptr,err) && stage_back.live.state_a==stage_b.live.state_a &&
-              equal(stage_back.kv[0],stage_b.kv[0]),"the refusal left the stage untouched");
-        check(conversation_snapshot_restore(stage,ss,g,nullptr,err)==ConversationRestore::restored,"restore a stage image");
-        check(conversation_snapshot_save(stage_back,view,ss,g,nullptr,err) && stage_back.live.state_a==stage.live.state_a &&
-              stage_back.live.state_d==stage.live.state_d && equal(stage_back.kv[0],stage.kv[0]),"stage A/B/A exactness");
+              "restoring a draft image into a draftless session is refused before any write");
+        check(conversation_snapshot_save(bare_back,view,ss,g,nullptr,err) && bare_back.live.state_a==bare_b.live.state_a &&
+              equal(bare_back.kv[0],bare_b.kv[0]),"the refusal left the session untouched");
+        check(conversation_snapshot_restore(bare,ss,g,nullptr,err)==ConversationRestore::restored,"restore a draftless image");
+        check(conversation_snapshot_save(bare_back,view,ss,g,nullptr,err) && bare_back.live.state_a==bare.live.state_a &&
+              bare_back.live.state_d==bare.live.state_d && equal(bare_back.kv[0],bare.kv[0]),"draftless A/B/A exactness");
         // its retained K/V: the next park copies only what changed, and equals a full capture
-        ConversationKvReuse reuse{stage.kv,65,65,{}};
+        ConversationKvReuse reuse{bare.kv,65,65};
         SavedConversation fresh,incremental;
         size_t peak=0,reused=0;
-        check(conversation_snapshot_save(fresh,view,ss,g,nullptr,err),"full stage capture reference");
-        check(conversation_snapshot_capture_bytes(reuse,view,ss,g,nullptr,peak,err),"admit an incremental stage capture");
-        check(conversation_snapshot_save(incremental,view,ss,g,nullptr,err,std::move(reuse),&reused),"incremental stage capture");
+        check(conversation_snapshot_save(fresh,view,ss,g,nullptr,err),"full draftless capture reference");
+        check(conversation_snapshot_capture_bytes(reuse,view,ss,g,nullptr,peak,err),"admit an incremental draftless capture");
+        check(conversation_snapshot_save(incremental,view,ss,g,nullptr,err,std::move(reuse),&reused),"incremental draftless capture");
         check(reused>0 && incremental.bytes()<=peak && equal(incremental.kv[0],fresh.kv[0]) &&
-              incremental.live.state_a==fresh.live.state_a,"an incremental stage capture reuses pages and equals a full one");
-        SavedConversation split_image=stage;
-        split_image.stage_images.push_back(stage);
-        check(!conversation_snapshot_validate(split_image,ss,g,draft.state,err),
-              "a layer split's image is refused by the whole-session form");
-        ConversationKvReuse wrong{a.kv,65,65,{}};
-        check(!conversation_snapshot_capture_bytes(wrong,view,ss,g,nullptr,peak,err),"a draft image's K/V is not a stage's reuse");
+              incremental.live.state_a==fresh.live.state_a,"an incremental draftless capture reuses pages and equals a full one");
+        ConversationKvReuse wrong{a.kv,65,65};
+        check(!conversation_snapshot_capture_bytes(wrong,view,ss,g,nullptr,peak,err),"a draft image's K/V is not a draftless reuse");
     }
-    check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A after stage images");
+    check(conversation_snapshot_restore(a,ss,g,&draft.state,err)==ConversationRestore::restored,"restore A after the draftless images");
     check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"restore early running checkpoint");
     std::vector<uint8_t> spare(sizes.dead);
     cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,sizes.dead,cudaMemcpyDeviceToHost));

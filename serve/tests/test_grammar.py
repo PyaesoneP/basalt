@@ -375,7 +375,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "notes": [], "warning": "", "error": ""}
+ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "warning": "", "error": ""}
 
 
 class EngineStart(unittest.TestCase):

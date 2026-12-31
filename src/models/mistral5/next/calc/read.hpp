@@ -1,0 +1,52 @@
+// src/models/mistral5/next/calc/read.hpp - a long prompt read as programs: in groups of chunks, a group block by block.
+//
+// A group's rows (the residual streams) wait in RAM between the passes; a pass runs one block over all of the group's
+// chunks, so the block's layer of experts is copied into the card once for all of them. The DeltaProduct states and the
+// caches advance chunk after chunk in every pass, as they do when a prompt is read chunk by chunk.
+//
+// The routed experts run for runs of chunks: a block's experts read the streams before its mixer, so the pass before
+// computes their inputs as each chunk leaves it, and the pass runs a run's experts before the run's first chunk. A chunk of
+// a window's rows or fewer runs its experts itself, as a window does.
+#pragma once
+
+#include "models/mistral5/next/calc/forward.hpp"
+#include "models/mistral5/next/calc/memory.hpp"
+#include "next/calc/read_plan.hpp"
+
+#include <vector>
+
+namespace basalt::mistral5 {
+using next::Chunk;
+using next::ReadGroup;
+
+/// The parts a layer of experts is copied in, kReadGroup experts each.
+inline int expert_parts(const Spec& s) { return (s.experts + kReadGroup - 1) / kReadGroup; }
+
+/// The group's inputs as the card reads them: [chunk][io_stride].
+std::vector<int32_t> group_inputs(const int32_t* tokens, const ReadGroup& g, int rows);
+
+/// What a read's programs work with beside the card's buffers.
+struct ReadPlan {
+    const ReadBuffers& b;
+    const Scratch& one;              ///< a scratch of one row (the drafter's)
+    const Settings& set;
+    float* ram = nullptr;            ///< the group's rows between passes, a chunk's at chunk * rows
+    std::vector<uint8_t*> stops;     ///< RAM for the running state at each stop, laid out as running_layout says
+};
+
+/// A conversation's running state in one piece: the DeltaProduct states, the convolutions' last inputs, the last row's
+/// final state (with a drafter).
+struct RunningLayout {
+    size_t states = 0, tails = 0, last = 0;   ///< bytes of each
+    size_t bytes() const { return states + tails + last; }
+};
+RunningLayout running_layout(const Spec& s, bool drafts);
+
+/// The first block's experts' inputs of every chunk, before the group's first pass (empty when it has no experts).
+next::Program first_inputs_program(const Card& c, const ReadPlan& r, const ReadGroup& g, const std::vector<Overlay>& pictures);
+/// Block `at` over the group's chunks.
+next::Program pass_program(const Card& c, const ReadPlan& r, const ReadGroup& g, size_t at, const std::vector<Overlay>& pictures);
+/// The expert layer that block `at` or the first after it reads (-1: none).
+int next_expert_layer(const Weights& w, size_t at);
+
+}  // namespace basalt::mistral5

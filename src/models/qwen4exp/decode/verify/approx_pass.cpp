@@ -72,10 +72,6 @@ bool Verifier::approx_open(std::string& err) {
     if (ap_ != nullptr) return true;
     const ModelGeometry& g = *g_;
     const SessionState& ss = *ss_;
-    if (next_ != nullptr || lb_ != 0 || (le_ >= 0 && le_ != g.n_layers)) {
-        err = "the approximate pass needs every layer on one card";
-        return false;
-    }
     if (!basalt::kernels::hc_fused_supported() || !basalt::models::qwen4exp::shape_is_flash()) {
         err = "the approximate pass needs the fused hyper-connection read (Flash-Next on Blackwell)";
         return false;
@@ -106,7 +102,7 @@ bool Verifier::approx_open(std::string& err) {
         const basalt::kernels::QsaShapes s = shapes_of(g);
         std::string why;
         if (!basalt::kernels::qsa_dec_fused_supported(s)) why = "the fused query post does not take this shape";
-        for (int64_t i = 0; i < ss.qsa_alloc; ++i)
+        for (int64_t i = 0; i < ss.n_qsa; ++i)
             if (const QsaState& st = ss.qsa_states[i];
                 why.empty() && (st.kv_mode != 0 || st.kv_rot || st.kv_hybrid || st.kv_q4))
                 why = "it needs every page in VRAM and an unrotated cache";
@@ -280,7 +276,7 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
             dense_proj(2, wg->native_type, wg->native_data, a->xq, a->z, (int) N, (int) ZV, n, s);
         }
         DecRecArgs ra;
-        ra.state = ss.gdn_state + (size_t) (a->gdn_idx[(size_t) j] - ss.gdn_ord0) * gdn_floats;
+        ra.state = ss.gdn_state + (size_t) a->gdn_idx[(size_t) j] * gdn_floats;
         ra.qkv = a->qkv; ra.conv_w = (const float*) wc->data; ra.x = a->mixed;
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data; ra.ab_f16 = wa->kind == WeightKind::F16InF32;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = a->z;
@@ -303,7 +299,7 @@ bool Verifier::approx_logits(int64_t l, int n_tok, float* out) {
                         *wiq = need(v, "indexer.q_proj.weight", err), *wqn = need(v, "attn_q_norm.weight", err),
                         *wiqn = need(v, "indexer.q_norm.weight", err);
         if (!wq || !wo || !wiq || !wqn || !wiqn) return false;
-        const QsaState& st = ss.qsa_states[(size_t) (a->qsa_idx[(size_t) j] - ss.qsa_ord0)];
+        const QsaState& st = ss.qsa_states[(size_t) a->qsa_idx[(size_t) j]];
         const basalt::kernels::QsaShapes qs = shapes_of(g);
         const int64_t NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads, ID = g.idx_key_dim;
         dense_proj(8, wq->native_type, wq->native_data, a->xq, a->qfull, (int) N, (int) (NH * 2 * HD), n, s);

@@ -45,7 +45,6 @@ bool rebuild_exl3(uint32_t type, const void* trellis, const void* suh, const voi
 
 int vision(Context& context) {
     auto& o = *context.o;
-    auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -167,7 +166,7 @@ int vision(Context& context) {
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
-        // allocated after the layer-split search (see the carve), and the wiring lands there
+        // allocated with the session, and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
         if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::ng_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
@@ -224,8 +223,6 @@ int vision(Context& context) {
         basalt::log::error("basalt generate", "the parts buffer failed");
         return 1;
     }
-
-    basalt::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
 
     context.ple_table = &ple_table;
     context.vis_enc = &vis_enc;

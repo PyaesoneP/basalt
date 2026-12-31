@@ -2,17 +2,6 @@
 # CMakeLists.txt when BASALT_MODELS has it; its tests are in tests/models/qwen4exp/tests.cmake.
 
 
-
-if(PEER_ADA)
-  set_source_files_properties(
-    src/models/qwen4exp/kernels/dec_moe.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
-endif()
-
 # Match the pinned llama.cpp CUDA arithmetic contract for these kernels.
 set_source_files_properties(
     src/models/qwen4exp/kernels/native_gr_norm.cu
@@ -34,9 +23,6 @@ set_source_files_properties(
 
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
   src/models/qwen4exp/load/engine_local.cpp
-  src/models/qwen4exp/load/peers.cpp
-  src/models/qwen4exp/load/split.cpp
-  src/models/qwen4exp/serve/probe_peer.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -49,7 +35,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/token_path.cpp
   src/models/qwen4exp/load/resident_plan.cpp
   src/models/qwen4exp/load/resident_load.cpp
-  src/models/qwen4exp/load/prompt_split.cpp
   src/models/qwen4exp/load/dispatch.cpp
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
@@ -66,7 +51,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_read.cpp
-  src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/prompt_windows.cpp
   src/models/qwen4exp/serve/qfn_decode.cpp
   src/models/qwen4exp/serve/slot_session.cpp
@@ -88,10 +72,6 @@ target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_q
 add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
 target_link_libraries(basalt-plan PRIVATE plan)
 
-add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
-
-target_link_libraries(basalt-device PRIVATE core)
-
 add_executable(basalt-load src/models/qwen4exp/plan/load_main.cpp)
 target_link_libraries(basalt-load PRIVATE core kernels)
 
@@ -100,10 +80,6 @@ target_link_libraries(basalt-load PRIVATE core kernels)
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
   src/models/qwen4exp/kernels/s_gemv.cu
   src/models/qwen4exp/kernels/router_top10.cu
   src/models/qwen4exp/kernels/rope.cu
@@ -144,6 +120,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/mid_chain.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
+  src/models/qwen4exp/kernels/hc_fused_2048.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/f16_bf16.cu)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)   # kernels_cpu: the FP8 n-gram rows decode with fp8block
@@ -166,11 +143,8 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/verify/expert_execution.cpp
   src/models/qwen4exp/decode/verify/expert_plan.cpp
   src/models/qwen4exp/decode/verify/expert_resources.cpp
-  src/models/qwen4exp/decode/verify/gdn_split.cpp
   src/models/qwen4exp/decode/verify/hc8.cpp
-  src/models/qwen4exp/decode/verify/head_split.cpp
   src/models/qwen4exp/decode/verify/lifecycle.cpp
-  src/models/qwen4exp/decode/verify/pipeline.cpp
   src/models/qwen4exp/decode/verify/profile.cpp
   src/models/qwen4exp/decode/verify/projection.cpp
   src/models/qwen4exp/decode/verify/record.cpp
@@ -201,13 +175,15 @@ target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
-add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu src/models/qwen4exp/prefill/kernels.cu
+add_library(model_qwen4exp_prompt_kernels STATIC src/models/qwen4exp/prefill/kernels.cu)
+target_include_directories(model_qwen4exp_prompt_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_qwen4exp_prompt_kernels PUBLIC model_qwen4exp_kernels ${_gpu_runtime_target})
+add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu
   src/models/qwen4exp/prefill/lifecycle.cpp
   src/models/qwen4exp/prefill/refill.cpp
   src/models/qwen4exp/prefill/layout.cpp
   src/models/qwen4exp/prefill/projection.cpp
   src/models/qwen4exp/prefill/draft_kv.cpp
-  src/models/qwen4exp/prefill/peer.cpp
   src/models/qwen4exp/prefill/pipeline.cpp
   src/models/qwen4exp/prefill/statistics.cpp
   src/models/qwen4exp/prefill/run.cpp
@@ -226,16 +202,15 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/expert_mmq.cpp
   src/models/qwen4exp/prefill/expert_fp4.cpp
   src/models/qwen4exp/prefill/expert_fp16.cpp
-  src/models/qwen4exp/prefill/peer_experts.cpp
   src/models/qwen4exp/prefill/expert_stream.cpp
   src/models/qwen4exp/prefill/combine.cpp
-  src/models/qwen4exp/prefill/handoff.cpp)
+  src/models/qwen4exp/prefill/chunk_end.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine model_qwen4exp_prompt_kernels kernels_blas ${_gpu_runtime_target})
 
 target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
 
-target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share)
+target_link_libraries(model_qwen4exp_prefill PUBLIC mmq kernels)
 # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
 # the fused prompt experts: on the MMQ device code, with its flags
 add_library(model_qwen4exp_moe_fused STATIC src/models/qwen4exp/prefill/moe_fused.cu src/models/qwen4exp/prefill/moe_fused_iq.cu)
@@ -245,3 +220,16 @@ target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target}
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)
+
+# the layered engine's Qwen4 family: its calculations, then what carries them out
+add_library(qwen4exp_calc STATIC
+    src/models/qwen4exp/next/calc/draft.cpp src/models/qwen4exp/next/calc/memory.cpp src/models/qwen4exp/next/calc/settings.cpp src/models/qwen4exp/next/calc/spec.cpp src/models/qwen4exp/next/calc/steering.cpp
+    src/models/qwen4exp/next/calc/weights.cpp src/models/qwen4exp/next/calc/window.cpp src/models/qwen4exp/next/calc/staging.cpp
+    src/models/qwen4exp/next/calc/state.cpp src/models/qwen4exp/next/calc/ngrams.cpp
+    src/models/qwen4exp/next/calc/read.cpp src/models/qwen4exp/next/calc/read_sizes.cpp src/models/qwen4exp/next/calc/expert_rows.cpp
+    src/models/qwen4exp/next/calc/ahead.cpp src/models/qwen4exp/next/calc/warm.cpp src/models/qwen4exp/next/calc/pictures.cpp)
+target_link_libraries(qwen4exp_calc PUBLIC next_calc vision_core model_qwen4exp_kernels model_qwen4exp_prompt_kernels prefill_fp4 kernels kernels_blas kernels_cpu core)
+add_library(qwen4exp_act STATIC src/models/qwen4exp/next/act/model.cpp src/models/qwen4exp/next/act/ngrams.cpp src/models/qwen4exp/next/act/vector_file.cpp
+    src/models/qwen4exp/next/act/ahead.cpp src/models/qwen4exp/next/act/warm.cpp src/models/qwen4exp/next/act/tower.cpp
+    src/models/qwen4exp/next/act/experts.cpp src/models/qwen4exp/next/act/reader.cpp src/models/qwen4exp/next/act/ngram_slices.cpp src/models/qwen4exp/next/act/session.cpp src/models/qwen4exp/next/act/entry.cpp)
+target_link_libraries(qwen4exp_act PUBLIC qwen4exp_calc next_act tiers kernels_cpu tokenizer vision_cuda ${_gpu_runtime_target})

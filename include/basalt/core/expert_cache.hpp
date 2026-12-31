@@ -56,6 +56,14 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
+/// The experts a filled VRAM tier holds.
+struct CardExperts {
+    int64_t slots = 0;
+    std::vector<int32_t> slot_of;   ///< [layer * n_expert + expert] its slot, or kNotResident
+    bool filled = false;            ///< every one of them has landed
+    std::vector<const uint8_t*> at = {};   ///< [slot] its bytes on the card, to copy from (empty: the files are read again)
+};
+
 class ExpertCache {
 public:
     static constexpr uint64_t kReadPast = 4096;   ///< bytes after the last slot of open_sized's arena (the kernels' last loads)
@@ -202,6 +210,8 @@ public:
 
     /// Slots filled so far, for the startup report.
     int64_t fills() const { return fills_.load(); }
+    /// What the cache holds, as data (no slots when it is not open).
+    CardExperts held() const { return {valid() ? slots() : 0, residency_, fills() == resident()}; }
     /// `n` slots were filled from outside (the loader writes the slots itself).
     void note_filled(int64_t n) { fills_.fetch_add(n); }
 

@@ -203,7 +203,8 @@ public:
     /// one PleReader and the rows arrive as 4 KiB page reads; a filesystem without unbuffered reads falls back to the
     /// read-only mappings (`Mmap`, `--ple-io ram`), which serve the same rows.
     bool open_fp8(const std::string& index_text, const std::string& source, std::string& err, const PleIoOptions& io);
-    /// The hash constants of the open table: the index's for an FP8 table, the artifact's otherwise.
+    /// The hash constants of the open table: its index's for an FP8 one, those of the file's metadata for one among a
+    /// file's tensors.
     PleConsts consts() const;
     void close();
     bool is_open() const;

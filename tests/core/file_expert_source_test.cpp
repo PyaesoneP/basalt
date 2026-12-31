@@ -321,7 +321,7 @@ void test_complement_plan() {
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
-    require(make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {1, 2}}, {}, offsets, bytes, error), error);
+    require(make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {1, 2}}, offsets, bytes, error), error);
     require(bytes == 16 && offsets == std::vector<uint64_t>{0, kNoCacheComplement, 3, 6, 11, kNoCacheComplement},
             "wrong compact offsets for variable native layer sizes");
     const uint8_t resident[16] = {}, mapped[5] = {};
@@ -329,18 +329,16 @@ void test_complement_plan() {
             "GPU-resident expert lost mmap fallback");
     require(cache_complement_blob_or_fallback(4, offsets, resident, mapped) == resident + 11,
             "CPU miss did not use resident complement");
-    require(!make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {0, 1}}, {}, offsets, bytes, error)
+    require(!make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {0, 1}}, offsets, bytes, error)
             && offsets.empty() && bytes == 0, "duplicate pair accepted");
-    require(!make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}}, {{0, 1}}, offsets, bytes, error),
-            "overlapping tiers accepted");
-    require(!make_cache_complement_plan(2, 3, {3, 5}, {{2, 0}}, {}, offsets, bytes, error),
+    require(!make_cache_complement_plan(2, 3, {3, 5}, {{2, 0}}, offsets, bytes, error),
             "out-of-range pair accepted");
-    require(!make_cache_complement_plan(2, 3, {0, 5}, {}, {}, offsets, bytes, error), "zero-size layer accepted");
+    require(!make_cache_complement_plan(2, 3, {0, 5}, {}, offsets, bytes, error), "zero-size layer accepted");
 
     // An odd-sized layer must not take the following page-sized experts off the page grid.
     constexpr uint64_t page = 4096;
     require(make_cache_complement_plan(3, 3, {page, cache_complement_stride(page + 64, page), page},
-                                        {{1, 0}, {1, 2}}, {}, offsets, bytes, error), error);
+                                        {{1, 0}, {1, 2}}, offsets, bytes, error), error);
     std::vector<uint64_t> starts;
     for (uint64_t off : offsets)
         if (off != kNoCacheComplement) starts.push_back(off);
@@ -484,7 +482,7 @@ void test_resident_exchange() {
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
-    require(make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {1, 2}}, {}, offsets, bytes, error), error);
+    require(make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {1, 2}}, offsets, bytes, error), error);
     const std::vector<uint64_t> before = offsets;
     // (1,0) moves into the GPU, (1,2) leaves it: (1,2) takes (1,0)'s bytes' place
     require(exchange_cache_complement(offsets, 3, 5), "a valid exchange was refused");

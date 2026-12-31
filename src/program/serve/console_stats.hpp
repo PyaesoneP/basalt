@@ -10,8 +10,8 @@
 //       the map's sample: `homes` one digit per sampled expert (core::ExpertHome), `routed` its lookups since the last
 //       XMAP line
 //
-// The expert counts are those of DONE: `lookups` the main card or the CPU served, `hits` the main card's share of
-// them, `offloaded` what a bus copy or another card served, `files` the lookups read from the pack file.  A window
+// The expert counts are those of DONE: `lookups` the VRAM or the CPU served, `hits` the VRAM's share of
+// them, `offloaded` what the GPU read over PCIe, `files` the lookups read from the pack file.  A window
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 

@@ -1,18 +1,17 @@
 #if !(defined(__x86_64__) || defined(_M_X64))   // (x86 defines it below, inside its guard)
-// the band GEMM's chunk width, defined here because the uses are outside the AVX-512 guard
+// the band GEMM's chunk width, defined here because the uses are outside the x86 guard
 constexpr int kGemmK = 256;
 #endif
 // Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17).
 // Ported into Basalt (THIRD_PARTY_LICENSES); changes are in the git history of this file.
 // src/kernels/cpu/exl3_cpu.cpp - EXL3 routed experts on the CPU (see include/basalt/kernels/cpu/exl3_cpu.hpp).
 //
-// The vector kernels follow exllamav3's CPU expert kernel (MIT, turboderp - exllamav3_ext/cpu/moe_mul1.cpp, its
-// AVX-512 BW and AVX2 tiers): a tile row's 16 states come out of the tile's words with cross-lane permutes and a
+// The vector kernel follows exllamav3's CPU expert kernel (MIT, turboderp - exllamav3_ext/cpu/moe_mul1.cpp, its
+// AVX2 tier): a tile row's 16 states come out of the tile's words with cross-lane permutes and a
 // per-lane funnel shift from compile-time tables, the codebook product's bytes are added with vpmaddubsw against ones
 // and vpmaddwd against ones.  Unlike there, the activations stay F32 (no int8 rows) and the affine offset is the
 // device's FP16 constant, so the CPU lane computes what the device kernels compute up to the FP16 rounding of each
-// weight.  The AVX-512 and AVX2 tiers do the same FMAs in the same order: they give the same bits (the bands,
-// the split-K pieces, the GEMM's sums and the vectorised transforms alike).
+// weight.
 #include "basalt/kernels/vendor/exl3/exl3_cpu.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -36,15 +35,12 @@ constexpr int kGemmK = 256;
 #endif
 
 #if defined(EXL3_X86) && (defined(__GNUC__) || defined(__clang__))
-#define EXL3_AVX512 __attribute__((target("avx512f,avx512bw,fma")))
 #define EXL3_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define EXL3_AVX2_INLINE __attribute__((target("avx2,fma,f16c"), always_inline)) inline
 #elif defined(_MSC_VER)
-#define EXL3_AVX512
 #define EXL3_AVX2
 #define EXL3_AVX2_INLINE __forceinline
 #else
-#define EXL3_AVX512
 #define EXL3_AVX2
 #define EXL3_AVX2_INLINE inline
 #endif
@@ -157,341 +153,9 @@ void band_scalar(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, 
 // band_gemm's chunk of inputs (see below); outside the x86 section, as exl3_cpu_gemm_scratch() sizes by it on any CPU
 constexpr int kGemmK = 256;
 
-// ---------------------------------------------------------------- AVX-512
 #if defined(EXL3_X86)
-template <int K>
-EXL3_AVX512 inline __m512i gather_words(const RowTab<K>& T, const int32_t (&idx)[16][16], const uint16_t* hi, int r,
-                                        __m512i p0, __m512i p1, __m512i p2, __m512i p3) {
-    const __m512i ix = _mm512_loadu_si512((const void*) idx[r]);
-    __m512i v = _mm512_permutex2var_epi32(p0, ix, p1);
-    if constexpr (8 * K > 32) {
-        if (hi[r] != 0) v = _mm512_mask_blend_epi32((__mmask16) hi[r], v, _mm512_permutex2var_epi32(p2, ix, p3));
-    }
-    (void) T;
-    return v;
-}
-
-template <int K>
-EXL3_AVX512 void band_avx512(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
-    constexpr int W = 8 * K;
-    static constexpr RowTab<K> T = make_rowtab<K>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    __m512 acc[8];
-    for (int t = 0; t < 8; ++t) acc[t] = _mm512_setzero_ps();
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        // the band's 8 tiles of this slice are contiguous; the next slices' are one row of tiles on
-        const char* pf = (const char*) (row + 4 * row_words);
-        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        const float* xk = xh + ks * 16;
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t* w = row + t * W;
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-            __m512 a = acc[t];
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512i bs = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16);
-                a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(bs), _mm512_set1_ps(xk[r]), a);
-            }
-            acc[t] = a;
-        }
-    }
-    for (int t = 0; t < 8; ++t) _mm512_storeu_ps(out + t * 16, acc[t]);
-}
-
-// band_avx512 for N activations at once (xh[i] -> out[i]), as exllamav3's CPU kernel takes up to 4 token rows: each
-// tile row's 16 states are pulled out and byte-summed once, then one FMA per activation - activation i's FMAs are
-// band_avx512's for it alone, in its order, so out[i] is the same bit for bit.  An extra activation costs one FMA of
-// the row's ~12 instructions.  (The tiles' accumulators live in memory, loaded once a tile and slice as there: only
-// the N of the tile in hand take registers.)
-template <int K, int N>
-EXL3_AVX512 void band_avx512_n(const Exl3Part& m, const float* const* xh, int tc0, int ks0, int ks1,
-                               float* const* out /* N x 128 */) {
-    constexpr int W = 8 * K;
-    static constexpr RowTab<K> T = make_rowtab<K>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    __m512 acc[8][N];
-    for (int t = 0; t < 8; ++t)
-        for (int i = 0; i < N; ++i) acc[t][i] = _mm512_setzero_ps();
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const char* pf = (const char*) (row + 4 * row_words);
-        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        const float* xk[N];
-        for (int i = 0; i < N; ++i) xk[i] = xh[i] + ks * 16;
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t* w = row + t * W;
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-            __m512 a[N];
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) a[i] = acc[t][i];
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512 f = _mm512_cvtepi32_ps(
-                    _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16));
-#pragma GCC unroll 8
-                for (int i = 0; i < N; ++i) a[i] = _mm512_fmadd_ps(f, _mm512_set1_ps(xk[i][r]), a[i]);
-            }
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) acc[t][i] = a[i];
-        }
-    }
-    for (int i = 0; i < N; ++i)
-        for (int t = 0; t < 8; ++t) _mm512_storeu_ps(out[i] + t * 16, acc[t][i]);
-}
-
-// rows_avx512_n: slices [ks0, ks1) of the tile columns [t0, t1) - a split-K piece, or a run of its columns - for N
-// activations (xh[i] -> acc[i], indexed by column; columns 16 t0 .. 16 t1 overwritten).  The tile rows are read in
-// memory order, where a band's tiles are 1 KB runs a whole tile row apart: 40 threads of a 2-socket Xeon 6152 read a K4
-// expert from DRAM in 0.14 ms in pieces, 0.21 in bands (~90 vs ~60 GB/s), the kernel the same.  A tile's 16 sums per
-// activation live in acc between slices; each row's decode and FMAs are band_avx512's, so acc[i] is the N = 1 call's
-// for xh[i] alone, bit for bit, whatever the columns' run.  The prefetch runs 16 tiles ahead in the job's own order
-// (into the next slice past the run's end, not the next job's columns)
-template <int K, int N>
-EXL3_AVX512 void rows_avx512_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
-                               float* const* acc) {
-    constexpr int W = 8 * K;
-    static constexpr RowTab<K> T = make_rowtab<K>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    for (int i = 0; i < N; ++i)
-        for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[i] + c, _mm512_setzero_ps());
-    const int span = t1 - t0;
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        float xk[N][16];
-        for (int i = 0; i < N; ++i)
-            for (int r = 0; r < 16; ++r) xk[i][r] = xh[i][ks * 16 + r];
-        for (int t = t0; t < t1; ++t) {
-            const uint32_t* w = row + (size_t) t * W;
-            const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W;
-            for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-            __m512 a[N];
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + t * 16);
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512 f = _mm512_cvtepi32_ps(
-                    _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16));
-#pragma GCC unroll 8
-                for (int i = 0; i < N; ++i) a[i] = _mm512_fmadd_ps(f, _mm512_set1_ps(xk[i][r]), a[i]);
-            }
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
-        }
-    }
-}
-
-// band_gemm: a band's byte-sum products for many activations - each chunk of kGemmK inputs decoded ONCE into F32
-// (wc, in L2), then multiplied as a GEMM: tiles of TB activations x 64 columns, the sums in registers, two FMAs a
-// load.  The prompt path's CPU rows, where an expert serves tens to hundreds of tokens: one decode (~6 instructions a
-// 16-weight row) for all of them instead of one per kExl3CpuMaxN.  (kGemmK is defined above the AVX-512 section.)
-
-template <int K>
-EXL3_AVX512 void decode_chunk(const Exl3Part& m, int tc0, int ks0, int ks1, float* wc /* (ks1 - ks0) 16 x 128 */) {
-    constexpr int W = 8 * K;
-    static constexpr RowTab<K> T = make_rowtab<K>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const size_t row_words = (size_t) (m.n / 16) * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const char* pf = (const char*) (row + 4 * row_words);
-        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        float* wr = wc + (size_t) (ks - ks0) * 16 * 128;
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t* w = row + t * W;
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512i bs =
-                    _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16);
-                _mm512_store_ps(wr + r * 128 + t * 16, _mm512_cvtepi32_ps(bs));
-            }
-        }
-    }
-}
-
-// acc[t][0..128) += sum_{k < kr} x[t][k] wc[k][..] for TB activations
-template <int TB>
-EXL3_AVX512 void gemm_tile(const float* wc, int kr, const float* const* x, float* const* acc) {
-    for (int cb = 0; cb < 128; cb += 64) {
-        __m512 a[TB][4];
-        for (int t = 0; t < TB; ++t)
-            for (int j = 0; j < 4; ++j) a[t][j] = _mm512_loadu_ps(acc[t] + cb + j * 16);
-        const float* w = wc + cb;
-        for (int k = 0; k < kr; ++k, w += 128) {
-            const __m512 w0 = _mm512_load_ps(w), w1 = _mm512_load_ps(w + 16), w2 = _mm512_load_ps(w + 32),
-                         w3 = _mm512_load_ps(w + 48);
-#pragma GCC unroll 8
-            for (int t = 0; t < TB; ++t) {
-                const __m512 xv = _mm512_set1_ps(x[t][k]);
-                a[t][0] = _mm512_fmadd_ps(xv, w0, a[t][0]);
-                a[t][1] = _mm512_fmadd_ps(xv, w1, a[t][1]);
-                a[t][2] = _mm512_fmadd_ps(xv, w2, a[t][2]);
-                a[t][3] = _mm512_fmadd_ps(xv, w3, a[t][3]);
-            }
-        }
-        for (int t = 0; t < TB; ++t)
-            for (int j = 0; j < 4; ++j) _mm512_storeu_ps(acc[t] + cb + j * 16, a[t][j]);
-    }
-}
-
-// nb bands from tile column tc0 (acc[t]: the activation's 128 nb outputs from there): each chunk of the inputs is
-// taken for every band in turn, so the activations' chunk (n x kGemmK floats) comes from L2 for the nb bands - an
-// expert's rows are its own tokens, and with a job a band they came from DRAM again for every band (~16x the
-// expert's weights in bytes)
-template <int K>
-EXL3_AVX512 void band_gemm_avx512(const Exl3Part& m, const float* const* xh, int n, int tc0, int nb,
-                                  float* const* acc, float* wc) {
-    constexpr int KS = kGemmK / 16;
-    constexpr int TB = 6;   // 24 sums + 4 weights + the activation: 29 of the 32 registers
-    for (int t = 0; t < n; ++t) std::memset(acc[t], 0, (size_t) nb * 128 * sizeof(float));
-    std::vector<float*> ab((size_t) n);
-    for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
-        const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
-        for (int bb = 0; bb < nb; ++bb) {
-            decode_chunk<K>(m, tc0 + 8 * bb, ks0, ks1, wc);
-            for (int t = 0; t < n; ++t) ab[(size_t) t] = acc[t] + bb * 128;
-            float* const* ap = ab.data();
-            int t = 0;
-            for (; t + TB <= n; t += TB) {
-                const float* xp[TB];
-                for (int i = 0; i < TB; ++i) xp[i] = xh[t + i] + ks0 * 16;
-                gemm_tile<TB>(wc, kr, xp, ap + t);
-            }
-            if (t < n) {   // the last 1..TB-1 activations in one pass too
-                const float* xp[TB];
-                for (int i = 0; i < n - t; ++i) xp[i] = xh[t + i] + ks0 * 16;
-                switch (n - t) {
-                    case 1: gemm_tile<1>(wc, kr, xp, ap + t); break;
-                    case 2: gemm_tile<2>(wc, kr, xp, ap + t); break;
-                    case 3: gemm_tile<3>(wc, kr, xp, ap + t); break;
-                    case 4: gemm_tile<4>(wc, kr, xp, ap + t); break;
-                    default: gemm_tile<5>(wc, kr, xp, ap + t); break;
-                }
-            }
-        }
-    }
-}
-
-// had128 in 8 registers: every butterfly takes the operands the scalar loop takes (a lane's partner by a permute; the
-// lower lane a + b, the upper b's lane t - r = a - b), so the result is had128's bit for bit
-EXL3_AVX512 inline __m512 bfly(__m512 r, __m512 t, __mmask16 upper) {
-    return _mm512_mask_sub_ps(_mm512_add_ps(r, t), upper, t, r);
-}
-EXL3_AVX512 void had128_avx512(float* v) {
-    __m512 r[8];
-    for (int i = 0; i < 8; ++i) r[i] = _mm512_loadu_ps(v + 16 * i);
-    for (int i = 0; i < 8; ++i) {
-        r[i] = bfly(r[i], _mm512_permute_ps(r[i], 0b10110001), (__mmask16) 0xAAAA);              // h = 1
-        r[i] = bfly(r[i], _mm512_permute_ps(r[i], 0b01001110), (__mmask16) 0xCCCC);              // h = 2
-        r[i] = bfly(r[i], _mm512_shuffle_f32x4(r[i], r[i], 0b10110001), (__mmask16) 0xF0F0);   // h = 4
-        r[i] = bfly(r[i], _mm512_shuffle_f32x4(r[i], r[i], 0b01001110), (__mmask16) 0xFF00);   // h = 8
-    }
-    for (int h = 1; h < 8; h <<= 1)   // h = 16, 32, 64: whole registers
-        for (int i = 0; i < 8; i += 2 * h)
-            for (int j = i; j < i + h; ++j) {
-                const __m512 a = r[j], b = r[j + h];
-                r[j] = _mm512_add_ps(a, b);
-                r[j + h] = _mm512_sub_ps(a, b);
-            }
-    const __m512 s = _mm512_set1_ps(0.088388347648f);
-    for (int i = 0; i < 8; ++i) _mm512_storeu_ps(v + 16 * i, _mm512_mul_ps(r[i], s));
-}
-
-// exl3_cpu_prepare_block / exl3_cpu_band_out with the FP16 scales converted 16 at a time (vcvtph2ps: exact, as
-// f32_from_f16) and the block's sum in eight double lanes
-EXL3_AVX512 float prepare_block_avx512(const uint16_t* suh, const float* x, float* xh) {
-    for (int i = 0; i < 128; i += 16) {
-        const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (suh + i)));
-        _mm512_storeu_ps(xh + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), sc));
-    }
-    had128_avx512(xh);
-    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
-    for (int i = 0; i < 128; i += 16) {
-        s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm256_loadu_ps(xh + i)));
-        s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm256_loadu_ps(xh + i + 8)));
-    }
-    return (float) _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
-}
-EXL3_AVX512 void band_out_avx512(const float* acc, float ki, float kz, const uint16_t* svh, float* y) {
-    const __m512 vk = _mm512_set1_ps(ki), vz = _mm512_set1_ps(kz);
-    for (int i = 0; i < 128; i += 16) _mm512_storeu_ps(y + i, _mm512_fmadd_ps(_mm512_loadu_ps(acc + i), vk, vz));
-    had128_avx512(y);
-    for (int i = 0; i < 128; i += 16) {
-        const __m512 sc = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (svh + i)));
-        _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_loadu_ps(y + i), sc));
-    }
-}
-
 // ---------------------------------------------------------------- AVX2
-// The AVX-512 tier on 8-lane registers, a tile row's 16 columns as two halves of 8 (after exllamav3's AVX2 tier).
+// A tile row's 16 columns as two halves of 8 (after exllamav3's AVX2 tier).
 // Column c' of a half reads the tile's words K c' + base (mod 8K) - its 8 words lie in one residue class of the word
 // index mod K, and its funnel shift is the same for all 8 (the layout's row-shift invariant).  So each tile's K
 // registers are regrouped once into its K classes, and every half's gather is then ONE vpermd of a class register
@@ -499,8 +163,7 @@ EXL3_AVX512 void band_out_avx512(const float* acc, float ki, float kz, const uin
 // takes each class lane from exactly one register (blends only), K 2 / 4 / 8 are shuffles / a 4x4 / an 8x8 transpose,
 // K 6 a permute and a blend per register.  exllamav3 gets the same single permute from a planar order repacked at load
 // (`_copy_repacked`); here the regrouping costs a few register ops a tile and the RAM tier and the GPUs keep the
-// tiles as they are.  The shifts are immediates, and the byte sum and the FMA are the AVX-512 tier's, lane for lane
-// in the same (slice, row) order: the two tiers give the same bits.
+// tiles as they are.  The shifts are immediates, and the FMAs run in (slice, row) order.
 
 // the lane of tile word w in its class register (class w % K; avx2_classes builds them)
 constexpr int avx2_slot(int K, int w) {
@@ -720,7 +383,7 @@ EXL3_AVX2 void band_avx2(const Exl3Part& m, const float* xh, int tc0, int ks0, i
     }
 }
 
-// band_avx2 for N activations at once, as band_avx512_n: a half row's states summed once, then one FMA per
+// band_avx2 for N activations at once: a half row's states summed once, then one FMA per
 // activation - activation i's FMAs are band_avx2's for it alone, in its order, so out[i] is the same bit for bit.
 // Up to 3 activations both halves of a tile at once (2N accumulators, one broadcast a row and activation); more, a
 // tile's halves one after the other (N accumulators, not 2N: 16 registers) - 2 activations 1.55 -> 1.34 ms an
@@ -797,9 +460,9 @@ EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, i
         }
 }
 
-// #188's split-K piece (rows_avx512_n) on the AVX2 tier: slices [ks0, ks1) of EVERY column for N activations, the
+// The split-K piece: slices [ks0, ks1) of EVERY column for N activations, the
 // tile rows in memory order, a tile's sums in acc between slices; each row's decode and FMAs are band_avx2's, so acc[i]
-// is the band kernel's for its columns and xh[i] alone, bit for bit (and rows_avx512_n's)
+// is the band kernel's for its columns and xh[i] alone, bit for bit
 template <int K, int N>
 EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
                            float* const* acc) {
@@ -845,9 +508,9 @@ EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, i
     }
 }
 
-// #188's band GEMM (decode_chunk + gemm_tile) on the AVX2 tier: a chunk of a band's byte sums decoded once into F32,
+// The band GEMM: a chunk of a band's byte sums decoded once into F32,
 // then TB activations x 32 columns a pass, the sums in registers (12 of the 16 with TB 3) - each column's FMAs in the
-// band kernel's order (k ascending; x w + a as band_avx2's s x + a), so the same bits as gemm_tile on AVX-512
+// band kernel's order (k ascending; x w + a as band_avx2's s x + a)
 template <int K, int R>
 EXL3_AVX2_INLINE void avx2_decode_rows(const __m256i (&C)[K], float* wr, int t, const Avx2Consts& k) {
     if constexpr (R < 16) {
@@ -949,10 +612,8 @@ EXL3_AVX2 void had128_avx2(float* v) {
     for (int i = 0; i < 16; ++i) _mm256_storeu_ps(v + 8 * i, _mm256_mul_ps(r[i], s));
 }
 
-// prepare_block_avx512 / band_out_avx512 on the AVX2 tier, the same operations in the same order: the FP16 scales by
-// vcvtph2ps (exact), the block's sum in the same eight double lanes (lanes 0-7 of the 16-float steps' first half, 8-15
-// of the second, added) and reduced as GCC's _mm512_reduce_add_pd does (upper four + lower four, then the two pairs,
-// then the last two), band_out's FMA - the same bits as the AVX-512 tier
+// The FP16 scales by vcvtph2ps (exact), the block's sum in eight double lanes (lanes 0-7 of the 16-float steps' first
+// half, 8-15 of the second, added), reduced upper four + lower four, then the two pairs, then the last two
 EXL3_AVX2 float prepare_block_avx2(const uint16_t* suh, const float* x, float* xh) {
     for (int i = 0; i < 128; i += 8) {
         const __m256 sc = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (suh + i)));
@@ -981,7 +642,7 @@ EXL3_AVX2 void band_out_avx2(const float* acc, float ki, float kz, const uint16_
     }
 }
 
-// half codes on AVX2 (and on AVX-512 CPUs: the class regrouping above needs integer K): a tile's W <= 28 words sit in
+// half codes on AVX2 (the class regrouping above needs integer K): a tile's W <= 28 words sit in
 // NR = W / 8 rounded up registers, loaded once; each lane's word (the RowTab's index) is picked with one vpermd per
 // register and blends on the index's bits 3 and 4 - no gather instructions, which are slow on recent Intel cores.
 // Then the per-lane funnel shift and the byte sums as the integer-K kernels take them.  One band (8 tiles) for n
@@ -1046,33 +707,6 @@ EXL3_AVX2 void band_avx2_half(const Exl3Part& m, const float* const* xh, int n, 
     }
 }
 
-// AVX-512 F and BW with FMA, the OS saving the state
-bool cpu_avx512_exl3() {
-    unsigned r[4] = {0, 0, 0, 0};
-    auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-        int x[4];
-        __cpuidex(x, (int) leaf, (int) sub);
-        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-        __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-    };
-    cpuid(0, 0);
-    if (r[0] < 7) return false;
-    cpuid(1, 0);
-    if (!((r[2] >> 27) & 1u) || !((r[2] >> 12) & 1u)) return false;   // OSXSAVE, FMA
-#if defined(_MSC_VER)
-    const unsigned long long xcr0 = _xgetbv(0);
-#else
-    unsigned lo = 0, hi = 0;
-    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-    if ((xcr0 & 0xE6) != 0xE6) return false;   // the OS saves the AVX-512 state
-    cpuid(7, 0);
-    return ((r[1] >> 16) & 1u) && ((r[1] >> 30) & 1u);   // AVX-512F, AVX-512BW
-}
 // F16C (the AVX2 tier's FP16 scale conversions; every AVX2 CPU has it, asked anyway)
 bool cpu_f16c() {
     unsigned r[4] = {0, 0, 0, 0};
@@ -1087,23 +721,12 @@ bool cpu_f16c() {
 }
 #endif
 
-// the tiers this CPU runs (bit t: tier t - 0 scalar, 1 AVX2 + FMA + F16C, 2 AVX-512 F/BW), and the one the lane takes:
-// the widest
-int tier_mask() {
-    static const int mask = [] {
-        int t = 1;
-#if defined(EXL3_X86)
-        if (cpu_avx2_ok() && cpu_f16c()) t |= 2;
-        if (cpu_avx512_exl3()) t |= 4;
-#endif
-        return t;
-    }();
-    return mask;
-}
+// the widest tier this CPU runs: 0 scalar, 1 AVX2 + FMA + F16C
 int detect_tier() {
-    const int t = tier_mask();
-    if (t & 4) return 2;
-    return (t & 2) ? 1 : 0;
+#if defined(EXL3_X86)
+    if (cpu_avx2_ok() && cpu_f16c()) return 1;
+#endif
+    return 0;
 }
 
 template <int K>
@@ -1115,9 +738,6 @@ void band_on(int tier, const Exl3Part& m, const float* xh, int tc0, int ks0, int
             return;
         }
         band_scalar<K>(m, xh, tc0, ks0, ks1, acc);
-        return;
-    } else if (tier == 2) {
-        band_avx512<K>(m, xh, tc0, ks0, ks1, acc);
         return;
     }
     if constexpr (K <= 8) if (tier == 1) {
@@ -1137,16 +757,6 @@ void band_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int t
         if (tier >= 1) {
             band_avx2_half<K>(m, xh, n, tc0, ks0, ks1, acc);
             return;
-        }
-    } else if (tier == 2 && n > 1) {
-        switch (n) {
-            case 2: band_avx512_n<K, 2>(m, xh, tc0, ks0, ks1, acc); return;
-            case 3: band_avx512_n<K, 3>(m, xh, tc0, ks0, ks1, acc); return;
-            case 4: band_avx512_n<K, 4>(m, xh, tc0, ks0, ks1, acc); return;
-            case 5: band_avx512_n<K, 5>(m, xh, tc0, ks0, ks1, acc); return;
-            case 6: band_avx512_n<K, 6>(m, xh, tc0, ks0, ks1, acc); return;
-            case 7: band_avx512_n<K, 7>(m, xh, tc0, ks0, ks1, acc); return;
-            default: band_avx512_n<K, 8>(m, xh, tc0, ks0, ks1, acc); return;
         }
     }
     if constexpr (K <= 8) if (tier == 1 && n > 1) {
@@ -1178,17 +788,6 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
                 band_avx2_half<K>(m, xh, n, c0 / 16, ks0, ks1, a);
             }
             return;
-        }
-    } else if (tier == 2) {
-        switch (n) {
-            case 1: rows_avx512_n<K, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 2: rows_avx512_n<K, 2>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 3: rows_avx512_n<K, 3>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 4: rows_avx512_n<K, 4>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 5: rows_avx512_n<K, 5>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 6: rows_avx512_n<K, 6>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 7: rows_avx512_n<K, 7>(m, xh, ks0, ks1, t0, t1, acc); return;
-            default: rows_avx512_n<K, 8>(m, xh, ks0, ks1, t0, t1, acc); return;
         }
     }
     if constexpr (K <= 8) if (tier == 1) {
@@ -1258,11 +857,8 @@ int exl3_cpu_tier() {
     return tier;
 }
 
-bool exl3_cpu_vector() { return exl3_cpu_tier() > 0; }
-
 float exl3_cpu_prepare_block(const uint16_t* suh, const float* x, float* xh) {
 #if defined(EXL3_X86)
-    if (exl3_cpu_tier() == 2) return prepare_block_avx512(suh, x, xh);
     if (exl3_cpu_tier() == 1) return prepare_block_avx2(suh, x, xh);
 #endif
     for (int i = 0; i < 128; ++i) xh[i] = x[i] * f32_from_f16(suh[i]);
@@ -1289,7 +885,7 @@ void exl3_cpu_band_acc_n(const Exl3Part& m, const float* const* xh, int n, int c
 
 bool exl3_cpu_band_acc_on(int tier, const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                           float* const* acc) {
-    if (tier < 0 || tier > 2 || ((tier_mask() >> tier) & 1) == 0 || n < 1) return false;
+    if (tier < 0 || tier > exl3_cpu_tier() || n < 1) return false;
     if (n == 1) band_acc_tier(tier, m, xh[0], c0, ks0, ks1, acc[0]);
     else band_acc_n_tier(tier, m, xh, n, c0, ks0, ks1, acc);
     return true;
@@ -1329,19 +925,6 @@ size_t exl3_cpu_gemm_scratch() { return (size_t) kGemmK * 128; }
 void exl3_cpu_band_gemm(const Exl3Part& m, const float* const* xh, int n, int c0, int nb, float* const* acc,
                         float* wc) {
 #if defined(EXL3_X86)
-    if (exl3_cpu_tier() == 2) {
-        switch (m.K) {
-            case 1: band_gemm_avx512<1>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 2: band_gemm_avx512<2>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 3: band_gemm_avx512<3>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 4: band_gemm_avx512<4>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 5: band_gemm_avx512<5>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 6: band_gemm_avx512<6>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 7: band_gemm_avx512<7>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            case 8: band_gemm_avx512<8>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            default: break;
-        }
-    }
     if (exl3_cpu_tier() == 1) {
         switch (m.K) {
             case 1: band_gemm_avx2<1>(m, xh, n, c0 / 16, nb, acc, wc); return;
@@ -1368,10 +951,6 @@ void exl3_cpu_rows_acc(const Exl3Part& m, const float* xh, int ks0, int ks1, flo
 void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y) {
     const float ki = k_inv(), kz = k_zero() * xsum;
 #if defined(EXL3_X86)
-    if (exl3_cpu_tier() == 2) {
-        band_out_avx512(acc, ki, kz, m.svh + c0, y);
-        return;
-    }
     if (exl3_cpu_tier() == 1) {
         band_out_avx2(acc, ki, kz, m.svh + c0, y);
         return;

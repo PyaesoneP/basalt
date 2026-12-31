@@ -617,7 +617,7 @@ void recurrence_impl(float* state, const In* h, const float* gate, const float* 
         QkChunk* qk = static_cast<QkChunk*>(work);
         Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
         gdn_prepare_kernel<In, HV><<<(unsigned) (HV * chunks), NTH, 0, s>>>(h, gate, beta, eps, (int) T, qk, ctl);
-        // the shared-memory opt-in is per device (a layer split runs this on several, from different threads)
+        // the shared-memory opt-in is per device, and launches come from different threads
         static std::atomic<bool> attr[64];   // per In instance
         int dev = 0;
         cudaGetDevice(&dev);

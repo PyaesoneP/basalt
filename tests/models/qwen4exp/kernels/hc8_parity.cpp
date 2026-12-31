@@ -4,7 +4,8 @@
 //   1. hc8_gr_read_multi (what fused_gr_read, fused_gr_read_multi and gr_read run for such matrices) against
 //      fused_gr_read_multi on the bf16 matrices (the error the copies add) and on the copies dequantized to bf16 (the
 //      kernels' own error), 1..8 tokens, with and without the pending write and the injection; every token's outputs
-//      bitwise the same whatever the token count and column; gr_read bitwise the one-token read.
+//      bitwise the same whatever the token count and column; gr_read bitwise the one-token read; hc8_read bitwise all
+//      of them.
 //   2. Gemm::bf16_w (the prompt path's product on a copy) against Gemm::bf16 on the bf16 matrix and against a
 //      double-precision product with the copy's exact values, on the prompt path's hc shapes, with a scratch that holds
 //      the whole matrix and with one that slices it (within fp32 rounding: cuBLAS's kernel can change with the width).
@@ -188,6 +189,21 @@ int main(int argc, char** argv) {
             }
             std::printf("  token count / column independence: %s\n", same ? "bitwise" : "DIFFERS");
             expect(same, "token count / column independence");
+            // the same read with its rows side by side and the copies named (hc8_read)
+            cudaMemcpy(o[2].R, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
+            K::HcFusedArgs f;
+            f.T = TM, f.R = f.R_out = o[2].R, f.apply = apply, f.bo_prev = dbo, f.inj_prev = dinj, f.w_norm = dwn, f.eps = EPS;
+            f.q_down = vd.q, f.s_down = vd.s, f.q_up = vu.q, f.s_up = vu.s;
+            if (inject) f.q_inject = vi.q, f.s_inject = vi.s, f.inject_out = o[2].io;
+            f.lo = o[2].lo, f.rs = o[2].rs, f.xn = o[2].xn, f.mixed = o[2].mix;
+            K::hc8_read(f, N, HC, LR, nullptr);
+            cudaDeviceSynchronize();
+            const float* const p3[5] = {o[2].mix, o[2].lo, o[2].io, o[2].rs, o[2].R};
+            bool named = true;
+            for (int k = 0; k < 5; ++k)
+                if (k != 2 || inject) named = named && std::memcmp(get(p3[k], n[k]).data(), h0[k].data(), n[k] * 4) == 0;
+            std::printf("  hc8_read: %s\n", named ? "bitwise" : "DIFFERS");
+            expect(named, "hc8_read against hc8_gr_read_multi");
         }
     {   // gr_read on the copies: the one-token read
         const K::GrShapes gs{N, HC, LR};

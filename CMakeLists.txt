@@ -19,9 +19,6 @@ endif()
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
 option(WERROR "Treat compiler warnings as errors" OFF)
-# Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
-# allows a non-Blackwell card to serve as the expert tier, but adds build time.
-option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 # EXL3 (exllamav3) weights: the vendored kernel family and the engine lanes that run it (dense, head, routed experts,
 # prefill). ON by default; the engines' loaders refuse EXL3 tensors when the build has it OFF (exl3_native.hpp's
 # enabled() is false and every launch throws).
@@ -37,8 +34,6 @@ include(cmake/testing.cmake)
 # explicitly for the host-side programs that call the runtime themselves
 find_package(CUDAToolkit REQUIRED)
 # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
-# When PEER_ADA is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile
-# for sm_89 (Ada) so a non-Blackwell card can serve as the expert tier.
 # cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: 12.0.
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
@@ -55,11 +50,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 
 # The vector-extension flags per file. The run-time probe decides which of these objects runs.
-set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
 set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
 set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
-# -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
-# only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
+# -mno-avx512f: under a global -march=native vpdpbssd could land on ymm16+, which only its AVX10.2 form encodes.
 set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
 
 # The libraries and programs, one file per area. They are include()d rather than add_subdirectory()'d: per-file compile
@@ -71,6 +64,7 @@ include(src/core/core.cmake)
 include(src/kernels/kernels.cmake)
 include(src/spec/spec.cmake)
 include(src/prefill/prefill.cmake)
+include(src/next/next.cmake)
 include(src/program/program.cmake)
 
 # Each model built (cmake/models.cmake) is one folder, src/models/<arch>, with its own <arch>.cmake.

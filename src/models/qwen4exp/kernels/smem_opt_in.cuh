@@ -1,6 +1,5 @@
-// Helpers for the per-device dynamic shared-memory opt-in of a launch family.  A layer split launches the same
-// kernels from one thread per card, so the lazy per-device state is set under a lock and published with a release
-// store; a failed opt-in is fatal because the launch would otherwise fail later as invalid.
+// Helpers for the per-device dynamic shared-memory opt-in of a launch family.  The same kernels
+// launch from several threads, so the lazy per-device state is set under a lock and published with a release store; a failed opt-in is fatal because the launch would otherwise fail later as invalid.
 #pragma once
 #include <cuda_runtime.h>
 

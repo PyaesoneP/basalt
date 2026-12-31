@@ -23,9 +23,9 @@
 namespace basalt::kernels {
 
 struct Cvec {
-    const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
-    const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
-    const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
+    float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
+    float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
+    int* on = nullptr;      ///< device int: 0 = this request runs the stock model
     int mode = 0;                 ///< 0 = project, 1 = add
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
@@ -43,13 +43,7 @@ const Cvec& cvec();
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
                  int64_t n_embd, int64_t hc, std::string& err);
 
-/// A split: put the loaded vector's tables on the CURRENT device too (cvec_apply uses the tables of the device it
-/// runs on, and every stage of a layer split or a prompt split applies the vector on its own card).  No-op without a
-/// vector or when this device has them already.
-bool cvec_replicate(std::string& err);
-
-/// The per-request switch, on every device that holds the vector.  Synchronizes them when it changes, so call it
-/// between requests.
+/// The per-request switch.  Synchronizes the device when it changes, so call it between requests.
 void cvec_set_enabled(bool on);
 bool cvec_enabled();
 

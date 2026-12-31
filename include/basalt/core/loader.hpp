@@ -54,7 +54,6 @@ struct LoadItem {
     uint64_t off = 0;                ///< the range in the file ...
     uint64_t bytes = 0;              ///< ... of this many bytes
     const uint8_t* from = nullptr;   ///< a source in memory instead of the file: bytes this plan's file reads place
-    int from_device = -1;            ///< `from` is memory of this device (-1: host memory); a device source is copied as is
     uint8_t* host = nullptr;         ///< the destination in host memory, or
     void* dev = nullptr;             ///< in memory of device `device`
     int device = 0;
@@ -79,10 +78,6 @@ public:
     void add(LoadItem item);
     /// Appends every item of `other`, its files taken into this plan's.
     void append(const LoadPlan& other);
-    /// Appends every item of `other` as append() does, except that one whose file range and conversion a device item of
-    /// this plan already reads becomes a copy of that item's destination (made after the reads, counted once): the
-    /// file is read once for both.
-    void append_reusing(const LoadPlan& other);
     /// Every device item whose destination lies in [dev_base, dev_base + bytes) lands at the same offset of `host`
     /// instead: a host image of that device region, laid out as the region would be.
     void to_host(const void* dev_base, uint64_t bytes, uint8_t* host);

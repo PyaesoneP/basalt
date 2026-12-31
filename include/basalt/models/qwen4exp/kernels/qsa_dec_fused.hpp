@@ -30,7 +30,7 @@ struct QsaDecKvPost {
     /// same launch. Mode 0 only (the streaming copy keeps the per-token path).
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16) instead of Q4_0
-    uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
+    uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools, when k_q and k_q4 are null
     const int32_t* page_table = nullptr;
     KvHostPools host;                   ///< the host copy, when the cache streams
     const float* idx_raw = nullptr;     ///< [n][idx_dim] raw indexer keys; null: no indexer (a dense layer)

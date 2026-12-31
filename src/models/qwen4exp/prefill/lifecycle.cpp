@@ -7,7 +7,6 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/host_plan.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <string>
@@ -37,14 +36,12 @@ void Prefill::release() {
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
-    impl_->peer_stage.release();
     impl_->stager.reset();
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) { cudaEventDestroy(impl_->copied[i]); impl_->copied[i] = nullptr; }
         if (impl_->used[i]) { cudaEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
     }
     for (int b = 0; b < 2; ++b) {
-        if (impl_->hand[b]) { cudaFreeHost(impl_->hand[b]); impl_->hand[b] = nullptr; }
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
         impl_->ple_emb_host[b] = nullptr;
@@ -87,17 +84,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     cudaGetDevice(&m.device);
-    if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
-        err = "prefill: the stage's layer range is wrong";
-        return false;
-    }
-    for (int b = 0; next_ != nullptr && b < 2; ++b)
-        if (!m.hand[b] && core::host_alloc((void**) &m.hand[b], (size_t) chunk * D * 4, cudaHostAllocPortable) != cudaSuccess) {
-            err = "prefill: the layer split's hand-off buffers";
-            return false;
-        }
-    if (next_ != nullptr) m.hand_rows = std::max(m.hand_rows, chunk);
+    pass_le_ = g.n_layers;
     if (m.tok_dev == nullptr) {
         if (const cudaError_t e = cudaMalloc((void**) &m.tok_dev, (size_t) chunk * sizeof(int32_t)); e != cudaSuccess) {
             err = std::string("prefill: the token id buffer (") + cudaGetErrorString(e) + ")";
@@ -131,7 +118,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.grp_host = m.grp_dev = nullptr;
             m.grp_n = m.grp_tk = 0;
             void *h = nullptr, *d = nullptr;
-            if (cudaHostAlloc(&h, need * 4, cudaHostAllocMapped | (core::peer_portable() ? cudaHostAllocPortable : 0)) == cudaSuccess &&
+            if (cudaHostAlloc(&h, need * 4, cudaHostAllocMapped) == cudaSuccess &&
                 cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) {
                 m.grp_host = (int32_t*) h;
                 m.grp_dev = (int32_t*) d;
@@ -143,8 +130,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
-    // the PLE rows' host buffers, for a stage that runs layer 1
-    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
+    // the PLE rows' host buffers
+    for (int b = 0; b < 2; ++b) {
         if (!m.ple_emb_host[b] &&
             core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
@@ -163,7 +150,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         got = got && cudaMalloc((void**) &m.guess_w, (size_t) rows * 4) == cudaSuccess;
         if (got) m.owned.push_back(m.guess_w);
         got = got && cudaHostAlloc((void**) &m.guess_host, (size_t) rows * 4,
-                                   cudaHostAllocMapped | (core::peer_portable() ? cudaHostAllocPortable : 0)) == cudaSuccess &&
+                                   cudaHostAllocMapped) == cudaSuccess &&
               cudaHostGetDevicePointer(&hd, m.guess_host, 0) == cudaSuccess;
         if (got) {
             m.guess_host_dev = (int32_t*) hd;
@@ -173,8 +160,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
-        const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+    if (ss.qsa_states[0].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
+        const int64_t pages = ss.qsa_states[0].n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
         if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess) {

@@ -109,15 +109,4 @@ std::string pack_quant_label(const std::string& name) {
     return digit && !active && (letter || bits) ? q : "unknown";
 }
 
-std::vector<int> engine_gpu_order(int peer_device, const std::vector<int>& peer_devices, const std::vector<int>& split_devices) {
-    std::vector<int> out{0};
-    auto add = [&out](int d) {
-        if (d >= 0 && std::find(out.begin(), out.end(), d) == out.end()) out.push_back(d);
-    };
-    add(peer_device);
-    for (int d : peer_devices) add(d);
-    for (int d : split_devices) add(d);
-    return out;
-}
-
 }  // namespace basalt::program

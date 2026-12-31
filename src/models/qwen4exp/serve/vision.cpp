@@ -22,8 +22,8 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     };
     if (!o.vision_in_engine) { reply_err("this engine was started without --vision"); return; }
     const bool video = cmd.rfind("ENCV ", 0) == 0;
-    if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
-        reply_err("the in-engine image encoder needs one GPU's expert cache with a prompt lend region");
+    if (loan.first < 0) {
+        reply_err("the in-engine image encoder needs an expert cache with a prompt lend region");
         return;
     }
     std::vector<std::string> words;
@@ -68,8 +68,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         bool borrowed = false;
         // (only between replies: the cache's segments are shared with the elastic KV, and the engine changes its
         // size only with no slot decoding, as for VRAM and SLEEP; beside a decoding reply the video decodes on the CPU)
-        if (need > 0 && need > (int64_t) free_b - floor_b && !batch_on() && xcache.segmented() && pf_parts.size() == 1 &&
-            pf_parts[0].lent.empty()) {
+        if (need > 0 && need > (int64_t) free_b - floor_b && !batch_on() && xcache.segmented() && loan.lent.empty()) {
             const auto tb = Clock::now();
             std::string be, quiet;
             borrowed = vram_command("VRAM " + std::to_string((long long) ((need + floor_b) >> 20) + 1), be, true, &quiet);
@@ -140,12 +139,10 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     std::string e;
     if (ba_job) { ba_thr.join(); ba_job = false; }
     if (!ver.wait_commit(e)) { reply_err(e); return; }
-    apply_pending(true);
     if (!xq_drain()) { reply_err("an adaptive swap failed"); return; }
     if (cudaDeviceSynchronize() != cudaSuccess) { reply_err(std::string("device: ") + cudaGetErrorString(cudaGetLastError())); return; }
-    PfPart& p = pf_parts[0];
-    if (!p.lent.empty()) { reply_err("a prompt's loan is still out"); return; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+    if (!loan.lent.empty()) { reply_err("a prompt's loan is still out"); return; }
+    const int64_t k = serve_loans::cache_slots_for(xcache, vis_enc.arena_bytes(tokens));
     // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never
     // less than the prompt path's loan region, which always has one)
     auto lendable = [&]() -> int64_t {
@@ -155,8 +152,8 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             for (size_t i = 0; i < host_res.size(); ++i)
                 in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
         }
-        const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
-        int64_t r = p.cache->slots() - std::min<int64_t>(floor, p.first);
+        const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, xcache.slots());
+        int64_t r = xcache.slots() - std::min<int64_t>(floor, loan.first);
         if (batch_on()) r = std::min<int64_t>(r, kLendCapDecoding);
         return r;
     };
@@ -172,7 +169,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     if (k <= 0 || k > room) {
         basalt::log::warn("basalt serve", "image encoder: refused, %lld cache slots needed, %lld lendable "
                              "(cache %lld slots, %lld KV cells given back, the rest held by the sessions)",
-                     (long long) k, (long long) room, (long long) p.cache->slots(), (long long) kv_given);
+                     (long long) k, (long long) room, (long long) xcache.slots(), (long long) kv_given);
         reply_err("the image needs " + std::to_string((long long) k) + " expert-cache slots and " +
                   std::to_string((long long) room) + " can be lent" +
                   (kv_floor > 0 ? ", with every spare KV cell given back" : ""), true);
@@ -181,21 +178,18 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     if (kv_given > 0)
         basalt::log::info("basalt serve", "image encoder: %lld KV cells given back for %lld cache slots",
                      (long long) kv_given, (long long) k);
-    const int32_t first = (int32_t) (p.cache->slots() - k);
-    for (int64_t l = p.lb; l < p.le; ++l)
-        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-            const size_t i = (size_t) (l * g.n_expert + ex);
-            if (host_res[i] >= first) {
-                p.lent.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = basalt::core::kNotResident;
-            }
+    const int32_t first = (int32_t) (xcache.slots() - k);
+    for (size_t i = 0; i < host_res.size(); ++i)
+        if (host_res[i] >= first) {
+            loan.lent.emplace_back((int32_t) i, host_res[i]);
+            host_res[i] = basalt::core::kNotResident;
         }
     res_upload();
     const auto t_lent = Clock::now();
     std::vector<std::string> done;   // the reply lines
     int groups = 0;
     std::string eerr;
-    bool ok = vis_enc.attach(p.cache->device_slot(first), part_bytes(p, first), tokens, eerr);
+    bool ok = vis_enc.attach(xcache.device_slot(first), loan_bytes(first), tokens, eerr);
     if (!ok && eerr.empty()) eerr = "the encoder could not be placed";
     const auto t_up = Clock::now();
     for (size_t i = 0; ok && i < jobs.size(); ++i) {
@@ -225,23 +219,14 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     vis_enc.detach();
     const auto t_enc = Clock::now();
     // the slots get their experts back, in the same slots, then the table goes up again
-    {
-        std::vector<int32_t> experts(p.lent.size()), slots(p.lent.size());
-        for (size_t q = 0; q < p.lent.size(); ++q) {
-            experts[q] = p.lent[q].first;
-            slots[q] = p.lent[q].second;
-        }
-        if (!p.sp->fill_slots(experts.data(), slots.data(), experts.size(), *p.cache, e)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            reply_err("refilling the expert cache failed: " + e, true);
-            return;
-        }
-        for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
+    if (!loan_refill(e)) {
+        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+        reply_err("refilling the expert cache failed: " + e, true);
+        return;
     }
-    const int64_t n_lent = (int64_t) p.lent.size();
-    p.lent.clear();
-    p.lent_chunk = 0;
-    p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
+    const int64_t n_lent = (int64_t) loan.lent.size();
+    loan_close();
+    loan.first_now = -1;   // the prompt path lays its buffers out again at its next loan
     res_upload();
     const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (video)

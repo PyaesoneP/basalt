@@ -1,21 +1,19 @@
-// tests/kernels/cpu/avx_bench.cpp - the CPU expert kernels on each instruction set side by side, at the decode geometry.
+// tests/kernels/cpu/avx_bench.cpp - the CPU expert kernels on each AVX2-family build side by side, at the decode geometry.
 //
 //     build/avx_bench [tokens] [threads] [experts] [reps]
 //
 // Each line is one kernel on one instruction set: weight bytes read per second with the worker threads each taking
 // a slice of the rows of every expert in a working set far larger than the caches (DRAM-bound), and with one
 // thread on one cache-resident expert (compute ceiling).  The last line is one NVFP4 expert through the expert pool
-// (the decode CPU tier's path): cold, the pool's idle read of it, and the expert computed after that read.  Calls go straight to each set's kernels, so the CPU can
-// time the set it does not dispatch to.  Weights are random bytes with a valid scale field.
+// (the decode CPU tier's path): cold, the pool's idle read of it, and the expert computed after that read.  Calls go straight to each
+// build's kernels, so the CPU can time the one it does not dispatch to.  Weights are random bytes with a valid scale field.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
-#include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
-#include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -107,8 +105,8 @@ int main(int argc, char** argv) {
     // activations (shared by the ops)
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const auto* tq8k = ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q8_K);
-    const auto* tq80 = ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q8_0);
+    const auto* tq8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    const auto* tq80 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
     std::vector<std::vector<float>> xs(NT, std::vector<float>(NH)), hs(NT, std::vector<float>(NFF));
     std::vector<std::vector<uint8_t>> a_k(NT), a_0(NT), h_0(NT);
     std::vector<cpu::ActQ> a_1(NT), h_1(NT);
@@ -123,8 +121,8 @@ int main(int argc, char** argv) {
         tq8k->from_float(xs[t].data(), a_k[t].data(), NH);
         tq80->from_float(xs[t].data(), a_0[t].data(), NH);
         tq80->from_float(hs[t].data(), h_0[t].data(), NFF);
-        cpu::act_quant_q8_1_avx2(xs[t].data(), NH, a_1[t]);
-        cpu::act_quant_q8_1_avx2(hs[t].data(), NFF, h_1[t]);
+        cpu::act_quant_q8_1(xs[t].data(), NH, a_1[t]);
+        cpu::act_quant_q8_1(hs[t].data(), NFF, h_1[t]);
         pk[t] = a_k[t].data(); p0[t] = a_0[t].data(); ph0[t] = h_0[t].data(); ph1[t] = &h_1[t];
     }
     std::vector<std::vector<float>> ffv(NT, std::vector<float>(NFF)), outv(NT, std::vector<float>(NH));
@@ -136,20 +134,14 @@ int main(int argc, char** argv) {
     auto gu_row = [](int type) { return ggml_row_size((ggml_type) type, NH); };
     auto d_row = [](int type) { return ggml_row_size((ggml_type) type, NFF); };
     struct Gu { int type; const char* name; };
-    // gate/up: i-quants on both sets
+    // gate/up: i-quants
     for (Gu g : {Gu{18, "IQ3_XXS gate/up"}, Gu{21, "IQ3_S gate/up"}, Gu{16, "IQ2_XXS gate/up"}, Gu{17, "IQ2_XS gate/up"}, Gu{22, "IQ2_S gate/up"}}) {
         const size_t row = gu_row(g.type), up = row * NFF, bytes = 2 * up;
         const int type = g.type;
-        ops.push_back({g.name, "avx512", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::iq512_gu_rows(type, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
         ops.push_back({g.name, "avx2", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::iq256_gu_rows(type, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
     }
-    {   // Q4_K gate/up: AVX-512 CPUs run ggml's dot per token; AVX2 CPUs the multi-token kernel
+    {   // Q4_K gate/up
         const size_t row = gu_row(12), up = row * NFF, bytes = 2 * up;
-        auto tr = [&](const ggml_type_traits_cpu* t) {
-            return [=](const uint8_t* b, int r0, int r1, int) {
-                for (int r = r0; r < r1; ++r) for (int k = 0; k < NT; ++k) { float g, u; t->vec_dot(NH, &g, 0, b + r * row, 0, pk[k], 0, 1); t->vec_dot(NH, &u, 0, b + up + r * row, 0, pk[k], 0, 1); ff[k][r] = g * u; } };
-        };
-        ops.push_back({"Q4_K gate/up", "avx512", bytes, NFF, tr(ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q4_K)), bytes});
         ops.push_back({"Q4_K gate/up", "avx2", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::kq256_gu_rows(12, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
     }
     {   // NVFP4 gate/up and down
@@ -162,8 +154,7 @@ int main(int argc, char** argv) {
             return [=](const uint8_t* b, int r0, int r1, int) {
                 for (int r = r0; r < r1; ++r) for (int k = 0; k < NT; ++k) t->vec_dot(NFF, &out[k][r], 0, b + r * drow, 0, ph0[k], 0, 1); };
         };
-        ops.push_back({"NVFP4 gate/up", "avx512", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_512_gu_rows(b, row, up, NH, 1.f, 1.f, {}, p0, NT, ff, r0, r1); }, bytes});
-        ops.push_back({"NVFP4 gate/up", "avx2", bytes, NFF, tr(ggml_get_type_traits_cpu_avx2(GGML_TYPE_NVFP4)), bytes});
+        ops.push_back({"NVFP4 gate/up", "avx2", bytes, NFF, tr(ggml_get_type_traits_cpu(GGML_TYPE_NVFP4)), bytes});
         ops.push_back({"NVFP4 gate/up", "avx2 mt", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_256_gu_rows_base(b, row, up, NH, 1.f, 1.f, {}, p0, NT, ff, r0, r1); }, bytes});
         if (cpu::cpu_avxvnni_ok())
             ops.push_back({"NVFP4 gate/up", "vnni mt", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_256_gu_rows_dpbusd(b, row, up, NH, 1.f, 1.f, {}, p0, NT, ff, r0, r1); }, bytes});
@@ -174,28 +165,15 @@ int main(int argc, char** argv) {
             ops.push_back({"NVFP4 down", "vnni mt", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_256_down_rows_dpbusd(b, drow, NFF, 1.f, ph0, NT, out, r0, r1); }, dbytes});
         if (cpu::cpu_avxvnni_int8_ok())
             ops.push_back({"NVFP4 down", "vnni8 mt", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_256_down_rows_vnni(b, drow, NFF, 1.f, ph0, NT, out, r0, r1); }, dbytes});
-        ops.push_back({"NVFP4 down", "avx512", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::nvfp4_512_down_rows(b, drow, NFF, 1.f, ph0, NT, out, r0, r1); }, dbytes});
-        ops.push_back({"NVFP4 down", "avx2", dbytes, NH, trd(ggml_get_type_traits_cpu_avx2(GGML_TYPE_NVFP4)), dbytes});
+        ops.push_back({"NVFP4 down", "avx2", dbytes, NH, trd(ggml_get_type_traits_cpu(GGML_TYPE_NVFP4)), dbytes});
     }
-    {   // IQ4_NL down: ggml's dot per token on AVX-512 CPUs, the multi-token kernel on AVX2 CPUs
+    {   // IQ4_NL down
         const size_t drow = d_row(20), dbytes = drow * NH;
-        const auto* t = ggml_get_type_traits_cpu_avx512(GGML_TYPE_IQ4_NL);
-        ops.push_back({"IQ4_NL down", "avx512", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) {
-            for (int r = r0; r < r1; ++r) for (int k = 0; k < NT; ++k) t->vec_dot(NFF, &out[k][r], 0, b + r * drow, 0, ph0[k], 0, 1); }, dbytes});
         ops.push_back({"IQ4_NL down", "avx2", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::iq4nl256_down_rows(b, drow, NFF, ph0, NT, out, r0, r1); }, dbytes});
     }
     {   // Q2_0 down
         const size_t drow = d_row(42), dbytes = drow * NH;
-        ops.push_back({"Q2_0 down", "avx512", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::q2_0_gguf_rows_multi(b, drow, NFF / 64, ph1, NT, out, r0, r1); }, dbytes});
-        ops.push_back({"Q2_0 down", "avx2", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::q2_0_gguf_rows_multi_avx2(b, drow, NFF / 64, ph1, NT, out, r0, r1); }, dbytes});
-    }
-
-    // a CPU without AVX-512 times only the sets it can run
-    const bool avx512 = cpu::cpu_avx512_ok();
-    if (!avx512) {
-        ops.erase(std::remove_if(ops.begin(), ops.end(), [](const Op& op) { return std::string(op.isa) == "avx512"; }),
-                  ops.end());
-        std::printf("no AVX-512 on this CPU: its rows are left out\n");
+        ops.push_back({"Q2_0 down", "avx2", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::q2_0_gguf_rows_multi(b, drow, NFF / 64, ph1, NT, out, r0, r1); }, dbytes});
     }
 
     {   // activation quantizers, one token: us per call
@@ -207,19 +185,15 @@ int main(int argc, char** argv) {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / R;
         };
         std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q8_K, NH));
-        auto time_512 = [&](const std::function<void()>& f) { return avx512 ? time_us(f) : NAN; };
-        std::printf("q8_K quantize 2560   ggml scalar %.2f us   avx2 %.2f us   avx512 %.2f us\n",
+        std::printf("q8_K quantize 2560   ggml scalar %.2f us   avx2 %.2f us\n",
                     time_us([&] { tq8k->from_float(xs[0].data(), q.data(), NH); }),
-                    time_us([&] { cpu::quantize_q8_K_avx2(xs[0].data(), q.data(), NH); }),
-                    time_512([&] { cpu::quantize_q8_K_avx512(xs[0].data(), q.data(), NH); }));
+                    time_us([&] { cpu::quantize_q8_K_avx2(xs[0].data(), q.data(), NH); }));
         std::vector<uint8_t> q0(ggml_row_size(GGML_TYPE_Q8_0, NH));
-        std::printf("q8_0 quantize 2560   ggml avx2 %.2f us   ggml avx512 %.2f us\n",
-                    time_us([&] { tq80->from_float(xs[0].data(), q0.data(), NH); }),
-                    time_512([&] { ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0)->from_float(xs[0].data(), q0.data(), NH); }));
+        std::printf("q8_0 quantize 2560   ggml avx2 %.2f us\n",
+                    time_us([&] { tq80->from_float(xs[0].data(), q0.data(), NH); }));
         cpu::ActQ aq;
-        std::printf("q8_1 quantize  640   avx2 %.2f us   avx512 %.2f us\n",
-                    time_us([&] { cpu::act_quant_q8_1_avx2(hs[0].data(), NFF, aq); }),
-                    time_512([&] { cpu::act_quant_q8_1(hs[0].data(), NFF, aq); }));
+        std::printf("q8_1 quantize  640   avx2 %.2f us\n",
+                    time_us([&] { cpu::act_quant_q8_1(hs[0].data(), NFF, aq); }));
     }
 
     std::vector<uint8_t> proto;

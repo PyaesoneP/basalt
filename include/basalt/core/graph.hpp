@@ -58,8 +58,8 @@ public:
 
     /// Stop recording, instantiate, and record the completion event.  A capture that produced ZERO nodes is
     /// reported as an error: it means the body did nothing, which is a wiring mistake and NOT an empty graph
-    /// to be replayed happily forever.
-    bool end(void* stream, std::string& err);
+    /// to be replayed happily forever.  `priorities`: each node keeps the priority of the stream it was recorded on.
+    bool end(void* stream, std::string& err, bool priorities = false);
 
     /// Replay.  Does not synchronise.
     bool launch(void* stream, std::string& err) const;

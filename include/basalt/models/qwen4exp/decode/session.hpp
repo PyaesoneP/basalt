@@ -51,17 +51,7 @@ struct SessionState {
     float* R = nullptr;             ///< alias of `block.R`, named for what it means at this level
     int64_t k = 10;                 ///< experts per token
 
-    // **THE LAYER-RANGE CARVE (multi-GPU).**  A split stage's session owns [layer_lo, layer_hi) and carves state only
-    // for that range: `qsa_states`/`gdn_state` keep GLOBAL ordinal indexing, the arrays simply hold fewer rows, so
-    // per-layer consumers subtract `gdn_ord0`, and every model-level use of `qsa_states[0]` (the shared RoPE table,
-    // the prefill staging identity, the MTP rope borrow) reads `qsa_states[primary]`.  A range with no QSA layer
-    // still carves ONE primary state so those model-level uses stay valid.
-    int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
-    int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
-    int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
-    int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
-    int64_t gdn_alloc = 0;                ///< allocated GDN rows
-    int qsa_primary() const { return (int) qsa_ord0; }
+    int64_t n_qsa = 0, n_gdn = 0;   ///< the states in `qsa_states` and the rows of `gdn_state`: every layer's
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
     const Doorbell* db = nullptr;
@@ -91,15 +81,9 @@ struct SessionState {
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because the token path
 /// allocates NOTHING - a `cudaMalloc` that happened on the first token of a longer sequence would satisfy every test
 /// here and fail that one.
-///
-/// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model); the
-/// default full range is the whole-model carve.  Pure arithmetic - safe to call for a candidate range before anything
-/// is allocated, which is how the layer-split search prices a placement.
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
-/// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k);
+/// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope
 /// kernels' registered angle table), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
@@ -117,22 +101,6 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
-
-/// A prompt-time stage's session for layers [layer_lo, layer_hi): only what the prompt path reads and writes - the GDN
-/// recurrences, the QSA layers' K/V and indexers (qsa_prompt_state_carve), the PLE history and the PLE run's device
-/// buffers - at `max_cells`.  `prompt_session_carve` lays pointers out over `base` (DEVICE memory,
-/// `prompt_session_bytes` long) and writes nothing; it may be carved again (another size or place) between prompts.
-/// The PLE weights and table are the caller's to set.
-uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi);
-void prompt_session_carve(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                          int64_t layer_lo, int64_t layer_hi);
-/// Zeroes a carved prompt session, as `session_zero` a whole one, on `stream`.
-void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream);
-/// Copies the state of layers [layer_lo, layer_hi) from `src` into `dst` through `copy`: the GDN rows, the QSA layers'
-/// cells [cell0, cell1) with their indexers, and the PLE history when the range holds layer 1.  A streamed layer's
-/// cells are read from or written to its host copy; the caller resets the residency map of a streamed destination.
-bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///
@@ -248,8 +216,7 @@ struct SessionGraphs {
 /// replay re-reads every token - so the position is data, not an argument.  That is the whole reason rounds
 /// 211-214 moved the per-token counts into device buffers.
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
-                     SessionGraphs& gr, std::string& err, bool split = false, int64_t layer_lo = 0,
-                     int64_t layer_hi = -1);
+                     SessionGraphs& gr, std::string& err, bool split = false);
 
 /// One token by REPLAYING the captured graphs.  Identical arithmetic to `session_token`; the only difference is
 /// that ~2,000 kernel launches become 48 graph launches.

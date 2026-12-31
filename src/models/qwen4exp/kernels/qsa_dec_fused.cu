@@ -403,10 +403,10 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
-    if (ra.rt.cos != nullptr)
-        kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
-    else
-        kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    const bool tab = ra.rt.cos != nullptr, fp16 = a.k_pool != nullptr && a.k_q == nullptr && a.k_q4 == nullptr;
+    const auto kernel = tab ? (fp16 ? kv_post_kernel<true, false> : kv_post_kernel<true, true>)
+                            : (fp16 ? kv_post_kernel<false, false> : kv_post_kernel<false, true>);
+    kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     check("qsa_dec_kv_post");
 }
 

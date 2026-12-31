@@ -1,6 +1,6 @@
-// tests/kernels/cpu/mxfp8_cpu_rows_test.cpp - the MXFP8 (type 46) CPU dot on each instruction set, bit for bit against
+// tests/kernels/cpu/mxfp8_cpu_rows_test.cpp - the MXFP8 (type 46) CPU dot, bit for bit against
 // the scalar row (a NaN result matches any NaN), on random blocks that include subnormals, the largest code, zero, both signs and E4M3's NaN code;
-// and against a double reference.  `--bench [n_embd] [n_ff]` times one expert's three matrices per row set against
+// and against a double reference.  `--bench [n_embd] [n_ff]` times one expert's three matrices against
 // the Q8_0 row.
 #define GGML_COMMON_DECL_CPP
 #include "basalt/ggml/ggml_common.h"
@@ -23,15 +23,6 @@
 namespace cpu = basalt::kernels::cpu;
 
 namespace {
-
-struct Isa {
-    const char* name;
-    const ggml_type_traits_cpu* (*traits)(ggml_type);
-    void (*scalar)(int, float*, const void*, const void*);
-    void (*prep)(int, const void*, float*);
-    void (*rows)(int, const void*, size_t, const float* const*, int, float* const*, int, int);
-    bool ok;
-};
 
 // E4M3 codes worth hitting on purpose: zero, the smallest subnormal, the largest subnormal, the smallest normal, one,
 // the largest, the NaN code, each with both signs
@@ -87,8 +78,8 @@ double ref_dot(int n, const block_mxfp8* w, const block_q8_0* a, double* mag) {
     return s;
 }
 
-int check(const Isa& isa, int n, int mode, int rows) {
-    const auto dot = isa.traits(GGML_TYPE_MXFP8)->vec_dot;
+int check(int n, int mode, int rows) {
+    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP8)->vec_dot;
     std::mt19937 rng(1234 + n + mode);
     const int nb = n / 128;
     int bad = 0, worst_n = 0;
@@ -98,7 +89,7 @@ int check(const Isa& isa, int n, int mode, int rows) {
         std::vector<block_q8_0> a(nb * 4);
         fill(rng, w, a, mode);
         float s = 0, t = 0;
-        isa.scalar(n, &s, w.data(), a.data());
+        ggml_vec_dot_mxfp8_q8_0_scalar(n, &s, w.data(), a.data());
         dot(n, &t, 0, w.data(), 0, a.data(), 0, 1);
         // the multi-token rows kernel, every token count, each token's result the scalar row's bits
         for (int nt = 1; nt <= 8; ++nt) {
@@ -110,20 +101,20 @@ int check(const Isa& isa, int n, int mode, int rows) {
             for (int k = 0; k < nt; ++k) {
                 if (k == 0) acts[0] = a;
                 else { std::vector<block_mxfp8> junk(nb); fill(rng, junk, acts[k], mode); }
-                isa.prep(n, acts[k].data(), prep[k].data());
+                ggml_mxfp8_q8_0_prep(n, acts[k].data(), prep[k].data());
                 pp[k] = prep[k].data();
                 op[k] = &outv[k];
             }
-            isa.rows(n, w.data(), 0, pp, nt, op, 0, 1);
+            ggml_mxfp8_q8_0_rows(n, w.data(), 0, pp, nt, op, 0, 1);
             for (int k = 0; k < nt; ++k) {
                 float sk = 0;
-                isa.scalar(n, &sk, w.data(), acts[k].data());
+                ggml_vec_dot_mxfp8_q8_0_scalar(n, &sk, w.data(), acts[k].data());
                 if (!same(sk, outv[k]) && bad++ < 5)
-                    std::printf("  %s n=%d mode=%d nt=%d token %d: scalar %a, rows %a\n", isa.name, n, mode, nt, k, sk, outv[k]);
+                    std::printf("  n=%d mode=%d nt=%d token %d: scalar %a, rows %a\n", n, mode, nt, k, sk, outv[k]);
             }
         }
         if (!same(s, t)) {
-            if (bad++ < 5) std::printf("  %s n=%d mode=%d row %d: scalar %a, vector %a\n", isa.name, n, mode, r, s, t);
+            if (bad++ < 5) std::printf("  n=%d mode=%d row %d: scalar %a, vector %a\n", n, mode, r, s, t);
         }
         if (mode == 0) {
             double mag = 0;   // the sum of the absolute terms bounds the fp32 sum's error
@@ -132,7 +123,7 @@ int check(const Isa& isa, int n, int mode, int rows) {
             if (err > worst) { worst = err; worst_n = r; }
         }
     }
-    std::printf("%-7s n=%-5d mode=%d: %d rows, %d not bit-identical\n", isa.name, n, mode, rows, bad);
+    std::printf("n=%-5d mode=%d: %d rows, %d not bit-identical\n", n, mode, rows, bad);
     if (mode == 0 && worst > 1e-5) {
         std::printf("  error vs double, relative to the absolute terms, %.3g (row %d)\n", worst, worst_n);
         ++bad;
@@ -145,7 +136,7 @@ int check(const Isa& isa, int n, int mode, int rows) {
 // ordinary scales, all 0 (2^-127), all 255 (zero) and mixes of them; for one token (rows two at a time, and an odd
 // last row) and for 2-8 tokens, each result the scalar row's bits and the exact value.  A dot cannot show the sign of
 // a zero weight (the lane sums start at +0).
-int check_codes(const Isa& isa) {
+int check_codes() {
     const int n = 256, nb = 2, R = 5;
     const uint8_t scales[R][4] = {{120, 121, 122, 123}, {0, 0, 0, 0}, {255, 255, 255, 255}, {0, 255, 1, 200}, {200, 127, 255, 0}};
     std::vector<block_mxfp8> w(nb * R);
@@ -163,17 +154,17 @@ int check_codes(const Isa& isa) {
             std::memset(b.qs, 0, sizeof(b.qs));
         }
         a[pos / 32].qs[pos % 32] = 1;
-        for (auto& pp : prep) isa.prep(n, a.data(), pp.data());
+        for (auto& pp : prep) ggml_mxfp8_q8_0_prep(n, a.data(), pp.data());
         for (const int nt : {1, 2, 5, 8})
             for (const auto& rr : {std::pair<int, int>{0, R}, {1, R}, {0, 1}, {3, R}}) {
                 const float* pp[8];
                 float* op[8];
                 std::vector<std::vector<float>> out(nt, std::vector<float>(R, -1.f));
                 for (int k = 0; k < nt; ++k) { pp[k] = prep[k].data(); op[k] = out[k].data(); }
-                isa.rows(n, w.data(), nb * sizeof(block_mxfp8), pp, nt, op, rr.first, rr.second);
+                ggml_mxfp8_q8_0_rows(n, w.data(), nb * sizeof(block_mxfp8), pp, nt, op, rr.first, rr.second);
                 for (int r = rr.first; r < rr.second; ++r) {
                     float want = 0;
-                    isa.scalar(n, &want, w.data() + r * nb, a.data());
+                    ggml_vec_dot_mxfp8_q8_0_scalar(n, &want, w.data() + r * nb, a.data());
                     const block_mxfp8& blk = w[r * nb + pos / 128];
                     const uint8_t c = blk.qs[pos % 128];
                     const int e = (c >> 3) & 15, m = c & 7;
@@ -182,18 +173,18 @@ int check_codes(const Isa& isa) {
                     const double exact = (c & 0x80 ? -v : v) * (u == 0xFF ? 0.0 : std::ldexp(1.0, u - 127));
                     for (int k = 0; k < nt; ++k)
                         if ((!same(want, out[k][r]) || (double) out[k][r] != exact) && bad++ < 5)
-                            std::printf("  %s code 0x%02x (row %d, nt %d): rows %a, scalar %a, value %a\n", isa.name, c, r, nt,
+                            std::printf("  code 0x%02x (row %d, nt %d): rows %a, scalar %a, value %a\n", c, r, nt,
                                         out[k][r], want, exact);
                 }
             }
     }
-    std::printf("%-7s all 256 codes through the rows kernel: %d wrong\n", isa.name, bad);
+    std::printf("all 256 codes through the rows kernel: %d wrong\n", bad);
     return bad;
 }
 
 // the rows kernel over row ranges of a 13-row matrix (pairs, an odd last row, a range not from 0), every token
 // count, against the scalar row per row and token
-int check_ranges(const Isa& isa, int n, int mode) {
+int check_ranges(int n, int mode) {
     std::mt19937 rng(777 + n + mode);
     const int nb = n / 128, R = 13;
     std::vector<block_mxfp8> w(nb * R);
@@ -204,7 +195,7 @@ int check_ranges(const Isa& isa, int n, int mode) {
     for (int k = 0; k < 8; ++k) {
         std::vector<block_mxfp8> junk(nb);
         fill(rng, junk, acts[k], mode);
-        isa.prep(n, acts[k].data(), prep[k].data());
+        ggml_mxfp8_q8_0_prep(n, acts[k].data(), prep[k].data());
     }
     int bad = 0;
     for (int nt = 1; nt <= 8; ++nt)
@@ -213,18 +204,18 @@ int check_ranges(const Isa& isa, int n, int mode) {
             float* op[8];
             std::vector<std::vector<float>> out(nt, std::vector<float>(R, -1.f));
             for (int k = 0; k < nt; ++k) { pp[k] = prep[k].data(); op[k] = out[k].data(); }
-            isa.rows(n, w.data(), nb * sizeof(block_mxfp8), pp, nt, op, rr.first, rr.second);
+            ggml_mxfp8_q8_0_rows(n, w.data(), nb * sizeof(block_mxfp8), pp, nt, op, rr.first, rr.second);
             for (int r = 0; r < R; ++r)
                 for (int k = 0; k < nt; ++k) {
                     const bool in = r >= rr.first && r < rr.second;
                     float want = -1.f;
-                    if (in) isa.scalar(n, &want, w.data() + r * nb, acts[k].data());
+                    if (in) ggml_vec_dot_mxfp8_q8_0_scalar(n, &want, w.data() + r * nb, acts[k].data());
                     if (!same(want, out[k][r]) && bad++ < 5)
-                        std::printf("  %s n=%d mode=%d nt=%d rows [%d,%d) row %d token %d: scalar %a, rows %a\n", isa.name, n,
+                        std::printf("  n=%d mode=%d nt=%d rows [%d,%d) row %d token %d: scalar %a, rows %a\n", n,
                                     mode, nt, rr.first, rr.second, r, k, want, out[k][r]);
                 }
         }
-    std::printf("%-7s n=%-5d mode=%d: row ranges x 1-8 tokens, %d not bit-identical\n", isa.name, n, mode, bad);
+    std::printf("n=%-5d mode=%d: row ranges x 1-8 tokens, %d not bit-identical\n", n, mode, bad);
     return bad;
 }
 
@@ -247,14 +238,14 @@ void run_rows(void* p) {
     for (int r = 0; r < c->rows; ++r) c->dot(c->n, c->out + r, 0, c->w + (size_t) r * c->stride, 0, c->a, 0, 1);
 }
 
-int bench(const Isa& isa, int n_embd, int n_ff) {
+int bench(int n_embd, int n_ff) {
     // one expert: gate and up [n_ff][n_embd], down [n_embd][n_ff]; cache-resident rows (a slice repeated) and the
     // 1 MiB-spaced working set of many experts is the benchmark of the pool, not of the dot
     const int rows = 256;
     std::mt19937 rng(7);
     const ggml_type types[2] = {GGML_TYPE_MXFP8, GGML_TYPE_Q8_0};
     for (const ggml_type ty : types) {
-        const auto* tr = isa.traits(ty);
+        const auto* tr = ggml_get_type_traits_cpu(ty);
         std::vector<uint8_t> act_q(ggml_row_size(GGML_TYPE_Q8_0, std::max(n_embd, n_ff)));
         for (auto& b : act_q) b = (uint8_t) rng();
         // sane Q8_0 scales
@@ -282,7 +273,7 @@ int bench(const Isa& isa, int n_embd, int n_ff) {
             total += best * out_rows / use;
             bytes += (double) stride * out_rows;
         }
-        std::printf("%-7s %-6s one expert (%dx%d, 3 matrices): %8.1f us, %5.1f GB/s of weights\n", isa.name, ggml_type_name(ty),
+        std::printf("%-6s one expert (%dx%d, 3 matrices): %8.1f us, %5.1f GB/s of weights\n", ggml_type_name(ty),
                     n_embd, n_ff, total / 1e3, bytes / total);
         if (ty != GGML_TYPE_MXFP8) continue;
         {   // the table-lookup scalar row the vector rows equal
@@ -295,7 +286,7 @@ int bench(const Isa& isa, int n_embd, int n_ff) {
                 for (auto& b : w) b = (uint8_t) rng();
                 for (size_t i = 0; i < w.size(); i += 132) for (int k = 0; k < 4; ++k) w[i + k] = (uint8_t) (115 + rng() % 10);
                 std::vector<float> out(use);
-                auto once = [&] { for (int r = 0; r < use; ++r) isa.scalar(n, &out[r], w.data() + (size_t) r * stride, act_q.data()); };
+                auto once = [&] { for (int r = 0; r < use; ++r) ggml_vec_dot_mxfp8_q8_0_scalar(n, &out[r], w.data() + (size_t) r * stride, act_q.data()); };
                 for (int k = 0; k < 3; ++k) once();
                 double best = 1e30;
                 for (int k = 0; k < 5; ++k) {
@@ -305,7 +296,7 @@ int bench(const Isa& isa, int n_embd, int n_ff) {
                 }
                 total += best * out_rows / use;
             }
-            std::printf("%-7s mxfp8 scalar row, one expert: %8.1f us\n", isa.name, total / 1e3);
+            std::printf("mxfp8 scalar row, one expert: %8.1f us\n", total / 1e3);
         }
         for (const int nt : {1, 2, 4, 8}) {
             total = 0;
@@ -319,8 +310,8 @@ int bench(const Isa& isa, int n_embd, int n_ff) {
                 std::vector<std::vector<float>> prep(nt, std::vector<float>(n / 128 * 144)), out(nt, std::vector<float>(use));
                 const float* pp[8];
                 float* op[8];
-                for (int k = 0; k < nt; ++k) { isa.prep(n, act_q.data(), prep[k].data()); pp[k] = prep[k].data(); op[k] = out[k].data(); }
-                auto once = [&] { isa.rows(n, w.data(), stride, pp, nt, op, 0, use); };
+                for (int k = 0; k < nt; ++k) { ggml_mxfp8_q8_0_prep(n, act_q.data(), prep[k].data()); pp[k] = prep[k].data(); op[k] = out[k].data(); }
+                auto once = [&] { ggml_mxfp8_q8_0_rows(n, w.data(), stride, pp, nt, op, 0, use); };
                 for (int k = 0; k < 20; ++k) once();
                 double best = 1e30;
                 for (int k = 0; k < 5; ++k) {
@@ -330,7 +321,7 @@ int bench(const Isa& isa, int n_embd, int n_ff) {
                 }
                 total += best * out_rows / use;
             }
-            std::printf("%-7s mxfp8 rows kernel, %d token%s: %8.1f us per expert, %6.1f us per token\n", isa.name, nt, nt > 1 ? "s" : "", total / 1e3, total / 1e3 / nt);
+            std::printf("mxfp8 rows kernel, %d token%s: %8.1f us per expert, %6.1f us per token\n", nt, nt > 1 ? "s" : "", total / 1e3, total / 1e3 / nt);
         }
     }
     return 0;
@@ -401,32 +392,20 @@ int check_native(int n_embd, int n_ff, float limit) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const Isa isas[2] = {
-        {"AVX2", ggml_get_type_traits_cpu_avx2, ggml_vec_dot_mxfp8_q8_0_scalar_avx2, ggml_mxfp8_q8_0_prep_avx2, ggml_mxfp8_q8_0_rows_avx2, cpu::cpu_avx2_ok()},
-        {"AVX512", ggml_get_type_traits_cpu_avx512, ggml_vec_dot_mxfp8_q8_0_scalar_avx512, ggml_mxfp8_q8_0_prep_avx512, ggml_mxfp8_q8_0_rows_avx512, cpu::cpu_avx512_ok()},
-    };
-    const char* const first = "AVX2";
-    if (!isas[0].ok) {
-        std::printf("no %s on this host, skipped\n", first);
+    if (!cpu::cpu_avx2_ok()) {
+        std::printf("no AVX2 on this host, skipped\n");
         return 77;
     }
     if (argc > 1 && !std::strcmp(argv[1], "--bench")) {
         const int ne = argc > 2 ? std::atoi(argv[2]) : 3072, nf = argc > 3 ? std::atoi(argv[3]) : 1024;
-        for (const auto& isa : isas) if (isa.ok) bench(isa, ne, nf);
-        return 0;
+        return bench(ne, nf);
     }
     int bad = 0;
-    for (const auto& isa : isas) {
-        if (!isa.ok) {
-            std::printf("%s: not on this host, skipped\n", isa.name);
-            continue;
-        }
-        for (const int n : {128, 256, 640, 1152, 2304, 3072, 4096})
-            for (const int mode : {0, 1}) bad += check(isa, n, mode, 400);
-        bad += check_codes(isa);
-        for (const int n : {128, 1152, 2304})
-            for (const int mode : {0, 1}) bad += check_ranges(isa, n, mode);
-    }
+    for (const int n : {128, 256, 640, 1152, 2304, 3072, 4096})
+        for (const int mode : {0, 1}) bad += check(n, mode, 400);
+    bad += check_codes();
+    for (const int n : {128, 1152, 2304})
+        for (const int mode : {0, 1}) bad += check_ranges(n, mode);
     bad += check_native(256, 384, 0.f);
     bad += check_native(640, 256, 7.f);
     bad += check_native(2304, 1152, 0.f);

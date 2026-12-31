@@ -40,11 +40,12 @@ constexpr float kDraftCumBase0 = 0.35f;
 /// token adds distinct experts the CPU must read from RAM, so a pack that leaves more bytes in RAM pays more per extra
 /// token; the rule's threshold rises with it.  Fixed by the pack and its placement, never by timing.
 inline float& draft_cum_cpu_mb() { static float v = 0.0f; return v; }
-inline float draft_cum_scale() {
+constexpr float draft_cum_scale(float cpu_mb) {
     constexpr float kLoMb = 1.1f, kHiMb = 3.5f, kMax = 1.5f;
-    const float t = (draft_cum_cpu_mb() - kLoMb) / (kHiMb - kLoMb);
+    const float t = (cpu_mb - kLoMb) / (kHiMb - kLoMb);
     return 1.0f + (kMax - 1.0f) * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t);
 }
+inline float draft_cum_scale() { return draft_cum_scale(draft_cum_cpu_mb()); }
 inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
 
 /// Per-request threshold.  The threshold falls from the base toward kLo as the
@@ -52,7 +53,8 @@ inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
 /// observed and expected accepted counts decay per window; the ratio sets the threshold along a linear ramp.  The
 /// window's value is fixed before its drafts are made and shared by the host rule and the device graph.
 struct DraftCumAdapt {
-    float base = draft_cum_base();   ///< the threshold while nothing is known
+    float scale = draft_cum_scale();
+    float base = kDraftCumBase0 * scale;   ///< the threshold while nothing is known
     double obs = 0.0, exp = 0.0;
     float cur = base;
 
@@ -68,7 +70,7 @@ struct DraftCumAdapt {
     /// A window in which `e` drafts were expected accepted and `acc` were.
     void observe_expected(double e, int acc) {
         constexpr double kDecay = 0.97, kRlo = 0.9, kRhi = 1.1;
-        const float kLo = 0.25f * draft_cum_scale();
+        const float kLo = 0.25f * scale;
         obs = obs * kDecay + (double) acc;
         exp = exp * kDecay + e;
         if (exp < 0.5) return;

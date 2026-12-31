@@ -60,8 +60,7 @@ void usage() {
         "  --engine BIN          engine binary (default: basalt beside this program, else the build's)\n"
         "  --fixtures DIR        fixture ids (default %s, or the model's own folder in it)\n"
         "  --logs DIR            keep the engine log there\n"
-        "  --gpu A,B,..|all      the GPUs, as for the server and the engine (default: GPU 0 alone)\n"
-        "  --gpu-mode MODE       what two or more GPUs do together (peer, split or tensor), --gpu-share A,B,.. their shares\n"
+        "  --gpu N               the GPU, as for the server and the engine (default: GPU 0)\n"
         "  -- ARGS...            engine flags, as for basalt-bench (--kv, --spec, ...)\n"
         "\n"
         "It runs conv, struct and prose once each (cold: the first request after load counts), %lld tokens each,\n"
@@ -93,29 +92,12 @@ bool parse_args(int argc, char** argv, ProbeOptions& o, std::string& err) {
         else if (a == "--engine") o.engine = next("--engine");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "--logs") o.logs = next("--logs");
-        else if (a == "--gpu" || a == "--gpu-mode" || a == "--gpu-share") o.passthrough.insert(o.passthrough.end(), {a, next(a.c_str())});
+        else if (a == "--gpu") o.passthrough.insert(o.passthrough.end(), {a, next(a.c_str())});
         else err = "unknown argument " + a + " (engine flags go after --; see --help)";
         if (!err.empty()) return false;
     }
     if (o.model.empty()) { err = "give --model FILE"; return false; }
     return true;
-}
-
-// "peer GPU 1: 5704 experts, ..." from the engine log; -1 when there is none.
-long long peer_experts_from_log(const std::string& log_path) {
-    std::ifstream f(log_path);
-    std::string l;
-    long long n = -1;
-    while (std::getline(f, l)) {
-        const size_t p = l.find("peer GPU ");
-        if (p == std::string::npos) continue;
-        const size_t c = l.find(": ", p);
-        if (c == std::string::npos) continue;
-        char* e = nullptr;
-        const long long v = std::strtoll(l.c_str() + c + 2, &e, 10);
-        if (e != l.c_str() + c + 2 && std::string(e).rfind(" experts", 0) == 0) n = v;
-    }
-    return n;
 }
 
 // The adaptive tier's settings, each run from the tiers' start placement (PROBE adapt) on one sequence: prose, then
@@ -135,7 +117,7 @@ bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
     if (t.saved) cmd += " profile=" + saved;
     std::vector<std::string> blk;
     if (!eng.command(cmd, "PROBE end", blk, err)) return false;
-    std::string ms = "?", moved = "?", peer_moved = "0", kept = "0";
+    std::string ms = "?", moved = "?", kept = "0";
     std::istringstream is(blk.back());
     for (std::string kv; is >> kv;) {
         const size_t eq = kv.find('=');
@@ -145,7 +127,6 @@ bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
         else if (k == "decay") t.decay = std::atof(v.c_str());
         else if (k == "ms") ms = v;
         else if (k == "moved") moved = v;
-        else if (k == "peer_moved") peer_moved = v;
         else if (k == "kept") kept = v;
     }
     long long gen = 0;
@@ -164,8 +145,8 @@ bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
     t.tps = dms > 0 ? (double) gen * 1000.0 / dms : 0.0;
     if (t.saved) std::snprintf(b, sizeof b, "saved profile");
     else std::snprintf(b, sizeof b, "%d/%d/%.2f", t.every, t.swaps, t.decay);
-    basalt::log::raw("  adapt %s: %.1f tok/s (prose %.1f, struct %.1f; reset %s ms, %s + %s slots moved, %s kept)\n", b,
-                     t.tps, rate[0], rate[1], ms.c_str(), moved.c_str(), peer_moved.c_str(), kept.c_str());
+    basalt::log::raw("  adapt %s: %.1f tok/s (prose %.1f, struct %.1f; reset %s ms, %s slots moved, %s kept)\n", b,
+                     t.tps, rate[0], rate[1], ms.c_str(), moved.c_str(), kept.c_str());
     return true;
 }
 
@@ -236,19 +217,14 @@ int main(int argc, char** argv) {
         }
     // what the user gave, for the report; the probe adds its own settings below for its measurements
     const std::vector<std::string> user_args = args;
-    // the GPUs, chosen here once as the server chooses them: apply_gpus narrows CUDA_VISIBLE_DEVICES so visible
-    // device 0 is always the selected main card for both the plan probes below and the engine run that follows
-    std::string gpu_given = arg_value(args, "--gpu");
-    {
-        std::string gpu_value;
-        std::vector<GpuCard> used;
-        if (!select_gpus(gpu_given, arg_value(args, "--gpu-mode"), arg_value(args, "--gpu-share"), "basalt-probe", gpu_value, used, err)) {
-            basalt::log::error("basalt-probe", "%s", err.c_str());
-            return 2;
-        }
-        set_arg(args, "--gpu", gpu_value);
+    // the GPU, chosen here once as the server chooses it: the plan probes and the engine run below see it as GPU 0
+    const std::string gpu_given = arg_value(args, "--gpu");
+    if (!select_gpu(gpu_given, "basalt-probe", err)) {
+        basalt::log::error("basalt-probe", "%s", err.c_str());
+        return 2;
     }
-    // what this model takes, asked of the engine on the selected main GPU (visible 0); only its own tests and suggestions run
+    set_arg(args, "--gpu", "0");
+    // what this model takes, asked of the engine on the chosen GPU; only its own tests and suggestions run
     const std::string plan_log = basalt::platform::temp_dir() + "/basalt-probe-plan-" + std::to_string((long long) basalt::platform::process_id());
     const auto model_takes = [&](const char* flag, const char* value) {
         std::string answer;
@@ -350,10 +326,7 @@ int main(int argc, char** argv) {
     };
     long long primary = info_num("expert_slots_primary");
     if (primary < 0) primary = info_num("expert_slots");
-    const long long peer = peer_experts_from_log(log_path);
-    std::string experts = "experts " + rates.gpus[0].name + " " + std::to_string(std::max(primary, 0LL));
-    if (peer >= 0 && rates.gpus.size() > 1) experts += " / " + rates.gpus[1].name + " " + std::to_string(peer);
-    experts += " / RAM rest";
+    const std::string experts = "experts " + rates.gpus[0].name + " " + std::to_string(std::max(primary, 0LL)) + " / RAM rest";
     const long long engine_ctx = info_num("context");
     const std::string kv = eng.info.count("kv") ? eng.info["kv"] : "?";
 

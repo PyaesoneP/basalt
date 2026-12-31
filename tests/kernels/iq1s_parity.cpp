@@ -14,7 +14,6 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/iq_avx512.hpp"
 
 #ifdef BASALT_IQ1S_GPU
 #include "basalt/kernels/iq_kernels.hpp"
@@ -311,22 +310,7 @@ void cpu_dot() {
         }
         e.add(s, ref);
     }
-    bool ok = e.rms() < 1e-5;
-    // the AVX-512 kernel is bit for bit the ggml dot (rows, tokens and the clamped SwiGLU)
-    if (kc::cpu_avx512_ok()) {
-        const void* ap = act.data();
-        std::vector<float> got(rows);
-        float* gp = got.data();
-        kc::iq1s_512_rows(w.data(), f.gu_row, H, &ap, 1, &gp, 0, rows);
-        int diff = 0;
-        for (int r = 0; r < rows; ++r) {
-            float s = 0;
-            tr->vec_dot(H, &s, 0, w.data() + (size_t) r * f.gu_row, 0, act.data(), 0, 1);
-            diff += std::memcmp(&s, &got[r], 4) != 0;
-        }
-        std::printf("cpu IQ1_S avx512 vs ggml dot: %d of %d rows differ\n", diff, rows);
-        ok = ok && diff == 0;
-    }
+    const bool ok = e.rms() < 1e-5;
     std::printf("cpu IQ1_S vec_dot (%d rows x %d): rel RMS %.2e, max abs %.2e  %s\n", rows, H, e.rms(), e.max_abs, ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
 }
@@ -604,70 +588,7 @@ void gpu_pair(int gu, int d, bool bench, cudaStream_t s) {
 
 }  // namespace
 
-// The exact AVX-512 kernels against ggml's dot, bit for bit: both row lengths of an expert, random and extreme codes,
-// ordinary and saturating activations, five tokens in one call (a group of four and one alone).  A row's bits do not
-// depend on the row range of the call or on the tokens beside it.
-void cpu_exact_dots() {
-    if (!kc::cpu_avx512_ok()) return;
-    constexpr int NT = 5;
-    for (int type : {19, 16, 17, 29}) {
-        const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu((ggml_type) type);
-        const size_t bs = ggml_type_size((ggml_type) type);
-        const auto rows_of = [type](const uint8_t* w, size_t rb, int n, const void* const* a, int nt, float* const* o, int r0, int r1) {
-            if (type == 19) kc::iq1s_512_rows(w, rb, n, a, nt, o, r0, r1);
-            else kc::iq_exact_512_rows(type, w, rb, n, a, nt, o, r0, r1);
-        };
-        for (int n : {H, FF}) {
-            std::mt19937 rng(40 + type + n);
-            const int rows = 400;
-            const size_t rb = (size_t) n / 256 * bs;
-            size_t diff = 0, total = 0;
-            for (int mode = 0; mode < 4; ++mode) {
-                std::vector<uint8_t> w(rb * rows);
-                for (auto& b : w) b = mode == 1 ? 0 : mode == 2 ? 0xff : (uint8_t) rng();
-                // a finite fp16 block scale wherever the format stores one
-                for (int r = 0; r < rows; ++r)
-                    for (int b = 0; b < n / 256; ++b) {
-                        uint8_t* blk = w.data() + (size_t) r * rb + (size_t) b * bs;
-                        const uint16_t h = (uint16_t) (0x3800 + (rng() & 0x3ff));
-                        if (type == 29) {
-                            for (int k = 0; k < 4; ++k) blk[48 + 2 * k + 1] = (uint8_t) ((blk[48 + 2 * k + 1] & 0x0f) | (((h >> (4 * k)) & 15) << 4));
-                        } else {
-                            std::memcpy(blk, &h, 2);
-                        }
-                    }
-                std::normal_distribution<float> nd(0.f, 1.f);
-                std::vector<std::vector<uint8_t>> act(NT, std::vector<uint8_t>((size_t) n / 256 * ggml_type_size(GGML_TYPE_Q8_K)));
-                std::vector<const void*> ap(NT);
-                for (int t = 0; t < NT; ++t) {
-                    std::vector<float> x(n);
-                    for (auto& v : x) v = mode == 3 ? ((rng() & 1) ? 1e4f : -1e4f) : nd(rng);
-                    ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), act[t].data(), n);
-                    ap[t] = act[t].data();
-                }
-                std::vector<std::vector<float>> o(NT, std::vector<float>(rows));
-                std::vector<float*> op(NT);
-                for (int t = 0; t < NT; ++t) op[t] = o[t].data();
-                rows_of(w.data(), rb, n, ap.data(), NT, op.data(), 0, rows);
-                for (int t = 0; t < NT; ++t) {
-                    std::vector<float> one(rows), ref(rows);
-                    float* p1 = one.data();
-                    rows_of(w.data(), rb, n, &ap[t], 1, &p1, 17, 18);
-                    diff += std::memcmp(&one[17], &o[t][17], 4) != 0;
-                    for (int r = 0; r < rows; ++r) {
-                        tr->vec_dot(n, &ref[r], 0, w.data() + (size_t) r * rb, 0, act[t].data(), 0, 1);
-                        diff += std::memcmp(&o[t][r], &ref[r], 4) != 0;
-                        ++total;
-                    }
-                }
-            }
-            std::printf("cpu %-7s avx512 dot vs ggml, n %d, %d tokens: %zu of %zu rows differ\n", nm(type), n, NT, diff, total);
-            check(diff == 0, "exact avx512 dot");
-        }
-    }
-}
-
-// single-thread streaming rate of the IQ1_S row dot, ggml's against the AVX-512 kernel, over a buffer well past L2
+// single-thread streaming rate of the IQ1_S row dot, over a buffer well past L2
 void cpu_bench() {
     std::mt19937 rng(3);
     const int rows = 131072;   // 131 MB of 1000-byte rows
@@ -682,8 +603,6 @@ void cpu_bench() {
     kc::native_quant_act(f, x.data(), act.data());
     const auto* tr = ggml_get_type_traits_cpu(GGML_TYPE_IQ1_S);
     std::vector<float> o(rows);
-    const void* ap = act.data();
-    float* op = o.data();
     auto run = [&](const char* name, auto&& fn) {
         double best = 1e30;
         for (int it = 0; it < 12; ++it) {
@@ -695,19 +614,12 @@ void cpu_bench() {
         std::printf("bench cpu IQ1_S row dot, 1 thread, %s: %.2f us/row, %.1f GB/s\n", name, best * 1e6 / rows, bytes / best / 1e9);
     };
     run("ggml avx2", [&] { for (int r = 0; r < rows; ++r) tr->vec_dot(H, &o[r], 0, w.data() + (size_t) r * f.gu_row, 0, act.data(), 0, 1); });
-    if (kc::cpu_avx512_ok()) run("avx512", [&] { kc::iq1s_512_rows(w.data(), f.gu_row, H, &ap, 1, &op, 0, rows); });
-    // three tokens in one call (the same activation three times): the rate is per row of weights, all three tokens
-    const void* ap3[3] = {ap, ap, ap};
-    std::vector<float> o3b(rows), o3c(rows);
-    float* op3[3] = {op, o3b.data(), o3c.data()};
-    if (kc::cpu_avx512_ok()) run("avx512, 3 tokens", [&] { kc::iq1s_512_rows(w.data(), f.gu_row, H, ap3, 3, op3, 0, rows); });
     for (int type : {16, 17, 29}) {
         const size_t rb = (size_t) H / 256 * ggml_type_size((ggml_type) type);
         const int nr = (int) (131072000ull / rb);
         auto wt = random_rows(type, nr, H, 0.01f, rng);
         const auto* tt = ggml_get_type_traits_cpu((ggml_type) type);
         std::vector<float> ot(nr);
-        float* otp = ot.data();
         auto timed = [&](const char* name, auto&& fn) {
             double best = 1e30;
             for (int it = 0; it < 12; ++it) {
@@ -718,10 +630,6 @@ void cpu_bench() {
             std::printf("bench cpu %s row dot, 1 thread, %s: %.2f us/row, %.1f GB/s\n", nm(type), name, best * 1e6 / nr, (double) nr * rb / best / 1e9);
         };
         timed("ggml avx2", [&] { for (int r = 0; r < nr; ++r) tt->vec_dot(H, &ot[r], 0, wt.data() + (size_t) r * rb, 0, act.data(), 0, 1); });
-        if (kc::cpu_avx512_ok()) timed("avx512", [&] { kc::iq_exact_512_rows(type, wt.data(), rb, H, &ap, 1, &otp, 0, nr); });
-        std::vector<float> ot2(nr), ot3(nr);
-        float* otp3[3] = {otp, ot2.data(), ot3.data()};
-        if (kc::cpu_avx512_ok()) timed("avx512, 3 tokens", [&] { kc::iq_exact_512_rows(type, wt.data(), rb, H, ap3, 3, otp3, 0, nr); });
     }
 }
 
@@ -733,7 +641,6 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(5);
     cpu_dot();
-    cpu_exact_dots();
     if (bench) cpu_bench();
     cpu_pair(19, 19, rng);
     cpu_pair(16, 16, rng);

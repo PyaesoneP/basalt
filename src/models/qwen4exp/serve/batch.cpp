@@ -23,7 +23,7 @@ bool QfnRuntime::next_batch_window() {
     if (kv_floor > 0)
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (!bs[(size_t) b].active) continue;
-            basalt::core::SessionState& u = *bslot_ss[0][(size_t) b];
+            basalt::core::SessionState& u = *bslot_ss[(size_t) b];
             const int64_t backed = basalt::core::session_kv_cells(u), at = bs[(size_t) b].p;
             if (at + 2 * MR + 64 <= backed) continue;
             std::string ke;
@@ -50,7 +50,6 @@ bool QfnRuntime::next_batch_window() {
     if (!any) return true;
     const bool was_busy = basalt::core::progress().busy.load();
     basalt::core::progress().busy.store(true);
-    if (!ov_active) apply_pending(false);
     if (batch_adapt && !ov_active) {
         // the tier follows what all the slots' rows route: a round every --adapt-every windows.  Its steps
         // are taken once their copies are done; the copies out of the RAM tier (which may read the experts
@@ -109,7 +108,7 @@ bool QfnRuntime::next_batch_window() {
     if (!batch_on() && bt_windows > 0) {
         const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
         const double L = (double) g.n_layers;
-        basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (CUDA0 GPU-reach wait %.2f + "
+        basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (GPU-reach wait %.2f + "
                              "CPU experts %.2f) + commit %.2f + draft %.2f; per layer-window: CPU experts %.2f, VRAM hits "
                              "%.2f, PCIe %.2f; %.1f rows/s over %.0f ms of wall time (admissions included)",
                      (long long) bt_windows, bt_rows / w, bt_run / w, (ver.ms_wait - bt_wait0) / w,
@@ -118,11 +117,10 @@ bool QfnRuntime::next_batch_window() {
                      1000.0 * bt_rows / std::max(wall, 1e-9), wall);
         if (batch_adapt) {
             basalt::log::info("basalt batch adapt", "%lld rounds, %lld swaps queued (%.1f per round), %lld deferred "
-                                 "(no free RAM place), %.3f ms/window of host time, peer swaps total %lld",
+                                 "(no free RAM place), %.3f ms/window of host time",
                          (long long) ba_rounds, (long long) ba_swaps,
                          ba_rounds > 0 ? (double) ba_swaps / (double) ba_rounds : 0.0,
-                         (long long) ba_noplace, ba_ms / w,
-                         (long long) (peer.valid() ? peer.swaps() : 0));
+                         (long long) ba_noplace, ba_ms / w);
             ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_noplace = 0;
             ba_ms = 0;
         }
@@ -132,10 +130,8 @@ bool QfnRuntime::next_batch_window() {
                                  "tokens/s", (double) bt_tokens / (double) bt_slotwin, (double) bt_slotwin / w,
                          bt_rows / w, (long long) bt_dr_acc, (long long) bt_dr_off, bt_draft / w,
                          bt_draft / (double) bt_slotwin, 1000.0 * (double) bt_tokens / std::max(wall, 1e-9));
-        for (size_t k = 0; k <= stages.size(); ++k) {
-            const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
-            if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
-        }
+        const std::string pr = ver.profile_report();
+        if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         bt_run = bt_commit = bt_draft = 0;
         bt_windows = bt_rows = bt_tokens = bt_slotwin = bt_dr_off = bt_dr_acc = 0;
     }
@@ -179,7 +175,6 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
                 if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
             }
         }
-        const basalt::core::OnDevice on_h(hist_dev);
         if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             e = "batch: the penalty histories could not be staged";
             return false;
@@ -190,7 +185,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
     drive.d.experts = 0;
     drive.d.failed = false;
     const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
+    if (!ver.run_slot_segs(slots, lens, n, tok, pos, drive_pool_multi, &drive, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
@@ -231,7 +226,7 @@ int QfnRuntime::init_batch() {
     logit_hash = basalt::core::diagnostics().logit_hash;
 
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
-    batch_adapt = adapt_fast && !drive.d.usage.empty();
+    batch_adapt = !drive.d.usage.empty();
     ba_win = 0;
     ba_swaps = 0;
     ba_rounds = 0;

@@ -26,7 +26,7 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    int run(program::CommonOptions& o, std::vector<program::GpuCard>&) const override { return run_model(o, pretokenizer()); }
+    int run(program::CommonOptions& o) const override { return run_model(o, pretokenizer()); }
     // --spec N: windows of up to N rows, the MTP block drafting N - 1 tokens after each (at most kMaxDrafts)
     // --prefill-chunk N: a prompt chunk's rows (0: decode windows only)
     // --kv fp8|int8: the sparse attention's KV rows
@@ -69,8 +69,6 @@ public:
         p.ignore_merges = true;
         return p;
     }
-    // one card, or the experts' blocks of layers on peer cards
-    program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
     int max_slots() const override { return 1; }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", ""}; }

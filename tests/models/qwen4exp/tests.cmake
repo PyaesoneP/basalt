@@ -77,12 +77,6 @@ basalt_test(conversation_snapshot_test gpu
             LIBS model_qwen4exp_engine
             SKIP77
             TIMEOUT 120)
-# the prompt-time layer split's state moves (a layer range into a prompt session, back, into a checkpoint)
-basalt_test(prompt_split_state_test gpu
-            SOURCES tests/core/prompt_split_state_test.cpp
-            LIBS model_qwen4exp_engine
-            SKIP77
-            TIMEOUT 300)
 # the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, the hc8 table
 basalt_test(model_file_test cpu SOURCES tests/core/model_file_test.cpp LIBS model_qwen4exp_engine TIMEOUT 60)
 # the elastic-KV regrow publishes only refills whose copies landed (host only)
@@ -133,20 +127,6 @@ set_tests_properties(generate_prompt_test PROPERTIES TIMEOUT 900 SKIP_RETURN_COD
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 basalt_test(dec_gdn_parity gpu
             SOURCES tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
-            LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
-            INCLUDES ${_gpu_include_directories}
-            SKIP77)
-# a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
-# no model; --bench)
-basalt_test(gdn_head_split_parity gpu
-            SOURCES tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp
-            LIBS model_qwen4exp_kernels artifact ${_gpu_runtime_target}
-            INCLUDES ${_gpu_include_directories}
-            SKIP77)
-# the peer table update by kernel and the counter zeroing against the span copy and memset they replace, bitwise
-# (GPU, synthetic, no model; --bench times each behind a burst of expert copies on another stream)
-basalt_test(dm_table_put_parity gpu
-            SOURCES tests/models/qwen4exp/kernels/dm_table_put_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories}
             SKIP77)
@@ -221,6 +201,13 @@ basalt_test(hc_fused_parity gpu
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories}
             ARGS 20 1 8 --check-only --stress 200)
+# the fused read at each shape against its steps one after another, bitwise
+basalt_test(hc_fused_steps_parity gpu
+            SOURCES tests/models/qwen4exp/kernels/hc_fused_steps_parity.cpp
+            LIBS model_qwen4exp_kernels kernels ${_gpu_runtime_target}
+            INCLUDES ${_gpu_include_directories}
+            ARGS --no-bench
+            SKIP77)
 basalt_test(mid_chain_parity gpu
             SOURCES tests/models/qwen4exp/kernels/mid_chain_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
@@ -363,6 +350,8 @@ basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp16_parity COMMAND qsa_dec_fused_parity 20 0 0 0 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp16_split_parity COMMAND qsa_dec_fused_parity 20 1 0 0 1)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_direct_parity COMMAND qsa_dec_fused_parity 20 0 0 0 2)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_direct_split_parity COMMAND qsa_dec_fused_parity 20 1 0 0 2)
 basalt_test(qsa_seg_parity gpu
             SOURCES tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
@@ -526,10 +515,6 @@ basalt_test(prefill_fp4_test gpu
             SKIP77
             TIMEOUT 300)
 
-basalt_test(ds41_peer_parity gpu
-            SOURCES tests/kernels/ds41_peer_parity.cpp
-            LIBS model_qwen4exp_engine kernels kernels_cpu core ${_gpu_runtime_target}
-            INCLUDES ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
 add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
 target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
@@ -551,3 +536,13 @@ basalt_test(ple_q5_1_parity cpu
             SOURCES tests/kernels/ple_q5_1_parity.cpp
             LIBS model_qwen4exp_kernels kernels core ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories})
+
+# the layered engine's calculations on a small pack
+basalt_test(qwen4exp_calc_test cpu SOURCES tests/models/qwen4exp/next/calc_test.cpp INCLUDES tests/models/qwen4exp/next
+            LIBS qwen4exp_calc)
+# a prompt read in chunks: their sizes, the rows by expert, the buffers, the programs
+basalt_test(qwen4exp_read_test cpu SOURCES tests/models/qwen4exp/next/read_test.cpp INCLUDES tests/models/qwen4exp/next
+            LIBS qwen4exp_calc)
+# a small model of random weights in every kind of pack: windows and prompt chunks against each other
+basalt_test(qwen4exp_formats_test gpu SOURCES tests/models/qwen4exp/next/formats_test.cpp INCLUDES tests/models/qwen4exp/next
+            LIBS qwen4exp_act ggml_quants TIMEOUT 300)

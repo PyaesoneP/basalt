@@ -3,9 +3,8 @@
 // With most experts resident on the GPU, many layers hand the pool nothing, the workers go to sleep in the middle
 // of a request, and the next tiny batch (one or two experts) is often finished by the host and the awake workers
 // before a sleeper has even woken.  That late wake-up is what the park/claim protocol has to survive.  This drives
-// hundreds of thousands of such batches - 0-4 jobs, run_split_multi_native(), with pauses long enough for the workers
-// to sleep - and checks that every batch returns, with every job's output written and equal to a first run's.  On a
-// CPU without the AVX-512 kernels the batches go through run_split_multi_native() on an i-quant format instead.  Idle
+// hundreds of thousands of such batches - 0-4 jobs through run_split_multi_native() on an i-quant format, with pauses long enough for the workers
+// to sleep - and checks that every batch returns, with every job's output written and equal to a first run's.  Idle
 // work (idle_start) runs between half of the batches, with a barrier across the workers like the warm-up's, and must
 // never be running once a batch or idle_stop has returned.  The active worker count changes at random between batches.  A watchdog thread turns a hang into a failure instead of a
 // frozen test.
@@ -44,10 +43,9 @@ int main(int argc, char** argv) {
     }
     constexpr int NJ = 4;
     std::vector<float> out((size_t) NJ * kWidth);
-    // the AVX-512 path: whole experts and row parts of one token
     std::vector<std::vector<uint8_t>> blobs(NJ);
     std::vector<float> x(kWidth, 0.25f);
-    // the native path: an IQ2_S gate/up + IQ4_NL down layer, two tokens on the odd experts
+    // an IQ2_S gate/up + IQ4_NL down layer, two tokens on the odd experts
     cpu::NativeFmt fmt;
     std::vector<uint8_t> nact((size_t) 2 * cpu::kNativeActBytes);
     std::vector<float> out2((size_t) NJ * kWidth);

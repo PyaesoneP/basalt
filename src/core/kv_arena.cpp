@@ -20,8 +20,9 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    where_ = where;
-    if (!vmm::supported(where) || (gran_ = vmm::granularity(where)) == 0) {
+    // (a granule of either memory: an array may have pages in both)
+    gran_ = vmm::supported(where) ? std::max(vmm::granularity(Backing::Device), vmm::granularity(Backing::Host)) : 0;
+    if (gran_ == 0) {
         err = "KvArena: the elastic KV needs the driver's virtual memory management, which this GPU or driver does "
               "not offer";
         return false;
@@ -34,6 +35,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         a.page_bytes = pb;
         a.tail_bytes = i < tail_bytes.size() ? tail_bytes[i] : 0;
         a.reserved = (pb * (uint64_t) pages + a.tail_bytes + gran_ - 1) / gran_ * gran_;
+        a.in_vram = where == Backing::Device ? a.reserved : 0;
         a.base = vmm::reserve(a.reserved);
         if (a.base == nullptr) {
             err = "KvArena: cannot reserve the address range of a KV pool";
@@ -49,6 +51,13 @@ void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
 }
 
+void KvArena::set_in_ram_from(size_t i, int64_t cells) {
+    if (i >= arrays_.size()) return;
+    Array& a = arrays_[i];
+    const uint64_t bytes = (uint64_t) (std::max<int64_t>(cells, 0) / page_cells_) * a.page_bytes;
+    a.in_vram = std::min(a.reserved, (bytes + gran_ / 2) / gran_ * gran_);
+}
+
 void KvArena::close() {
     if (!arrays_.empty()) cudaDeviceSynchronize();
     for (Array& a : arrays_) {
@@ -58,6 +67,13 @@ void KvArena::close() {
     arrays_.clear();
     cells_ = 0;
     pages_ = 0;
+}
+
+std::vector<const uint8_t*> KvArena::seams() const {
+    std::vector<const uint8_t*> at;
+    for (const Array& a : arrays_)
+        if (a.in_vram > 0 && a.in_vram < a.reserved) at.push_back(a.base + a.in_vram);
+    return at;
 }
 
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
@@ -73,28 +89,29 @@ void KvArena::recount() {
     cells_ = pages * page_cells_;
 }
 
-uint64_t KvArena::mapped_bytes() const {
+uint64_t KvArena::mapped_bytes(Backing where) const {
     uint64_t b = 0;
-    for (const Array& a : arrays_) b += a.mapped();
+    for (const Array& a : arrays_) b += a.part(a.mapped(), where);
     return b;
 }
 
-uint64_t KvArena::bytes_for(int64_t cells) const {
+uint64_t KvArena::bytes_for(int64_t cells, Backing where) const {
     uint64_t b = 0;
-    for (const Array& a : arrays_) b += need(a, cells);
+    for (const Array& a : arrays_) b += a.part(need(a, cells), where);
     return b;
 }
 
-uint64_t KvArena::grow_bytes(int64_t cells) const {
+uint64_t KvArena::grow_bytes(int64_t cells, Backing where) const {
     uint64_t b = 0;
-    for (const Array& a : arrays_) b += std::max(need(a, cells), a.mapped()) - a.mapped();
+    for (const Array& a : arrays_) b += a.part(std::max(need(a, cells), a.mapped()), where) - a.part(a.mapped(), where);
     return b;
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
-    if (where_ == vmm::Backing::Host) {   // asked first: short of RAM the OS ends a program sooner than the driver fails
+    if (const uint64_t want = grow_bytes(cells, Backing::Host); want > 0) {
+        // asked first: short of RAM the OS ends a program sooner than the driver fails
         bool known = false;
-        const uint64_t want = grow_bytes(cells), room = platform::ram_budget(&known);
+        const uint64_t room = platform::ram_budget(&known);
         if (known && want > room) {
             err = std::to_string(want >> 20) + " MiB of page-locked RAM for the KV pools: " + std::to_string(room >> 20) +
                   " MiB are free past the reserve (--ram-reserve-mib)";
@@ -106,21 +123,22 @@ bool KvArena::map(int64_t cells, std::string& err) {
         const uint64_t want = need(a, cells);
         for (uint64_t at = a.mapped(); at < want; at = a.mapped()) {
             // this mapping ends at the first grid line past `at`; lines finer than a page are a page apart
-            uint64_t end = want;
+            const Backing where = at < a.in_vram ? Backing::Device : Backing::Host;
+            uint64_t end = where == Backing::Device ? std::min(want, a.in_vram) : want;
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = vmm::map(a.base + at, end - at, nullptr, where_);
+            const unsigned long long h = vmm::map(a.base + at, end - at, nullptr, where);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
-                err = where_ == vmm::Backing::Host ? "the driver cannot page-lock RAM for the KV pools"
-                                                   : "the driver has no VRAM for the KV pools";
+                err = where == Backing::Host ? "the driver cannot page-lock RAM for the KV pools"
+                                             : "the driver has no VRAM for the KV pools";
                 return false;
             }
             a.extents.push_back({at, end - at, h});
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
-            if (where_ == vmm::Backing::Host) {   // the CPU's to fill: the device's memset refuses RAM mapped here
+            if (where == Backing::Host) {   // the CPU's to fill: the device's memset refuses RAM mapped here
                 std::memset(a.base + at, 0, (size_t) (end - at));
                 if (have > 0) std::memcpy(a.base + at, a.contents.data() + at, (size_t) have);
                 continue;

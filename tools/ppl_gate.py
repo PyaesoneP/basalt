@@ -3,10 +3,8 @@
 
 The base is `llama-perplexity --kl-divergence-base`'s file (wikitext-2, 512-token chunks, second half scored). The
 engine runs as `--serve` with the model plus --ppl-base and --ppl-out; per chunk it reads the first half as a prompt
-and teacher-forces the rest through verify windows of T tokens (see the engine's ppl_gate.hpp). It sets --spec 5 and,
-when there are two visible GPUs, --gpu 0,1 --gpu-mode peer (--gpu-mode goes only with two or more cards, so a --gpu
-that names one card drops it). `--architecture qwen4exp` also disables adaptive swaps so placement stays
-fixed. Flags passed after the tool's options replace these defaults.
+and teacher-forces the rest through verify windows of T tokens (see the engine's ppl_gate.hpp). It sets --spec 5.
+`--architecture qwen4exp` also disables adaptive swaps so placement stays fixed. Flags passed after the tool's options replace these defaults.
 
   python3 tools/ppl_gate.py --model FILE.basalt --architecture qwen4exp|other \
                              --base base.kld --out DIR [--engine-bin BIN] [--chunks 20] [--t 3]
@@ -204,19 +202,6 @@ def diff(pa: str, pb: str) -> str:
             f"{'none' if first is None else 'chunk %s pos %s' % first}")
 
 
-def gpu_count() -> int:
-    try:
-        out = subprocess.run(["nvidia-smi", "--list-gpus"], capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    return sum(1 for line in out.splitlines() if line.startswith("GPU "))
-
-
-def gpu_ids(args: list[str]) -> int:
-    """How many cards `args` put the model on (--gpu 0,1 -> 2)."""
-    return len(args[args.index("--gpu") + 1].split(",")) if "--gpu" in args else 1
-
-
 def set_args(args: list[str], extra: list[str]) -> list[str]:
     """`args` with each flag of `extra` replacing the same flag (and its value) in `args`, or added."""
     out = list(args)
@@ -241,17 +226,13 @@ def run(a) -> int:
     model_path = Path(a.model)
     args = ["--model", str(model_path.resolve()), "--spec", "5"]
     if a.architecture == "qwen4exp":
-        args += ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
+        args += ["--adapt-swaps", "0"]
     args += ["--max-context", "4096"]
     # No conversation caching: each chunk must start from nothing (a reused prompt prefix would score rows
     # the engine did not read in this request), and a model whose session keeps no running state cannot
     # checkpoint at all - with caching on, serve fails the request with "this model keeps no checkpoint".
     args += ["--prompt-cache", "0"]
-    if gpu_count() > 1:
-        args += ["--gpu", "0,1"]   # a model that only splits: add --gpu-mode split
     args = set_args(args, a.engine_args + ["--ppl-base", str(Path(a.base).resolve())])
-    if "--gpu-mode" not in args and gpu_ids(args) > 1:
-        args += ["--gpu-mode", "peer"]      # one card refuses a mode: "a mode needs two or more"
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     rows = out / "rows.tsv"
@@ -328,7 +309,7 @@ def run(a) -> int:
     extra = {"T": a.t, "load s": f"{t_load:.0f}", "run s": f"{t_run:.1f}", "passes": f"{passes}",
              "prompt ms/chunk": f"{pp_ms / max(1, sent):.0f}", "decode ms/chunk": f"{dec_ms / max(1, sent):.0f}",
              "decode routed experts": f"{look + off}: VRAM hits {100.0 * hits / max(1, look + off):.1f}%, "
-                                      f"peer GPU/PCIe {100.0 * off / max(1, look + off):.1f}%, "
+                                      f"GPU over PCIe {100.0 * off / max(1, look + off):.1f}%, "
                                       f"CPU {100.0 * (look - hits) / max(1, look + off):.1f}%"}
     rep = summary(str(rows), extra)
     if passes > 1:

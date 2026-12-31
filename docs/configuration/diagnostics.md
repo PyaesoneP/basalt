@@ -1,90 +1,77 @@
-# Diagnostics and measurement flags
+# Measuring and debugging
 
-Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
-Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
+Options for measuring and testing the engine. They are off by default and are not settings.
 
-## One-shot generation
+## Speed: `basalt-bench`
 
-| Flag | Binary | Default | What it does |
-|---|---|---|---|
-| `--tokens`, `--tokens-file` | CLI | required | The prompt as token ids. |
-| `--max-new` | CLI | 16 | Tokens to generate. |
-| `--greedy` | CLI | on | Argmax decoding. |
-| `--seed` | CLI | | Sample with this seed under `--top-k` 20, `--top-p` 0.95, `--temperature` 1.0; the same seed gives the same text on every model, and `--temperature 0` stays greedy. |
-| `--stop-eos` | CLI | off | Stop at an end-of-turn token. |
-| `--eos-ids` | engine | the pack's | The end-of-turn tokens. |
-| `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON and exit. |
+```sh
+bin/basalt-bench --engine bin/basalt-next --model PACK.basalt [bench options] [-- ENGINE OPTIONS...]
+```
 
-## Timing and profiles
+It starts the engine, reads prompts and decodes fixtures from `data/bench`, and prints a table with the power limit. Name the engine:
+without `--engine` it takes `bin/basalt`.
 
-| Flag | Binary | What it does |
-|---|---|---|
-| `--stats` | CLI | Per-token wall time, host phases and the pool's breakdown. |
-| `--no-pool` | CLI | Skip the CPU expert pool: the GPU-only floor. |
-| `--no-capture` | CLI | Run layers directly, not as graphs. Needs `--no-pool`. |
-| `--stage-timing` | CLI | Per-stage shares by kernel count. Needs `--no-capture`. |
-| `--graph-only` | CLI | Time the per-layer `pre` graphs only. |
-| `--gpu-only-full` | CLI | Replay every graph and the head, no pool: the per-token GPU floor. Not with `gpu-mode split`. |
-| `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with `gpu-mode split`. |
-| `--profile` | serve | GPU stage times per request. Not for A/B timing. |
-| `--wait-stats` | serve | Host wait times in the decode loop. |
-| `--decode-timing` | serve | One line per request on where decode time went. |
-| `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and `FILE.tk` with each verified row's target distribution beside the draft head's top-4. |
-| `--decode-events` | serve | At a request's end: GPU time per window's verify, commit and draft, and the idle gap. |
-| `--diag-logit-hash` | serve | A hash of each accepted row's head logits on stderr (`tools/gpu_identity.py --logits`). |
+| Option | Default | What it does |
+| --- | --- | --- |
+| `-t conv,struct,prose` | | Decodes these fixtures, always in this order |
+| `-p DEPTHS` | 16384 | Reads prompts of these lengths, `16k,32k` |
+| `-r N` | 1 | Repeats the set. The first round is the cold one |
+| `--seed N` | the clock | Makes the sampled fixtures repeat |
+| `--set "OPTION VALUE"` | | Replaces or adds an engine option |
+| `-o md`, `-o json` | `md` | JSON has every window, clock and option |
+| `--logs DIR` | | Keeps the engine's logs |
+| `--power-label W` | read from the card | The limit to print, where the driver does not tell |
+| `--hardware` | | Measures CPU, RAM and the link, without a model |
 
-## Dumps and speculation tests
+A cold first run at the settings people use is the number that counts. How to compare two builds:
+[building](../building.md#comparing-two-builds).
 
-| Flag | Binary | What it does |
-|---|---|---|
-| `--dump-residual`, `--dump-mixed`, `--dump-final-r` | CLI | Write residual or head inputs as f32, for bisecting. |
-| `--dump-routing` | CLI | Routed expert ids and weights per layer and position. |
-| `--spec-oracle FILE` | CLI | With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test. |
-| `--prefill-until P` | CLI | Batch the first P prompt positions; run the rest teacher-forced. |
-| `--spec-corrupt N` | CLI | Replace every Nth draft with a wrong token, to test rejection. |
-| `--diag-batch-check` | CLI | With `--batch N` (2 or more) and a prompt: every session's windows alone against the same windows batched, bitwise ([batched decoding](../architecture/batching.md)). |
-| `--diag-gpu-cut L` | CLI, serve | With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model. |
-| `--diag-gpu-same` | serve | With `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference. |
-| `--diag-main-card-bits` | CLI, serve | The other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed. |
-| `--diag-fixed-experts` | CLI, serve | A prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows. |
-| `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
+## Quality: `basalt-bench`
 
-## Experts and n-gram table
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--quality FILE` | | The [quality suite](../precision/quality-suite.md) against a stored reference |
+| `--smoke` | | A twentieth of it |
+| `--quality-top K` | 256 | Ids compared per row |
+| `--quality-role R` | `assistant` | The rows to score: `assistant`, `other`, `all` |
+| `--quality-max-context N` | 5120 | Leaves out longer conversations |
+| `--quality-boot B` | 2000 | Bootstrap resamples of the error bars |
+| `--kld [N]`, `--kld-base FILE`, `--kld-t T` | 20 chunks, T 3 | [Wikitext KLD](../precision/quality.md#wikitext-kld) |
 
-| Flag | Binary | Default | What it does |
-|---|---|---|---|
-| `--ple-io direct`, `ram` | engine | `direct` | Read the n-gram table unbuffered (`direct`) or lock it in RAM (`ram`). |
-| `--ple-row-cache`, `--ple-inflight`, `--ple-delay-us` | engine | 1048576 rows, 256, 0 | Row cache size, outstanding reads, and injected read delay for tests. |
+## One prompt, no server
 
-## Quality suite, KLD gate and bench
+```sh
+bin/basalt-next --model PACK.basalt --tokens 1,2,3 --max-new 32
+```
 
-| Flag or key | Binary | Default | What it does |
-|---|---|---|---|
-| `--quality FILE` | bench | | Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md) |
-| `--smoke` | bench | | Quality suite: deterministic smoke slice (every 20th conversation shorter than 5,000 tokens). |
-| `--quality-top K` | bench | 256 | Quality suite: top-K ids written per row (`score_top=K`, 1..256). |
-| `--quality-role R` | bench | `assistant` | Quality suite: rows to score (`assistant`, `other`, or `all`). |
-| `--quality-max-context N` | bench | 5120 | Quality suite: `--max-context N` for the engine (unless overridden after `--`) and skip longer conversations. |
-| `--quality-boot B` | bench | 2000 | Quality suite: conversation-level bootstrap resamples (fixed seed 0). |
-| `--kld [N]` | bench | 20 chunks | Run the wikitext PPL/KLD/top-1 gate through decode. [wikitext KLD](../precision/quality.md#wikitext-kld) |
-| `--kld-base FILE` | bench | | The llama.cpp KL-divergence base for `--kld`. |
-| `--kld-t N` | bench | 3 | Tokens per verify window in `--kld`. |
-| `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows. |
-| `ppl=K`, `ppl_t=T` | request keys | | Wikitext KLD gate: score chunk K; window width T. |
-| `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--tokens LIST`, `--tokens-file PATH` | | The prompt as token ids |
+| `--max-new N` | 16 | Tokens to write |
+| `--greedy` | on | The likeliest token each time |
+| `--seed S` | | Draws instead, with `--top-k` 20, `--top-p` 0.95 and `--temperature` 1 unless given |
+| `--stop-eos`, `--eos-ids LIST` | off, the pack's | Stops at an end token |
+| `--gpu-plan` | | Prints the card and the checked options as JSON, and exits |
 
-| Bench flag | Default | What it does |
-|---|---|---|
-| `-t conv,struct,prose` | | Decode fixtures, run in that order. |
-| `-p DEPTHS` | `-p 16384` with no `-t` or `-p` | Prefill depths, e.g. `32k`. |
-| `-r N` | 1 | Repetitions; above 1 the table shows mean and deviation. |
-| `--seed N` | | Seed every decode request. |
-| `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
-| `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
-| `-o md` or `json` | md | Output format. |
-| `--power-label W` | read from the GPU | The power limit to print. |
-| `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
-| `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
+## What windows did
 
-`basalt-device` (in the build folder): `--list-devices`, `--link-rates`, `--selftest`.
+| Option | What it does |
+| --- | --- |
+| `--draft-log FILE` | A line for each window: its rows, the drafts kept, whether a repeat made them, its times |
+| `--diag-logit-hash` | A hash of each kept row's logits in the log, for `tools/greedy_identity.py --logits` |
+| `--ppl-base FILE`, `--ppl-out FILE` | The reference of `ppl=` requests, and where scored rows go |
 
+On `--serve`, a request line may carry `ppl=K` (score chunk K of the base, `ppl_t=T` tokens a window) or `score=N score_top=K` (force the
+request's own tokens and write the rows from N on with their K likeliest ids).
+
+## The engine's log
+
+`~/.cache/basalt/<id>/engine.log`. The start names the tiers' sizes, and each request ends with where its experts were computed and
+what was read from the SSD. The same figures are in the server's `done` line and on `/metrics`.
+
+`build/basalt-device --list-devices`, `--link-rates` and `--selftest` check the card alone.
+
+## Load on a running server
+
+`tools/serve_soak.py URL topics --streams 4` runs steady streams, and `soak` random traffic with cancels and overlong prompts.
+`tools/batch_identity.py` compares prompts answered alone and together.

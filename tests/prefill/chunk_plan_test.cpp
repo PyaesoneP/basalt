@@ -1,5 +1,4 @@
-// tests/prefill/chunk_plan_test.cpp - the chunks a prompt part is read in on one card, and the draft layer's rows a split read
-// across the cards hands back.
+// tests/prefill/chunk_plan_test.cpp - the chunks a prompt part is read in.
 #include "basalt/prefill/chunk_plan.hpp"
 
 #include <cstdio>
@@ -14,27 +13,8 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
-    // the draft layer's rows a split read holds back: two chunks in place, more past the chunk in both buffers
-    {
-        auto room = [](size_t n, int64_t chunk, int64_t hand) {
-            return split_draft_room(std::vector<int64_t>(n, chunk), chunk, hand);
-        };
-        CHECK(room(2, 16384, 16384) == 16384);
-        CHECK(room(3, 16384, 16384) == 32768);
-        CHECK(room(4, 16384, 16384) == 32768);
-        // a deep part: smaller chunks than the buffers were made for leave the rest of both buffers
-        std::vector<int64_t> deep(17, 14848);
-        deep.front() = 16384;
-        deep.back() = 9000;
-        CHECK(split_draft_room(deep, 14848, 27392) == 2 * 14848 + 2 * (27392 - 14848));
-        CHECK(split_draft_room(deep, 14848, 27392) >= 32832);
-        CHECK(2 * 14848 < 32832);   // the window the two chunks before the kept one alone could not hold
-        CHECK(room(4, 4096, 16128) == 2 * 4096 + 2 * (16128 - 4096));
-        CHECK(room(2, 4096, 2048) == 4096);
-    }
-    // a split read's chunks are the prompt path's: the main card keeps its last chunk, and the stages' state comes back
-    // once the last stage has read the chunk before it, so the planned last chunk must start where the prompt path's
-    // does, for every part length and cap (deep parts on smaller cards take caps just above the head chunk)
+    // the planned chunks are the ones the prompt path reads, for every part length and cap (deep parts on small cards take
+    // caps just above the head chunk)
     {
         constexpr int64_t kHead = 16384;
         auto path_chunks = [](int64_t n, int64_t T, int64_t head_set) {   // Prefill::run_impl's chunk_len

@@ -9,9 +9,8 @@ namespace basalt::models::qwen4exp::serve {
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
 int32_t QfnRuntime::loan_plan(int64_t live, int64_t& chunk) {
-    PfPart& p = pf_parts[0];
     auto fits = [&](int64_t c) {
-        const int64_t k = part_slots(p, c);
+        const int64_t k = loan_slots(c);
         return k > 0 && k + 128 <= live && !(o.prefill_auto && k * 100 > auto_lend_pct * live);
     };
     // auto: the largest chunk on the start-up's 256-token grid, so a few slots lent away cost a few tokens
@@ -23,16 +22,15 @@ int32_t QfnRuntime::loan_plan(int64_t live, int64_t& chunk) {
     }
     while (c > 256 && !fits(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
     chunk = c;
-    return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
+    return (int32_t) std::max<int64_t>(0, live - loan_slots(c));
 }
 
 void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
-    if (pf_parts.empty() || pf_parts[0].first < 0) return;
-    PfPart& p = pf_parts[0];
+    if (loan.first < 0) return;
     int64_t c = 0;
-    p.first = loan_plan(xcache.slots(), c);
+    loan.first = loan_plan(xcache.slots(), c);
     o.prefill_chunk = c;
-    p.first_now = -1;   // laid out again at the next loan
+    loan.first_now = -1;   // laid out again at the next loan
 }
 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
@@ -42,7 +40,7 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
     if (!src.ram().complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
-    if (!pf_parts.empty() && pf_parts[0].first >= 0) {
+    if (loan.first >= 0) {
         int64_t c = 0;
         from = std::min<int64_t>(live, loan_plan(live, c));
     }
@@ -82,8 +80,7 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
 }
 
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
-// request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
-// the way
+// request between the two, so it needs no --vram-elastic (any segmented cache does)
 bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
@@ -100,12 +97,12 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                       : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
         return false;
     }
-    if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
-    for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
+    if (!loan.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);                     // the adaptive tier's swaps in flight land first
-    if (!xq_drain()) { e = "VRAM: an adaptive swap failed"; return false; }
+    if (!xq_drain()) {   // the adaptive tier's swaps in flight land first
+        e = "VRAM: an adaptive swap failed";
+        return false;
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -117,7 +114,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-        128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+        128 + (loan.first < 0 ? 0 : loan_slots(256)));
     std::string note;
     if ((int64_t) free_b < want_free) {
         const int64_t floor_b = xcache.bytes_of(floor_slots);
@@ -195,7 +192,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved
         // back).  The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
         if (src.ram().complement_ready()) {
-            const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
+            const int64_t loan_from = loan.first < 0 ? INT64_MAX : loan.first;
             size_t released = 0;
             for (size_t j = 0; j < host_res.size(); ++j)
                 if (host_res[j] >= 0 && host_res[j] < loan_from &&
@@ -218,7 +215,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     char line[400];
     std::snprintf(line, sizeof line, "VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld "
                   "expert_cache_mib=%lld expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld "
-                  "ram_homes_mib=%lld\n", reserve, (long long) gpu_slots(), (long long) xcache.full_slots(),
+                  "ram_homes_mib=%lld\n", reserve, (long long) xcache.slots(), (long long) xcache.full_slots(),
                   (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
                   (long long) (free_b >> 20), (long long) o.prefill_chunk, (long long) (src.ram().homes_bytes() >> 20));
     if (reply != nullptr) *reply = line;
@@ -234,8 +231,8 @@ int QfnRuntime::init_memory() {
                           (double) held / 1073741824.0);
     if (srcp == &src && src.ram().complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
-        const uint64_t add = src.ram().top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
-            return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
+        const uint64_t add = src.ram().top_up(profile, [&](int32_t l, int32_t e) {
+            return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0;
         }, o.resident_pin, n_top);
         if (add > 0) {
             basalt::platform::watch_resident_ram(true, src.ram().resident_bytes() + add);

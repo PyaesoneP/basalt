@@ -164,6 +164,7 @@ int parity(const std::string& dir, const std::string& golden) {
     const auto t0 = std::chrono::steady_clock::now();
     const PreTok pre = kQwen35;
     t.set_pretokenize(pre);
+    t.set_ignore_merges(read_all(dir + "/tokenizer.json").find("\"pre\": \"qwen4\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

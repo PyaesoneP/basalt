@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt"))
 BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / "basalt-bench"))
 # bench's own options that share an engine flag's name
-BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu", "--gpu-mode", "--gpu-share"}
+BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu"}
 
 
 def engine_flags() -> list[str]:
@@ -49,9 +49,11 @@ class BenchFlags(unittest.TestCase):
                    *sorted((ROOT / "src/models").glob("*/flags.cpp")),
                    *sorted((ROOT / "src/models").glob("*/adapter.cpp"))]
         parsed = {f for s in sources for f in re.findall(r'a == "(--[a-z0-9-]+)"', s.read_text())}
+        tables = [ROOT / "src/next/calc/options.cpp", *sorted((ROOT / "src/models").glob("*/next/calc/settings.cpp"))]
+        parsed |= {f for t in tables for f in re.findall(r'^\s+\{"(--[a-z0-9-]+)"', t.read_text(), re.M)}
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
-        for known in ("--spec", "--kv", "--max-context", "--gpu", "--gpu-mode", "--gpu-share"):
+        for known in ("--spec", "--kv", "--max-context", "--gpu"):
             self.assertIn(known, flags)
 
     def test_every_engine_flag_reaches_the_engine(self):
@@ -75,8 +77,8 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--kv") + 1], "f16")
 
     def test_a_switch_does_not_take_the_next_option(self):
-        cmd = self.command("--peer-exclusive", "-p", "16384", "-t", "prose", "--vram-reserve-mib", "-1")
-        self.assertIn("--peer-exclusive", cmd)
+        cmd = self.command("--resident-experts", "-p", "16384", "-t", "prose", "--vram-reserve-mib", "-1")
+        self.assertIn("--resident-experts", cmd)
         self.assertNotIn("-p", cmd)
         self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "-1")
 
@@ -97,25 +99,16 @@ class BenchFlags(unittest.TestCase):
         cmd = self.command("--spec", "0")
         self.assertEqual(cmd[cmd.index("--spec") + 1], "0")
 
-    def test_the_cards_and_mode_reach_the_engine(self):
+    def test_the_card_reaches_the_engine(self):
         base = [str(BENCH), "--model", "m.basalt", "--fixtures", str(self.fixtures), "--print-command"]
         r = subprocess.run([*base, "--gpu", "0"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         cmd = r.stdout.split()
         self.assertEqual(cmd[cmd.index("--gpu") + 1], "0")
-        self.assertNotIn("--gpu-mode", cmd)
-        # the engine's plan is asked for the cards as the run has them: a mode with one card is refused the engine's way
-        r = subprocess.run([*base, "--gpu", "0", "--gpu-mode", "peer"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn('gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more', r.stderr)
-        r = subprocess.run([*base, "--gpu", "auto"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn('gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md', r.stderr)
-
-    def test_a_card_list_needs_a_mode(self):
-        r = subprocess.run([str(BENCH), "--model", "m.basalt", "--print-command", "--gpu", "0,1"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md" if "names 2" in r.stderr else "gpu 1: ", r.stderr)
+        for bad in ("auto", "0,1"):
+            r = subprocess.run([*base, "--gpu", bad], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(f'gpu "{bad}": expected one card\'s number, like 0; see docs/configuration/gpus.md', r.stderr)
 
     def test_help_lists_the_engine_flags(self):
         r = subprocess.run([str(BENCH), "--help", "--engine", str(ENGINE)], capture_output=True, text=True)

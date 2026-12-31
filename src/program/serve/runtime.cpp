@@ -47,12 +47,7 @@ void Runtime::ckd_finish() {
     const void* dst = ckd.pending();
     if (dst == nullptr) return;
     std::string ce;
-    bool ok = ckd.finish(ce);
-    if (ckd_peer.pending()) {
-        const basalt::core::OnDevice on(ckd_peer_dev);
-        ok = ckd_peer.finish(ce) && ok;
-    }
-    if (ok) return;
+    if (ckd.finish(ce)) return;
     basalt::log::error("basalt serve", "%s", ce.c_str());
     checks.erase(std::remove_if(checks.begin(), checks.end(),
                                 [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; }), checks.end());
@@ -97,16 +92,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     }
     c.state_a.resize(rs.bytes());
     std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
-    // each card's part on its own device
-    const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
-    if (!rs.peer_regions.empty()) {
-        const basalt::core::OnDevice on(rs.peer_device);
-        ckd_peer_dev = rs.peer_device;
-        const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
-        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) return false;
-    }
-    return true;
+    return ckd.save({{c.state_a.data() + rs.head.size(), rs.regions}}, (cudaStream_t) rs.stream, c.state_a.data(), err);
 }
 
 bool Runtime::slot_turn_checkpoint(int b) {
@@ -129,11 +115,9 @@ bool Runtime::slot_turn_checkpoint(int b) {
 }
 
 namespace {
-// A checkpoint's running-state bytes, every card's part.
+// A checkpoint's running-state bytes.
 uint64_t state_bytes(const ConvCheckpoint& c) {
-    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
-    for (const ConvCheckpoint& p : c.stage_parts) n += state_bytes(p);
-    return n;
+    return c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
 }
 }  // namespace
 

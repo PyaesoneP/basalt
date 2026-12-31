@@ -17,17 +17,11 @@ namespace cli = basalt::models::qwen4exp::cli;
 namespace engine_local = basalt::models::qwen4exp::engine_local;
 namespace serve_loans = basalt::models::qwen4exp::serve;
 using engine_local::Drive;
-using engine_local::GpuStage;
 using engine_local::JobRunner;
-using engine_local::PromptStage;
 using engine_local::SlotDelete;
 using engine_local::SlotSession;
-using engine_local::SplitDrive;
-using engine_local::LayerSplit;
-using engine_local::TierPeers;
 using engine_local::drive_pool;
 using engine_local::drive_pool_multi;
-using engine_local::peer_hot_share_order;
 
 
 
@@ -41,11 +35,10 @@ double pcie_frac_for_gbps(double gbps, double base);
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
 // by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so
 // the CPU computes `out` from RAM while the swap is in flight; when the swap has landed, `commit_exchanges` moves
-// them into `in`'s place in RAM.  The RAM copy then again holds exactly the experts no core slot does, and no swap
+// them into `in`'s place in RAM.  The RAM copy then again holds exactly the experts no slot does, and no swap
 // reads the file.  Swaps that need no exchange (`out` in the lend region is held in RAM already; or `in` is not) go
 // on as before; ones beyond the buffers' room wait for a later round.  Runs on the adaptive tier's thread while the
-// GPU commits and drafts: `copy_back(layer, slot, dst)` queues the copy of a slot of the layer's own cache (a layer
-// split keeps one cache per card) into the buffer, and `wait` waits for every queued copy before the refills are queued.
+// GPU commits and drafts: `copy_back(layer, slot, dst)` queues the copy of a slot into the buffer, and `wait` waits for every queued copy before the refills are queued.
 template <class Swap, class CopyBack, class Wait>
 bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
                           std::vector<Swap>& swaps, CopyBack&& copy_back, Wait&& wait) {

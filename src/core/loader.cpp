@@ -194,35 +194,6 @@ void LoadPlan::append(const LoadPlan& other) {
     }
 }
 
-void LoadPlan::append_reusing(const LoadPlan& other) {
-    // this plan's device reads by file and range: "path" or "fd:<n>", offset, bytes, conversion
-    const auto key = [](const File& f, const LoadItem& it) {
-        return (f.fd >= 0 ? "fd:" + std::to_string(f.fd) : f.path) + "@" + std::to_string(it.off) + "+" + std::to_string(it.bytes) +
-               "/" + std::to_string((int) it.conv);
-    };
-    std::map<std::string, std::pair<void*, int>> on_device;   // its destination and device
-    steps_.insert(steps_.end(), other.steps_.begin(), other.steps_.end());
-    for (const LoadItem& it : items_)
-        if (it.from == nullptr && it.dev != nullptr) on_device.emplace(key(files_[(size_t) it.file], it), std::make_pair(it.dev, it.device));
-    for (LoadItem it : other.items_) {
-        const auto found = it.from == nullptr ? on_device.find(key(other.files_[(size_t) it.file], it)) : on_device.end();
-        if (found == on_device.end()) {
-            if (it.from == nullptr) {
-                const File& f = other.files_[(size_t) it.file];
-                it.file = f.fd >= 0 ? file_fd(f.fd) : file(f.path);
-            }
-            add(it);
-            continue;
-        }
-        it.from = (const uint8_t*) found->second.first;
-        it.from_device = found->second.second;
-        it.bytes = conv_out_bytes(it.conv, it.bytes);
-        it.conv = Conv::Copy;
-        it.count = 0;
-        add(it);
-    }
-}
-
 void LoadPlan::to_host(const void* dev_base, uint64_t bytes, uint8_t* host) {
     const uint8_t* lo = (const uint8_t*) dev_base;
     for (LoadItem& it : items_) {
@@ -488,14 +459,12 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     for (const LoadItem& it : items) {
         const bool file_src = it.from == nullptr;
         if ((it.host != nullptr) == (it.dev != nullptr)) { err = "load plan: an item needs one destination"; return false; }
-        if (it.from_device >= 0 && it.conv != Conv::Copy) { err = "load plan: a device source is copied as is"; return false; }
         if (file_src && (it.file < 0 || it.file >= (int) handles.size())) { err = "load plan: an item names no file"; return false; }
         if (it.bytes % conv_unit(it.conv) != 0) { err = "load plan: a converted range is not whole elements"; return false; }
-        for (const int d : {it.dev != nullptr ? it.device : -1, it.from_device})
-            if (d >= 0) {
-                any_dev = true;
-                if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
-            }
+        if (it.dev != nullptr) {
+            any_dev = true;
+            if (std::find(devices.begin(), devices.end(), it.device) == devices.end()) devices.push_back(it.device);
+        }
     }
     for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], handles[i], err)) return false;
@@ -663,17 +632,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             const uint64_t out_len = conv_out_bytes(it.conv, t.len);
             const uint64_t pos = it.off + t.off;
 
-            if (it.from_device >= 0) {   // device memory to host memory or to a device, on the source's stream
-                DevState* ds = dev_state(it.from_device);
-                if (ds == nullptr) break;
-                const uint8_t* src = it.from + t.off;
-                cudaError_t e = cudaSetDevice(it.from_device);
-                if (e == cudaSuccess)
-                    e = it.host != nullptr ? cudaMemcpyAsync(it.host + t.off, src, (size_t) t.len, cudaMemcpyDeviceToHost, ds->stream)
-                                           : cudaMemcpyPeerAsync((uint8_t*) it.dev + t.off, it.device, src, it.from_device,
-                                                                 (size_t) t.len, ds->stream);
-                if (e != cudaSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + cudaGetErrorString(e)); break; }
-            } else if (it.host != nullptr && it.from != nullptr) {   // host memory to host memory
+            if (it.host != nullptr && it.from != nullptr) {   // host memory to host memory
                 convert(it.conv, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
@@ -752,6 +711,7 @@ bool place_start(Loader& loader, const LoadPlan& plan, std::string& err) {
     if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
     LoadProgress::shares(plan.counted_by_target(main_card));
     const bool ok = loader.run(plan, err);
+    LoadProgress::pass_over();
     loader.release_staging();
     return ok;
 }

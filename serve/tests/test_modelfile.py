@@ -1,4 +1,4 @@
-"""--model FILE.basalt: the config derived from the file, the tokenizer read in memory, the peer card, vision."""
+"""--model FILE.basalt: the config derived from the file, the tokenizer read in memory, vision."""
 import io
 import json
 import sys
@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine import modelfile
-from serve.server import engine_args, gpus_in_play
+from serve.server import engine_args
 from model_file import ModelFile, ModelWriter  # noqa: E402
 
 META = {"name": "tiny-basalt",
@@ -95,14 +95,7 @@ class Derivation(Tmp):
             modelfile.model_config(modelfile.ModelSpec(str(self.dir / "junk")), str(self.engine_bin))
 
 
-class Peer(Tmp):
-    def test_no_gpu_flag_is_added(self):
-        # the engine picks each card's role from --gpu, which the server passes after resolving it
-        path = self.build()
-        cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
-        self.assertEqual(cfg["args"], ["--model", path])
-        self.assertEqual(gpus_in_play(cfg, cfg["args"]), [0])
-
+class Config(Tmp):
     def test_vision_tells_the_engine(self):
         path = self.build(vision=True)
         (self.engine_bin.parent / "basalt-vision").write_text("")
@@ -117,8 +110,8 @@ class Peer(Tmp):
 
     def test_engine_words_follow_the_model_as_given(self):
         path = self.build()
-        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])), str(self.engine_bin))["args"]
-        self.assertEqual(args, ["--model", path, "--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])
+        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--spec", "0", "--mtp-max-t", "4", "--resident-experts"])), str(self.engine_bin))["args"]
+        self.assertEqual(args, ["--model", path, "--spec", "0", "--mtp-max-t", "4", "--resident-experts"])
         args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--control-vector-layer-range", "4", "44"])), str(self.engine_bin))["args"]
         self.assertEqual(args, ["--model", path, "--control-vector-layer-range", "4", "44"])
 
@@ -228,8 +221,8 @@ class Cli(Tmp):
         (self.engine_bin.parent / "basalt-vision").write_text("")
         base = ["--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "0"]
 
-        def plan(engine_bin, path, value, words, mode=None, share=None):        # the engine's own choice for --gpu 0
-            return {"devices": [0], "cards": [{"smi": 0}], "notes": [], "warning": None}
+        def plan(engine_bin, path, gpu, words):          # the engine's own choice for --gpu 0
+            return {"devices": "0", "cards": [{"smi": 0}], "warning": ""}
         def name(index):                                 # nvidia-smi knows card 9 (an older card), not card 8
             return None if index == 8 else "GeForce RTX 3070"
         with mock.patch("serve.server.model_plan", side_effect=plan), \

@@ -1,4 +1,4 @@
-"""Unit tests for serve_soak, greedy_identity, ppl_gate, check_isa_isolation, and CMake invariants."""
+"""Unit tests for serve_soak, greedy_identity, ppl_gate and CMake invariants."""
 import argparse
 import contextlib
 import io
@@ -19,11 +19,25 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-import check_isa_isolation as isa  # noqa: E402
 import greedy_identity as gi  # noqa: E402
 import model_file as mf  # noqa: E402
 import ppl_gate as ppl  # noqa: E402
 import serve_soak as soak  # noqa: E402
+
+
+class TestLogitRows(unittest.TestCase):
+    def test_rows_are_compared_by_request_and_position(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "err"
+            log.write_text("a line\nLH -1 5 aa\nLH -1 6 bb\nLH -1 7 cc\nLH -1 2 dd\n")
+            ref = gi.logit_rows(log)
+        self.assertEqual(ref, [{5: "aa", 6: "bb", 7: "cc"}, {2: "dd"}])
+        new = [{6: "bb", 7: "cc", 8: "ee"}, {2: "dd"}]
+        self.assertIsNone(gi.first_difference(ref, new, [2, 1]))           # rows of one engine alone do not count
+        self.assertIn("only 2 rows", gi.first_difference(ref, new, [3, 1]))
+        self.assertIn("1 requests", gi.first_difference(ref[:1], new, [2, 1]))
+        new[0][7] = "xx"
+        self.assertEqual(gi.first_difference(ref, new, [2, 1]), "request 0, position 7")
 
 
 class TestServeSoak(unittest.TestCase):
@@ -162,10 +176,8 @@ class TestGreedyIdentity(unittest.TestCase):
                 args = gi.build_args(str(p), [])
                 if expect_pinned:
                     self.assertIn("--adapt-swaps", args, arch)
-                    self.assertIn("--peer-adapt-swaps", args, arch)
                 else:
                     self.assertNotIn("--adapt-swaps", args, arch)
-                    self.assertNotIn("--peer-adapt-swaps", args, arch)
             # Unknown/unreadable path omits qwen4exp-only flags and still honors explicit extra overrides.
             other = gi.build_args(str(Path(d) / "missing.basalt"), ["--max-context", "4096"])
             self.assertNotIn("--adapt-swaps", other)
@@ -238,66 +250,13 @@ class TestPplGate(unittest.TestCase):
                 return real_popen([sys.executable, str(fake_engine)], **kw)
 
             t0 = time.monotonic()
-            with mock.patch.object(ppl, "gpu_count", return_value=1), \
-                    mock.patch.object(subprocess, "Popen", side_effect=wrap_popen), \
+            with mock.patch.object(subprocess, "Popen", side_effect=wrap_popen), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = ppl.run(a)
             elapsed = time.monotonic() - t0
             self.assertEqual(rc, 1)
             self.assertLess(elapsed, 5.0)
             (out_dir / "engine.log").unlink()  # the log handle was closed
-
-
-class TestCheckIsaIsolation(unittest.TestCase):
-    def test_dedicated_avx512_matches_ninja_paths(self):
-        for ok in (
-            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/expert.cpp.o"),
-            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/iq_avx512.cpp.o"),
-            Path("build/CMakeFiles/ggml_dots_avx512.dir/src/kernels/cpu/ggml/ggml_cpu_dots.c.o"),
-            Path("build/tools/vision/CMakeFiles/vision_core.dir/src/vision/gemm_cpu_avx512.cpp.o"),
-        ):
-            self.assertTrue(isa.is_dedicated_avx512(ok), str(ok))
-        for bad in (
-            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/native_expert.cpp.o"),
-            Path("build/CMakeFiles/model_qwen4exp_prefill.dir/src/models/qwen4exp/prefill/shared_expert.cpp.o"),
-            Path("build/CMakeFiles/other.dir/expert.cpp.o"),
-            Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/pool.cpp.o"),
-        ):
-            self.assertFalse(isa.is_dedicated_avx512(bad), str(bad))
-
-    def test_empty_dir_and_objdump_failure_return_nonzero(self):
-        with tempfile.TemporaryDirectory() as d:
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
-            self.assertIn("no object files", err.getvalue())
-
-            obj = Path(d) / "kernels_cpu.dir" / "src" / "kernels" / "cpu" / "expert.cpp.o"
-            obj.parent.mkdir(parents=True)
-            obj.write_bytes(b"fake")
-
-            fake_fail = subprocess.CompletedProcess([], 1, stdout="", stderr="invalid object")
-            err = io.StringIO()
-            with mock.patch.object(isa, "disassembler", return_value="fake-objdump"), \
-                    mock.patch.object(subprocess, "run", return_value=fake_fail), \
-                    contextlib.redirect_stderr(err):
-                self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
-            self.assertIn("invalid object", err.getvalue())
-
-            # EVEX in the dedicated expert.cpp.o passes; EVEX in a non-dedicated object fails.
-            disasm = "0000000000000000 <my_avx512_kernel>:\n  10:\t62 f1 7d 48 6f 00 \tvmovdqa64 (%rax),%zmm0\n"
-            fake_ok = subprocess.CompletedProcess([], 0, stdout=disasm, stderr="")
-            with mock.patch.object(isa, "disassembler", return_value="fake-objdump"), \
-                    mock.patch.object(subprocess, "run", return_value=fake_ok), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(isa.main(["check_isa_isolation.py", d]), 0)
-
-            bad_obj = obj.parent / "native_expert.cpp.o"
-            bad_obj.write_bytes(b"fake")
-            with mock.patch.object(isa, "disassembler", return_value="fake-objdump"), \
-                    mock.patch.object(subprocess, "run", return_value=fake_ok), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(isa.main(["check_isa_isolation.py", d]), 1)
 
 
 class TestCMakeInvariants(unittest.TestCase):
@@ -311,8 +270,11 @@ class TestCMakeInvariants(unittest.TestCase):
         cmake = "\n".join(f.read_text(encoding="utf-8") for f in files)
         # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label.
         raw_add_tests = re.findall(r"^\s*add_test\((.*)\)$", cmake, re.M)
-        self.assertEqual(len(raw_add_tests), 2)  # _basalt_labelled_test(${ARGN}) and model_layering (labelled cpu)
-        self.assertIn("NAME model_layering", raw_add_tests[1])
+        # _basalt_labelled_test(${ARGN}), then the checks of the tree's text (labelled cpu)
+        names = re.findall(r"^NAME (\w+)", "\n".join(raw_add_tests), re.M)
+        self.assertEqual((len(raw_add_tests), sorted(names)), (3, ["layers", "model_layering"]))
+        for name in names:
+            self.assertIn(f"set_property(TEST {name} APPEND PROPERTY LABELS cpu)", cmake)
 
 
 if __name__ == "__main__":

@@ -1,99 +1,70 @@
 # Qwen3.8-Flash-Next
 
-Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
-quality: [precision](../precision/qwen38-flash-next.md).
+The largest of the three models: 48 layers with 512 experts each, 57.6 GiB of them in the 4.18-bit EXL3 pack. On a machine with 12 GB of
+VRAM and 32 GB of RAM about a third fits in memory, so the SSD takes part in every token. Compared with the others:
+[models](index.md). Rounding: [precision](../precision/qwen38-flash-next.md).
 
 ## Pack
 
-This fork serves the EXL3 pack: turboderp's EXL3 checkpoint, its experts read in place from the checkpoint's shards, built with
-the converter ([EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)). Upstream's packs on
-[Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) run too, all named `Qwen3.8-FN-` plus:
+The EXL3 pack holds every tensor as turboderp's checkpoint stores it, with its drafter, its vision tower and the n-gram table.
+[How to build it](../model-file/qwen38-flash-next.md#flash-next-exl3-pack). The engine also takes packs with NVIDIA's NVFP4 experts and
+Unsloth's GGUF types, which are not tested here end to end.
 
-- `NVFP4-DQ6_K` (default) and `NVFP4-DQ8`: NVIDIA's NVFP4 experts. `D` is the dense projections' format: Q6_K, or Q8_0 for DQ8.
-  DQ8 is slower than DQ6_K and has a lower KLD ([precision](../precision/qwen38-flash-next.md#6-bit-dense-projections)).
-- `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XS`, `UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL` and `Q8_0`: Unsloth's GGUF types.
-- Unsloth's `UD-IQ1_S` GGUF converts as shipped (70.4 GB). One of its layers has IQ2_S gate and IQ2_XXS up rows; every layer runs
-  the same fast kernels as the other UD packs.
+## Settings for 12 GB of VRAM and 32 GB of RAM
 
-Sizes are on the card. The layout, and how to build a pack: [model file](../model-file.md).
+```json
+{ "model": "models/flash-next.basalt", "max-context": 262144, "kv": "int8", "kv-resident": 1, "spec": 2, "adapt-swaps": 0,
+  "resident-budget-gib": 7.5, "direct-cache-gib": 8, "read-ahead": "gpu", "prefill-layer-major": 65536,
+  "ram-reserve-mib": 512, "vision": "dynamic" }
+```
 
-## Memory
+| Setting | Why |
+| --- | --- |
+| `kv-resident` 1 | The attention rows stay in RAM, and the card holds 1,720 experts at 262,144 positions |
+| `resident-budget-gib` 7.5 | The most used experts beside the card's, locked in RAM. The card reads some of them itself |
+| `direct-cache-gib` 8 | Experts from the SSD. Before each request the RAM copy takes over the ones used most |
+| `read-ahead` | The SSD starts on the experts of a later layer while the CPU computes this one |
+| `spec` 2 | One draft a window. More drafts bring in more experts from the SSD than they save |
+| `adapt-swaps` 0 | An expert from the SSD costs more to swap in than it saves |
+| `prefill-layer-major` 65536 | Long prompts read each layer's experts once for 65,536 tokens |
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
-  and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
-- **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
-  conversation changes ([adaptive tier](../configuration/adaptive.md)).
-- **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
-  restores at link speed and a save runs beside the first decode window) and the RAM of the page-locked prompt buffers
-  is held: the PLE rows at the largest chunk, a split's hand-offs, and the peer's prompt layers' weights, hand-offs and staging.
-  Each buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
-  `--ram-reserve-mib` free beside the driver's page tracking (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
-  The start's pass fills the main card first; the copy takes its RAM as the pass reads into it and is page-locked once read.
-- **Cards:** `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); one card is the default, and the
-  start warns when `gpu` is unset and more are visible.
-  - `peer` (up to four cards): the main card runs every layer; each peer holds experts the main card does not, computes their rows
-    in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. A peer faster
-    than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
-    0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
-  - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
-    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
-  - `tensor` is refused.
-- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or `gpu-mode split`), each session
-  backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
-  not. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
-  `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
-  cache reaches the slots a prompt chunk needs, past which a request is refused. `/v1/status` gives its current value as
-  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
+## Where the experts are
 
-## Experts on the SSD
+With these settings at a short context:
 
-When the experts do not fit in VRAM and RAM, the rest are read from the drive per token:
+| Place | Experts | Computed by |
+| --- | --- | --- |
+| VRAM | about 1,800 to 2,000, 4.2 to 4.6 GiB | the card |
+| RAM copy | 7.5 GiB | the CPU, and the card over PCIe |
+| Application cache | 8 GiB, and a segment that prompts borrow | the CPU |
+| SSD | all | read into the application cache |
 
-- **Application cache** (`--direct-cache-gib N`): N GiB of RAM hold the experts read from the SSD, read unbuffered. A layer's reads
-  run side by side and demand first; repeats are served in place.
-- **Re-rank:** with the cache on, before each request the RAM copy swaps its coldest experts for the ones the last requests
-  routed most and the cache holds whole (at most 1 GiB of copies, no SSD read). Output is unchanged.
-- **Read-ahead** (`--read-ahead gpu`, with the cache, one card, no `--parallel`): while the CPU computes a layer, the GPU runs
-  the next two layers approximately and reads the experts their router picks into the cache ahead of the layer.
-- **Layer-major prompts** (`--prefill-layer-major N`, one card, no `--parallel`): a long prompt is read in groups of up to N tokens,
-  layer by layer, so each layer's experts stream once per group.
+## Attention caches in RAM
 
-The components behind them: [expert tiers](../architecture/expert-tiers.md).
+The same requests with the caches in VRAM and in RAM, on the reference machine (power limit up to 140 W):
 
-## Long prompts
+| | 131,072 positions, in VRAM | 262,144, in RAM |
+| --- | --- | --- |
+| Expert slots at the full context | 1,207 | 1,720 |
+| Prompts of 36K and 48K tokens | 1,030 tok/s | 1,059 tok/s |
+| Decode after them | 6.4 to 14.4 tok/s | 11.1 to 14.0 tok/s |
+| A prompt of 196,970 tokens | does not fit | 187 s, then 15.1 tok/s |
 
-- `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
-  (`--prefill-cpu-share`).
-- A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
-- With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
-- Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).
+The spread on the left includes slow phases of the drive. RAM is tight on the right: 1.7 GiB were free after the longest prompt.
+
+## Prompts
+
+A prompt is read layer by layer in groups of up to `prefill-layer-major` tokens. In a group each layer's experts are read once and
+the rows wait in RAM. New parts of up to 64 tokens go through decode windows. Running state is saved at the last turn, at the end
+of the system prompt, and every 16,384 new tokens, so an edited or branched conversation continues from there.
 
 ## Drafting
 
-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
-`--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
-plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)), except on an EXL3 pack: its
-experts run in verify windows, and a wider window rounds them differently, so `--spec 1` is its plain decode. The EXL3 pack drafts
-over its whole EXL3 output head (no added VRAM), or, with a draft vocabulary, over those rows requantized to Q8_0 at load (about
-280 MiB of VRAM); either moves the acceptance rate, never the text. Structured output drafts best
-and prose least.
-
-## Parallel slots
-
-`--parallel N` (1 to 8) serves N requests at once ([running](../running.md#concurrent-requests---parallel-n)).
+The pack's own MTP layer drafts over the whole output head. `--spec` sets the window: 8 by default, which suits a machine whose
+RAM holds the experts. When the last three tokens occurred before, the tokens that followed can serve as drafts instead
+(`--suffix-draft`). Structured text drafts best and prose least.
 
 ## Images and video
 
-`--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). Video works with images on and FFmpeg on the
-machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
-
-## Lossy flags
-
-Off by default. `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` and `--route-skip-uncached` each change output, and each is named in one start
-warning. What they do and what they cost: [precision](../precision/qwen38-flash-next.md#relaxed-drafting); the two routing flags
-work the same on every MoE model ([quality](../precision/quality.md#lossy-routing-flags)).
-
-## Limits
-
-- **Two-card idle sleep** can drop the second card's experts until restart (seen at context 8,192 without elastic KV, not at 64K or
-  262,144).
+`"vision": "dynamic"`. The EXL3 tower has no encoder outside the engine, so a GPU number and `cpu` are refused. Video needs FFmpeg on the
+machine ([video](../running.md#video)).

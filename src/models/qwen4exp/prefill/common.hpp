@@ -56,7 +56,7 @@ extern int g_ring_depth;
 // experts through a ring of RING_MAX slots, one per expert, so the group's later chunks find them in place.
 extern int64_t g_layer_major_tokens;
 bool fused_ring();
-// (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
+// (the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
     if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
     if (g_layer_major_tokens > 0) return std::min(g_ring_depth, RING_MAX);

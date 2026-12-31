@@ -73,7 +73,7 @@ int run() {
             const int32_t slot = cache.admit(l, e);
             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
         }
-    require(src.ram().pin_cache_complement(cache, err, false, {}, -1, 0), err);
+    require(src.ram().pin_cache_complement(cache.held(), err, false, -1, 0), err);
     require(src.ram().reserve_exchanges(4, err), err);
 
     // an adaptive swap lands: from here the exchange table stays allocated (the case a plain emptiness guard misses)

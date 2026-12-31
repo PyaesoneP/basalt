@@ -157,6 +157,15 @@ class PreTokenizer(unittest.TestCase):
         self.assertEqual(cfg["pre_pattern"], T.QWEN35_PATTERN)
         self.assertIn("QWEN35", cfg["pre_pattern_source"])
 
+    def test_qwen4_is_the_qwen35_split_with_whole_pieces(self):
+        tokens, merges, types = synthetic(CORPUS)
+        tokens, types = tokens + ["zqzq"], types + [1]              # a word that no merge builds
+        q4, q35 = (T.Tokenizer(tokens, merges, types, pre=pre) for pre in ("qwen4", "qwen35"))
+        for text in CORPUS:
+            self.assertEqual(q4._split(text), q35._split(text), text[:20])
+        self.assertEqual(q4.encode("zqzq"), [len(tokens) - 1])
+        self.assertGreater(len(q35.encode("zqzq")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

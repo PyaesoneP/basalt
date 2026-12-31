@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
+// src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
@@ -10,7 +10,6 @@ bool QfnRequest::prompt_begin() {
     batch_fatal = false;
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
-    runtime_.apply_pending(true);
     return runtime_.xq_drain();
 }
 
@@ -23,8 +22,7 @@ Flow QfnRequest::set_sampling() {
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the first window
     if (!req_sp.greedy &&
         basalt::kernels::sampler_list_len(req_sp.top_k, (int) runtime_.n_vocab) > basalt::kernels::kSamplerNarrowMax &&
-        (!runtime_.ver.reserve_wide_sampler(runtime_.err) ||
-         (runtime_.pipe_on && !runtime_.ver_b.reserve_wide_sampler(runtime_.err)))) {
+        !runtime_.ver.reserve_wide_sampler(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::next;
     }
@@ -36,22 +34,8 @@ Flow QfnRequest::set_sampling() {
         if (ids[i] == runtime_.o.relax_call_open || ids[i] == runtime_.o.relax_call_close) { in_call = ids[i] == runtime_.o.relax_call_open; break; }
     relaxed_kept = 0;
     runtime_.drive.d.pcie_num = std::max(0, std::min(256, (int) (runtime_.o.pcie_frac * 256.0 + 0.5)));
-    // a layer split: CUDA0's share; a later GPU keeps its own (its link)
-    for (int st = 0; st < runtime_.split_drive.n; ++st)
-        runtime_.split_drive.pcie_num[st] = (st == 0 || runtime_.split_same)
-                                       ? runtime_.drive.d.pcie_num : runtime_.pcie_num_of(runtime_.stages[(size_t) st - 1]->pcie_frac);
     hist_n = req_sp.penalty_last_n;
     runtime_.ver.set_history(hist_n > 0 ? runtime_.d_hist : nullptr, hist_n);
-    if (runtime_.pipe_on) {   // the second chain draws the same way
-        if (!runtime_.ver_b.set_logit_bias(req_bias, runtime_.err)) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
-            return Flow::next;
-        }
-        runtime_.ver_b.set_sampling(req_sp);
-        runtime_.ver_b.set_draft_probe(relax_on);
-        runtime_.ver_b.set_history(hist_n > 0 ? runtime_.d_hist : nullptr, hist_n);
-        for (int st = 0; st < runtime_.split_drive_b.n; ++st) runtime_.split_drive_b.pcie_num[st] = runtime_.split_drive.pcie_num[st];
-    }
     return Flow::proceed;
 }
 
@@ -95,9 +79,7 @@ Flow QfnRequest::read_to(int64_t to) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    const SplitPlan split = split_plan(at, to, win ? "a windowed read" : resumed_chunk > 0 ? "a resumed chunked read" : nullptr);
-    const int64_t split_c = split.chunk;
-    if (!win && !lend(to - at, runtime_.err, split_c, split.head)) {
+    if (!win && !lend(to - at, runtime_.err)) {
         std::printf("ERR lending the prompt path its slots failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -114,25 +96,16 @@ Flow QfnRequest::read_to(int64_t to) {
         // device, and the main thread may be capturing a window graph meanwhile, which a device-wide sync from
         // another thread invalidates (dense_tc then fails with "a previous error during capture").
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
-        for (PfPart& p : runtime_.pf_parts) {
-            if (p.lent.empty()) continue;
-            std::string re;
-            const basalt::core::OnDevice on(p.dev);
-            if (!refill_issue(p, re, false) || !p.cache->sync_queued(re)) { runtime_.ckpt_why = ": " + re; return false; }
+        std::string re;
+        if (!runtime_.loan.lent.empty() && (!runtime_.loan_refill(re) || !runtime_.xcache.sync_queued(re))) {
+            runtime_.ckpt_why = ": " + re;
+            return false;
         }
         ov_copied = true;
         return true;
     };
     runtime_.pp_part_ckpt = part_checkpoint(to) ? to : -1;
-    bool split_ran = true;
-    bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
-               : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
-                             : read_part(at, to, runtime_.err);
-    if (!sp_ok && !split_ran) {   // the split could not start: the main card reads the part
-        basalt::log::warn("basalt serve", "%s; read on CUDA0", runtime_.err.c_str());
-        runtime_.err.clear();
-        sp_ok = read_part(at, to, runtime_.err);
-    }
+    const bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err)) : read_part(at, to, runtime_.err);
     runtime_.pp_part_ckpt = -1;
     if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
@@ -153,7 +126,7 @@ Flow QfnRequest::read_to(int64_t to) {
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;
-    if (part_checkpoint(to) && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.batch_on(), source_at(to))) {
+    if (part_checkpoint(to) && !runtime_.checkpoint_at(to, !in_slot && !runtime_.batch_on(), source_at(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }

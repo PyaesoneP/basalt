@@ -4,7 +4,6 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -26,7 +25,7 @@ using namespace verify_detail;
 bool Verifier::WindowRecorder::post(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
-    const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
+    const uint32_t ring = (uint32_t) (l + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
     int32_t* pl = v_.plan_;
     const int32_t* p_counts = pl;
@@ -51,7 +50,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
     };
-    if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
+    if (dm) {   // the card's entries straight into their parts rows; the CPU's are read by the combine
         stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
         NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
@@ -67,7 +66,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         };
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        const bool lz_next = lazy && l + 1 < g.n_layers && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
         if (lz_next) {
             GdnLazyPf pf;
             {
@@ -119,15 +118,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (l - v_.lb_);
+                ga.landed = v_.dm_->landed + l;
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
-                ga.landed_stop = v_.dm_->m_w + 60;
+                ga.landed_stop = v_.dm_->m_stop;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0) {
-            v_.landed_glue_ = false;
-            dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
-                         (int) cap);
         } else {
             v_.landed_glue_ = false;
             if (f.fp8 || f.exl3) tail(DmTailLists{P->ptr, P->start, P->counts, P->dst, P->tok});
@@ -190,20 +185,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
     if (dm) {
-        // the combine polls the peers' rows themselves (with further peers always: the wait counts one done word);
-        // one peer's done word also ends the poll, but with further peers only a release does (word 60).  Without
-        // --wait-stats it also waits for the CPU pool's word itself, with no wait launch before it.
-        const bool dm_tag = v_.dm_->tags || (v_.dm_->tag && (v_.dm_->wstat == nullptr || !v_.dm_->xp.empty()));
-        const volatile uint32_t* tag_done = !dm_tag ? nullptr : v_.dm_->xp.empty() ? v_.dm_->m_w + 16 : v_.dm_->m_w + 60;
-        if (!v_.dm_->tags) {
+        // the combine waits for the CPU pool's word itself; with --wait-stats a wait launch counts it first and the
+        // combine is that launch's programmatic dependent
+        const bool counted = !v_.dm_->tags;
+        if (counted) {
             PdlScope pw(false);
-            dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag);
-        }   // true: the combine is the wait's programmatic dependent
+            dec_moe_wait(v_.dm_->plan, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true);
+        }
         stamp(l, 23);
         try {
-            dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
-                            ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
-                            sh_read ? v_.sh_g_ : nullptr, v_.ap_ != nullptr);
+            dec_moe_combine(v_.parts_, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, ring, cs,
+                            counted ? nullptr : v_.m_flag_, v_.dm_->cseen, sh_read ? v_.sh_g_ : nullptr,
+                            v_.ap_ != nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (n > 1) {   // one launch for the window's rows
         try {

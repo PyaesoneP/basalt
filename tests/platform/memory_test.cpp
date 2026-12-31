@@ -456,6 +456,11 @@ uint64_t lock_test_bytes(bool& reduced) {
 int hugepages_hint_cases() {
     using namespace basalt::platform;
     int fail = 0;
+    const uint64_t in_large = free_hugepage_bytes("Node 0, zone      DMA      1      0      0      0      0      0      0      0      1      1      2 \n"
+                                                  "Node 0, zone   Normal  34890  87571  43075  30645  22713  16769  11930   7686   4016   2803    958 \n");
+    const bool counted = in_large == (((1 + 2803) + (2 + 958) * 2ull) << 21) && free_hugepage_bytes("") == 0 && free_hugepage_bytes("no zones") == 0;
+    std::printf("hugepages free %-54s -> %s%s\n", "blocks of 2 and 4 MiB", counted ? "counted" : "MISCOUNTED", counted ? "" : "   <-- WRONG");
+    fail |= !counted;
     constexpr uint64_t kHuge = 2ull << 20;
     constexpr uint64_t kBytes = 2 * kHuge;
 

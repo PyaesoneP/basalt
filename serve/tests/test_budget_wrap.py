@@ -10,7 +10,8 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.prompt import CTX_SLACK, PromptText
-from serve.service import WRAP_SOFT_MAX, Service
+from serve.reply import WRAP_SOFT_MAX
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]

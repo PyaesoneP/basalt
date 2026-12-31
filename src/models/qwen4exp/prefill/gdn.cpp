@@ -15,7 +15,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+    float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     if (!dense_proj(m.gemm, wqkv, m.mixed_h, m.mixed_bf, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
     if (!dense_proj(m.gemm, wg, m.mixed_h, m.mixed_bf, m.z, T, v.name("attn_gate.weight"), err)) return false;

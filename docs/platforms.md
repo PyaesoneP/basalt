@@ -1,11 +1,13 @@
 # Platforms
 
-Linux x86-64 with AVX2 (AVX-512 used when present) and an NVIDIA Blackwell card (sm_120); GCC 13+, CMake 3.24+, CUDA 13 and
-Python 3.10+. CI builds it and runs the CPU tests; the GPU tests and the quality suite need a card.
+Linux x86-64 with AVX2 and one NVIDIA Blackwell card (sm_120); GCC 13+, CMake 3.24+, CUDA 13 and Python 3.10+.
 
-The main card is always sm_120, with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, a second card of sm_89
-(Ada) can be a peer that holds and computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card));
-every other path is Blackwell-only.
+What it is developed and measured on, called the **reference machine** in these pages: an RTX 5070 Ti Laptop with 12 GB, a Core Ultra 9
+275HX, 30 GB of RAM and an NVMe SSD without DRAM. Settings and defaults are chosen there. A larger card or more RAM works and holds
+more experts, but is not tested here.
+
+The SSD matters for the two models that do not fit in RAM: they read gigabytes for each reply. Keep the packs on the fastest
+drive.
 
 An NVIDIA driver of the R580 branch or newer is needed (CUDA 13.0's Linux minimum is 580.95.05). Driver 615 builds before
 615.71.09 make every reply loop endlessly: if output loops or looks garbled, update the driver before anything else.
@@ -20,18 +22,14 @@ docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
     -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models" -p 8080:8080 basalt
 ```
 
-`/data` holds `basalt_config.json` (v2) and takes the server's
-folder per model under `~/.cache/basalt`, where `HOME` points: its engine log and, when the conversation disk tier is on, that
-tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
-(`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
-`basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
-The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
+- `/data` holds `basalt_config.json` and takes each model's log and parked conversations. The packs go on `/models`, and the config names
+  them there (`/models/<pack>.basalt`).
+- The entrypoint is `basalt serve --config /data/basalt_config.json --host 0.0.0.0`, which starts [the older
+  engine](building.md#the-older-engine). For this one, give each model entry `"engine-bin": "/opt/basalt/bin/basalt-next"`.
+- Arguments after the image name follow the entrypoint. Give `--api-key` when others can reach the port.
+- The served port is `server.port` (8080), and the mapped port has to match it.
 
 Benchmark and quality numbers describe native runs, not the container.
-
-## Platform code
-
-OS code lives only behind the platform layer: [platform code](architecture/platform-code.md).
 
 ## FFmpeg for video
 

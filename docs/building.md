@@ -1,46 +1,58 @@
 # Building and testing
 
-The build commands are in the [README](../README.md).
+The build commands are in the [README](../README.md#quick-start). The build fetches nothing.
 
-## What is in the repository
-
-- `src/`, `include/`: the engine (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`).
-- `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
-- `tools/`: the converter (`tools/convert/convert.py`), the `.basalt` reader (`model_file.py`), the quality suite (`quality_suite/`), the wikitext KLD gate (`ppl_gate.py`), the
-  greedy-identity check and the tokenizer.
-- `tests/`: parity and unit tests. `data/`: expert profiles (`data/profiles`) and benchmark fixtures (`data/bench`).
-
-The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantization formats, CPU dot products, MMQ) are in `src/` and
-`include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
-
-`-DWERROR=ON` makes project warnings errors (CI sets it).
-
-## Building only some models
-
-`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, which builds every model, including any added later.
-The option is required: a configure that leaves it out stops and says so. A model left out is not compiled at all: its C++ and
-CUDA sources, its kernels and its tests are skipped.
-
-| Model | Id |
+| Program in `bin/` | What it is |
 | --- | --- |
-| Qwen3.8-Flash-Next and Qwen4-35B-A3B | `qwen4exp` (it also runs the A3B packs, whose architecture id is `qwen4moe`) |
-| Mistral 5 Nano | `mistral5` |
+| `basalt-next` | the engine; `basalt-next serve` starts the server with it |
+| `basalt-bench` | speed and quality measurements ([diagnostics](configuration/diagnostics.md)) |
+| `basalt-vision` | the image encoder as a program of its own |
+| `basalt`, `basalt-probe` | [the older engine](#the-older-engine) and its tuning tool |
 
-```sh
-cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # the Qwen4 models
-cmake -S . -B build -DBASALT_MODELS="qwen4exp;mistral5"        # and Mistral 5 Nano
-cmake -S . -B build -DBASALT_MODELS=all                       # every model
-```
+| Folder | Holds |
+| --- | --- |
+| `src/next`, `src/models/<model>/next` | the engine ([architecture](architecture/index.md)) |
+| `src/kernels`, `src/core`, `src/platform`, `include/` | kernels, files and tiers, the operating system |
+| `serve/` | the Python server and the web page |
+| `tools/` | the converter, the quality suite, checks and comparisons |
+| `tests/`, `data/` | tests; expert profiles and the bench's prompts |
 
-An unknown id, an empty value or no value stops the configure and names the valid ids. A pack of a model the build left out fails
-at load and names the option that builds it. The value is kept in the build folder's cache: to change it, pass the option again.
+## Options
+
+- `-DBASALT_MODELS=all`, or a list of `qwen4exp` (Flash-Next and Qwen4 A3B) and `mistral5`. Required. A model that is left out is not
+  compiled, and its packs are refused at the start. The build folder remembers the value.
+- `-DWERROR=ON` makes the project's warnings errors, as CI does.
+- `-DBUILD_TESTING=ON` builds the tests.
+
+A compile of the kernels takes several GB of RAM a job. With 32 GB use `-j 8`, and do not build while a model is loaded.
 
 ## Tests
 
-Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
+| What | How |
+| --- | --- |
+| Without a card | `ctest --test-dir build -L cpu` |
+| With one | `ctest --test-dir build -L gpu`, with no model loaded |
+| Server and tools | `pip install -r requirements-test.txt`, then `python -m unittest discover -s serve/tests -t .` and `python -m unittest discover -s tools -t . -p "test_*.py"` |
+| The repository's rules | `tools/check_*.sh`, `python tools/check_layers.py` |
 
-- Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
-- Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
-- Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
+`-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ folder>` adds a comparison of the tokenizer with the reference.
 
-`basalt-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).
+## Comparing two builds
+
+- **Same replies:** `python tools/greedy_identity.py OLD NEW --model PACK -- --expert-cache N` runs the bench's prompts greedily on both and
+  compares every token, with `--logits` every logit. Pin the experts, since their placement changes the rounding.
+- **Same speed:** alternate the two builds in one session, A B B A. The drive's state and the CPU's clocks drift more
+  between sessions than most changes are worth ([hygiene](../CONTRIBUTING.md#what-every-change-must-include)).
+- **Same quality:** the paired mode of the [quality suite](precision/quality-suite.md#paired-ab).
+
+## The older engine
+
+`bin/basalt` is the engine `basalt-next` replaces. It is still built, serves the same models over the same protocol, and runs under the
+same server: name it with `engine-bin` in a model entry, or start with `bin/basalt serve`.
+
+- It has options `basalt-next` does not: `bin/basalt --help` lists them. The server's `kv-pool` setting is for it alone. `basalt-next` takes
+  no option it does not know, so a config written for the older engine may have to lose a few.
+- It alone starts packs that name themselves `qwen4moe` (Qwen4 A3B in FP8).
+- `bin/basalt-probe --model PACK` measures the machine and suggests values for its options.
+
+The documentation describes `basalt-next`.

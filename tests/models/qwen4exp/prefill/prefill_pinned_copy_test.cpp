@@ -42,11 +42,10 @@ struct Routing {
 int main() {
     constexpr int32_t layer = 4;
     const uint8_t blob = 0;
-    const StreamEntry cold{layer, 0, &blob, -1, nullptr};
-    const StreamEntry hot{layer, 1, &blob, -1, nullptr};
-    const StreamEntry next_layer{layer + 1, 0, &blob, -1, nullptr};
-    const StreamEntry staged{layer, 0, &blob, 0, nullptr};
-    const StreamEntry peer{layer, 0, nullptr, -1, &blob};
+    const StreamEntry cold{layer, 0, &blob, -1};
+    const StreamEntry hot{layer, 1, &blob, -1};
+    const StreamEntry next_layer{layer + 1, 0, &blob, -1};
+    const StreamEntry staged{layer, 0, &blob, 0};
     int failures = 0;
     auto check = [&](const char* name, PinnedCopyDecision& decision, Routing& routing,
                      const StreamEntry& entry, bool snapshot, bool slot_live,
@@ -82,6 +81,5 @@ int main() {
     PinnedCopyDecision bypass;
     check("missing route snapshot", bypass, complete, cold, false, true, false, "");
     check("staged copy bypasses route probing", bypass, complete, staged, true, true, false, "");
-    check("peer copy bypasses route probing", bypass, complete, peer, true, true, false, "");
     return failures != 0;
 }

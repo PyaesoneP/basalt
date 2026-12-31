@@ -175,7 +175,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
    split drawn as cells: one cell per 1/N of the lookups, in tier order, static until the next request. A dense model's weights
    are drawn the same way, by bytes. With a map, each cell is one sampled expert: colour for where it lives, brightness for recent
    lookups, an ember edge for a lookup off the GPUs in the last second. Cells change only when the data does. ---- */
-const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
+const T_VRAM = "var(--t-vram)", T_PCIE = "var(--t-pcie)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
 let mapKey = "";
 function mapLayout(N, W, H, g = 2) {
@@ -234,19 +234,19 @@ function drawExpertMap(map) {
 }
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
 const legend = tiers => tiers.map(t => `<div style="--c:${t[1]}"><span>${t[0]}</span><b>${t[2] == null ? "-" : `${(t[2] * 100).toFixed(1)}%`}</b></div>`).join("");
-function drawExperts(eng, r, peers) {
+function drawExperts(eng, r) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
   const dense = num(eng.host_weight_bytes);
   text($("#exp-h"), dense ? "Weights" : "Experts");
   if (dense) return drawWeights(eng);
-  // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
+  // the tier split of the last request's routed lookups; the PCIe tier (experts the GPU read from RAM) shows only when the engine reports it, the SSD tier and
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
-  const peer = r && num(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
+  const pcie = r && num(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
   const spill = eng.spill, ssd = spill ? (r && num(r.ssd_share) ? r.ssd_share : hit == null ? null : 0) : 0;
-  const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (peer || 0)), "t0"]];
-  if (peer != null) tiers.push([peers > 1 ? `Peer cards ×${peers}` : "Peer card", T_PEER, peer, "t1"]);
-  tiers.push(["CPU · RAM", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0)) - (ssd || 0)), "t2"]);
+  const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (pcie || 0)), "t0"]];
+  if (pcie != null) tiers.push(["GPU · PCIe", T_PCIE, pcie, "t1"]);
+  tiers.push(["CPU · RAM", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (pcie || 0)) - (ssd || 0)), "t2"]);
   if (spill) tiers.push(["SSD", T_SSD, ssd, "t3"]);
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? `${fmt(eng.expert_slots)} of ${fmt(eng.expert_total)} experts held in VRAM slots` : "";
@@ -395,11 +395,11 @@ function slotSections(slot, series, reqs, size) {
     + `<div class="vis grow">${pos.length ? `<div class="pos" title="Acceptance by draft position, 1 to ${pos.length}">${pos.map((p, i) => `<i style="height:${(p * 100).toFixed(0)}%" title="Position ${i + 1}: ${Math.round(p * 100)}%"></i>`).join("")}</div>` : ""}</div>`
     + kvs([["Avg window", num(s.draft_len) ? s.draft_len.toFixed(1) : "-"], ["Drafts", num(s.drafts_offered) ? `${fmt(s.drafts_accepted)} <span class="u">/ ${fmt(s.drafts_offered)}</span>` : "-"],
       ["Tokens / step", num(s.draft_len) && acc != null ? (1 + s.draft_len * acc / 100).toFixed(2) : "-"], ["Rejected", num(s.drafts_offered) ? fmt(s.drafts_offered - s.drafts_accepted) : "-"]]) + `</section>`;
-  const tiers = hit ? [["var(--t-vram)", hit.vram], ["var(--t-peer)", hit.peer || 0], ["var(--t-cpu)", hit.cpu]] : null;
+  const tiers = hit ? [["var(--t-vram)", hit.vram], ["var(--t-pcie)", hit.pcie || 0], ["var(--t-cpu)", hit.cpu]] : null;
   const experts = !hit ? "" : `<section>${head("Expert lookups", `<b>${pct(hit.vram)}</b><span class="u"> in VRAM</span>`)}`
     + `<div class="vis grow">${size === "quarter" ? seg(tiers) : cellBlock(tiers)}</div>`
-    + kvs([hit.peer != null ? ["Peer card", pct(hit.peer)] : null, ["Lookups", per(hit.lookups_s)],
-      hit.peer != null ? ["Over PCIe", per(hit.peer_s)] : null, ["From RAM", per(hit.ram_s)]]) + `</section>`;
+    + kvs([hit.pcie != null ? ["GPU over PCIe", pct(hit.pcie)] : null, ["Lookups", per(hit.lookups_s)],
+      hit.pcie != null ? ["Over PCIe", per(hit.pcie_s)] : null, ["From RAM", per(hit.ram_s)]]) + `</section>`;
   const H = mine(reqs, s).slice(0, 6);
   const history = `<section><h4>Recent</h4>${H.length ? `<table class="mini"><thead><tr><th>Time</th><th>Endpoint</th><th class="r">Out</th><th class="r">tok/s</th></tr></thead><tbody>${H.map(r => `<tr><td>${clock(r.time * 1000)}</td><td class="dim">${esc(ep(r.path))}</td><td class="r">${fmt(r.output_tokens)}</td><td class="r">${num(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : "-"}</td></tr>`).join("")}</tbody></table>` : `<div class="dim">None yet</div>`}</section>`;
   return { request, context, drafting, experts, history, where };
@@ -586,7 +586,7 @@ function labelledBar(parts, T, px) {
     + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
-const VP = [["experts", "Experts", "var(--t-vram)"], ["kv", "KV", "var(--t-peer)"], ["other", "Other", "var(--fg-2)"]];
+const VP = [["experts", "Experts", "var(--t-vram)"], ["kv", "KV", "var(--t-pcie)"], ["other", "Other", "var(--fg-2)"]];
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   if (!v) return bar(g.mem_used / T);
@@ -830,7 +830,7 @@ function draw() {
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
-  if (!none) drawExperts(eng, reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
+  if (!none) drawExperts(eng, reqs[0]);
   drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, reqs, total);

@@ -23,7 +23,7 @@ struct Verifier::WindowRecorder {
     bool inputs();
     bool ple_fork();
     bool pre(int64_t l);
-    bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
+    bool gdn(int64_t l, const LayerView& v, bool read_q8);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
     bool post(int64_t l);
     bool head();
@@ -31,7 +31,7 @@ struct Verifier::WindowRecorder {
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    bool lazy_layer(int64_t l) const { return lazy && l < g.n_layers && gdn_idx[(size_t) l] > gdn_first; }
 
     Verifier& v_;
     int T;
@@ -49,7 +49,7 @@ struct Verifier::WindowRecorder {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ng_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
-    const bool ple_on = ss.ple.ready() && v_.ple_stage();
+    const bool ple_on = ss.ple.ready();
     const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end

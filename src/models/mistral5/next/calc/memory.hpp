@@ -1,0 +1,49 @@
+// src/models/mistral5/next/calc/memory.hpp - the card's working memory laid out, and what a start puts where.
+#pragma once
+
+#include "models/mistral5/next/data/plan.hpp"
+#include "models/mistral5/next/data/weights.hpp"
+#include "next/data/conversation.hpp"
+#include "next/data/memory.hpp"
+
+namespace basalt::mistral5 {
+
+constexpr int kReadGroup = 64;       ///< experts whose copies share an event
+constexpr int kRunRows = 4096;       ///< prompt rows whose routed experts run together (whole chunks, one at least)
+constexpr int kPiece = 4096;         ///< (row, expert) pairs whose hidden rows the card holds at once
+constexpr int64_t kReadPast = 4096;  ///< bytes the experts' product loads past the last blob
+
+constexpr KvFmt kDraftKv = KvFmt::Bf16;
+
+/// A window's scratch, the conversation's and the drafter's, from `c`. The caches have ranges of their own.
+struct Work {
+    Scratch window;
+    State state;
+    DraftState draft;
+};
+Work lay_work(const Spec& s, const Weights& w, const Settings& set, next::Cursor& c);
+ReadBuffers lay_read(const Spec& s, const Weights& w, const Settings& set, next::Cursor& c);
+/// The experts' tables on the card; the staged share's when it has slots.
+ExpertTables lay_tables(const Spec& s, int staging_slots, next::Cursor& c);
+/// The mapped words and rows the card and the CPU exchange, into `t`.
+void lay_exchange(const Spec& s, ExpertTables& t, next::Cursor& mapped);
+
+/// Whether the attention rows of some positions are kept in RAM.
+inline bool splits_kv(const Settings& set) { return set.kv_on_card < set.context; }
+/// The bytes of the card the caches of a whole context take.
+uint64_t caches_on_card(const Spec& s, const Settings& set);
+/// The experts a window stages a layer at most, where staging is on.
+int staging_slots(const Spec& s);
+
+/// The fixed memory beside the weights in `free` bytes of the card.
+MemoryPlan plan_memory(const Spec& s, const Weights& w, const Settings& set, bool have_profile, uint64_t free);
+
+/// The slots a tier in `room` bytes has.
+int64_t tier_slots(const Spec& s, const Settings& set, uint64_t room);
+
+/// The caches' memory: large steps, with room for the windows ahead.
+constexpr next::CacheSteps kCacheSteps{0, 1024, 65536};
+/// The bound on the keys a row at `last` reads, one of few so that few graphs are recorded.
+int64_t keys_bound(int64_t last, int64_t context);
+
+}  // namespace basalt::mistral5

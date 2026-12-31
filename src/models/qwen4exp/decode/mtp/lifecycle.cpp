@@ -11,7 +11,6 @@ MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (cs2_) cudaStreamSynchronize(cs2_);
     if (cs3_) cudaStreamSynchronize(cs3_);
-    if (ev_done_) cudaEventDestroy(ev_done_);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
@@ -19,8 +18,6 @@ MtpDrafter::~MtpDrafter() {
         for (void* a : st) if (a) cudaFree(a);
     if (rstage_) cudaFree(rstage_);
     if (rkeep_) cudaFree(rkeep_);
-    if (own_R_) cudaFree(own_R_);
-    if (relay_) cudaFree(relay_);
     for (float* r : pend_R_) if (r) cudaFree(r);
     for (auto& row : round_exec_)
         for (auto& e : row) if (e) cudaGraphExecDestroy(e);

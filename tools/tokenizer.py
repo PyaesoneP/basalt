@@ -54,12 +54,13 @@ MISTRAL5_PATTERN = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
-PRE_PATTERNS = {"qwen35": QWEN35_PATTERN, "mistral5": MISTRAL5_PATTERN}
+PRE_PATTERNS = {"qwen35": QWEN35_PATTERN, "qwen4": QWEN35_PATTERN, "mistral5": MISTRAL5_PATTERN}
 PRE_SOURCES = {"qwen35": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+               "qwen4": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
                "mistral5": "the release's tekken.json (config.pattern)"}
 # pre-tokenizers whose tokenizer takes a piece that is a vocabulary entry whole (Hugging Face BPE's ignore_merges,
 # tiktoken's rule); the engine's side is the adapter's PreTokenizer::ignore_merges
-IGNORE_MERGES = {"mistral5"}
+IGNORE_MERGES = {"mistral5", "qwen4"}
 
 
 class Tokenizer:

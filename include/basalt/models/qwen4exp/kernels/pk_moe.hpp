@@ -4,7 +4,7 @@
 // gate/up items, then (group by group, as each group's rows are complete) the SwiGLU, the down items and, for the
 // last block to finish a 64-column span, the weighted combine of that span.  Every value is computed by the same
 // device code as the launch sequence it replaces (dec_moe_glue, dec_moe_combine), so the output has the same bits.
-// All routed experts are VRAM-resident here (no peer or CPU rows).
+// All routed experts are VRAM-resident here (no CPU rows).
 #pragma once
 
 #include "basalt/kernels/iq_kernels.hpp"

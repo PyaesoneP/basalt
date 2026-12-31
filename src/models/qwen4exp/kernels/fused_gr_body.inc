@@ -568,7 +568,7 @@ void gr_opt_in(K kernel, int bytes, int optin) {
 
 // The tokens a down kernel may carry in one launch on the current card, and the plain read's tile: the plain read
 // stages n_tok * TILEV floats (1280 with a small opt-in, 2560 otherwise), staged two tiles of n_tok * H_TILE.  The shared-memory
-// opt-in is set here once per device (a per-DEVICE setting: a layer split runs these kernels on two cards).
+// opt-in is set here once per device (a per-DEVICE setting).
 int down_chunk(bool staged, int* tile_out) {
     static std::atomic<bool> attr[64];
     static int chunk[64] = {};   // tokens the plain down kernel may carry in one launch on this card

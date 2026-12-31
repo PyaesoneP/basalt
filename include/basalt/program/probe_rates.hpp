@@ -3,7 +3,7 @@
 //
 // It runs between requests and leaves the engine as it found it: no tier, cache, KV or RNG is touched, the CPU pool's
 // active worker count is restored, and every buffer it allocates is freed before it returns.  A model supplies its
-// expert format, its RAM-resident blobs and its peer path.
+// expert format and its RAM-resident blobs.
 #pragma once
 
 #include "basalt/core/on_device.hpp"
@@ -16,44 +16,21 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
-#include <memory>
 #include <string>
 #include <vector>
 
 namespace basalt::program {
 
-struct ProbeEnv;
-
-/// A model's expert path on the second card, timed as round trips over `rings()` launches of a window.
-class ProbePeerPath {
-public:
-    virtual ~ProbePeerPath() = default;
-    /// False with the reason the block prints.
-    virtual bool setup(const ProbeEnv& env, const kernels::cpu::NativeFmt& f, std::string& why) = 0;
-    /// The largest round trip's entries.
-    virtual int max_entries() const { return 8; }
-    virtual int rings() const = 0;
-    /// What the block's fit line reports as the peer's thread blocks.
-    virtual int blocks() const = 0;
-    /// The next windows carry `n` entries.
-    virtual void fill(int n) = 0;
-    /// One window; `before(r)` runs ahead of ring r, `rt` gets each ring's round trip in us.
-    virtual bool window(const kernels::cpu::NativeFmt& f, const std::function<void(int)>& before, std::vector<double>& rt,
-                        std::string& err) = 0;
-};
-
 struct ProbeEnv {
     kernels::cpu::ExpertPool* pool = nullptr;   ///< the engine's CPU pool (idle between requests)
     std::function<const uint8_t*(int64_t layer, int64_t expert)> ram_blob;   ///< a RAM-resident blob, or null
     std::vector<kernels::cpu::NativeFmt> fmt;   ///< [layer] the expert format; empty: none the steps can run
-    int peer_device = -1;                       ///< the peer card, or -1
-    std::shared_ptr<ProbePeerPath> peer_path;   ///< its expert path; null: not measured
     int64_t n_layers = 0, n_expert = 0;
     int top_k = 10;                             ///< routed experts per token
 };
 
-/// Measures hardware facts, each PCIe link both ways, GPU memory bandwidth, host memory bandwidth by CPU worker
-/// count, the CPU expert rate, the peer's round trip and per-entry cost, and the copy costs into each tier.  Writes
+/// Measures hardware facts, the PCIe link both ways, GPU memory bandwidth, host memory bandwidth by CPU worker
+/// count, the CPU expert rate, and the cost of one expert's copy into VRAM.  Writes
 /// the block to `out` as lines `PROBE <section> key=value ...` from `PROBE begin rates` to `PROBE end ms=<wall>`.
 /// False (with `err`) only when nothing could be measured; a step that cannot run says so in the block.
 bool probe_rates(const ProbeEnv& env, std::FILE* out, std::string& err);

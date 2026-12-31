@@ -56,10 +56,9 @@ def start_last_line(log: str | None, offset: int) -> str:
 
 
 class LoadBars:
-    """The load's progress bar: one row, "loading model weights", over every byte the engine placed (a card, a second
+    """The load's progress bar: one row, "loading model weights", over every byte the engine placed (the
     card, RAM) against the total it announced, labelled on a terminal with where the engine places now and that
-    destination's own part so far: each card's share in turn ("loading model weights: cuda0 3.1/12.5", then "cuda1"
-    ...), then "ram", the label padded to the longest so the bar stays put; the n-gram table lock is its own row,
+    destination's own part so far: "loading model weights: cuda0 3.1/12.5", then "ram", the label padded to the longest so the bar stays put; the n-gram table lock is its own row,
     outside the total. finish() collapses the bars into one result line that splits the total by destination, as the
     engine's plan does (`basalt load: share`). Off a terminal the rows print as text once per heartbeat, only while
     their bytes move, without a destination: a sample of the whole load is not any destination's part. Each

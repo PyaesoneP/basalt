@@ -18,15 +18,6 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 }  // namespace
 
 int main() {
-    {
-        const std::vector<int> none;
-        auto str = [](const std::vector<int>& v) { std::string t; for (int d : v) t += (t.empty() ? "" : ",") + std::to_string(d); return t; };
-        check(str(engine_gpu_order(-1, none, none)) == "0", "one card");
-        check(str(engine_gpu_order(1, {1}, none)) == "0,1", "two cards, one tier");
-        check(str(engine_gpu_order(1, {1, 2, 3}, none)) == "0,1,2,3", "four cards, three tiers", str(engine_gpu_order(1, {1, 2, 3}, none)));
-        check(str(engine_gpu_order(-1, none, {1, 2})) == "0,1,2", "layer split stages");
-        check(str(engine_gpu_order(1, {1, 1, 2}, {2, 3})) == "0,1,2,3", "repeats listed once, in order");
-    }
     check(json_quote("a\"b\\c\n\t\r\x01\x7f\xC3\xA9") == "\"a\\\"b\\\\c\\n\\t\\r\\u0001\x7f\xC3\xA9\"", "json_quote escapes like json.dumps",
           json_quote("a\"b\\c\n\t\r\x01\x7f\xC3\xA9"));
     check(json_quote("\b\f") == "\"\\b\\f\"", "json_quote spells backspace and form feed like json.dumps", json_quote("\b\f"));

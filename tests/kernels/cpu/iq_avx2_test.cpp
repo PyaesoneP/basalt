@@ -13,14 +13,13 @@
 // the kernels differs from it by rounding only). On a CPU without AVX-VNNI the base build is checked against the
 // reference alone. Every build's gate/up and dot rows must also hash to the values frozen from the kernels (the decode
 // may change, the bits may not), on a fixture made from the raw generator output only, so it is the same on every
-// standard library. The AVX-512 quantizer must match to the bit and its Q2_0 rows to rounding, where the CPU has them. A token's rows must not depend on how many tokens share the call. `--print` prints the hashes,
+// standard library. A token's rows must not depend on how many tokens share the call. `--print` prints the hashes,
 // `--bench` one row range per format on each build.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
-#include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
@@ -166,19 +165,17 @@ double now_ms() {
 }
 
 // Q8_1 FP16 clamping (scale and sum stay in [-65504, 65504], qs clamped to [-127, 127], NaN preserved) across
-// quantize_row_q8_1_ref and the AVX2/AVX-512 ggml quantizers, plus a Q5_1 dot with m = 0 (no 0 * inf = NaN).
-int check_q8_1_finite(bool avx512) {
+// quantize_row_q8_1_ref and the AVX2 ggml quantizer, plus a Q5_1 dot with m = 0 (no 0 * inf = NaN).
+int check_q8_1_finite() {
     int bad = 0;
     struct Impl {
         const char* name;
         ggml_from_float_t fn;
     };
     const auto* tr_ref = ggml_get_type_traits(GGML_TYPE_Q8_1);
-    const auto* tr_avx2 = ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q8_1);
-    const auto* tr_avx512 = avx512 ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_1) : nullptr;
-    const auto* q51_avx2 = ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q5_1);
+    const auto* tr_avx2 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_1);
+    const auto* q51_avx2 = ggml_get_type_traits_cpu(GGML_TYPE_Q5_1);
     std::vector<Impl> impls = {{"ref", tr_ref->from_float_ref}, {"avx2", tr_avx2->from_float}};
-    if (tr_avx512 != nullptr) impls.push_back({"avx512", tr_avx512->from_float});
 
     auto read_q81 = [](const uint8_t* blk, uint16_t& d_bits, uint16_t& s_bits) {
         std::memcpy(&d_bits, blk, 2);
@@ -269,8 +266,8 @@ int check_q8_1_finite(bool avx512) {
     return bad;
 }
 
-// Q8_K zero-block bsums initialization (quantize_row_q8_K_ref) and NaN propagation (ref, AVX2, AVX-512).
-int check_q8_k_edge(bool avx512) {
+// Q8_K zero-block bsums initialization (quantize_row_q8_K_ref) and NaN propagation (ref, AVX2).
+int check_q8_k_edge() {
     int bad = 0;
     struct Impl {
         const char* name;
@@ -278,7 +275,6 @@ int check_q8_k_edge(bool avx512) {
     };
     const auto* tr_ref = ggml_get_type_traits(GGML_TYPE_Q8_K);
     std::vector<Impl> impls = {{"ref", tr_ref->from_float_ref}, {"avx2", cpu::quantize_q8_K_avx2}};
-    if (avx512) impls.push_back({"avx512", cpu::quantize_q8_K_avx512});
 
     for (const Impl& im : impls) {
         // (1) All-zero block must zero d, qs, AND bsums (no uninitialized bytes)
@@ -310,7 +306,7 @@ int check_q8_k_edge(bool avx512) {
             }
         }
     }
-    // (3) Bitwise parity between ref and AVX2 (and AVX-512) on mixed finite + zero blocks without masking bsums
+    // (3) Bitwise parity between ref and AVX2 on mixed finite + zero blocks without masking bsums
     std::mt19937 rng(707);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x(H);
@@ -332,14 +328,14 @@ int check_q8_k_edge(bool avx512) {
 
 // Multi-token bounds: nt <= 0 must be a clean no-op (nullptr arrays), and nt > 8 (9, 13) must process every token
 // bitwise identically to nt = 1 without overflowing stack arrays or dropping tokens 8..nt-1.
-int check_multitoken_bounds(bool vnni, bool avx512) {
+int check_multitoken_bounds(bool vnni) {
     int bad = 0;
     constexpr int kBigT = 13;
     constexpr int kRows = 16;
     std::mt19937 rng(913);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // (1) IQ2/3/4_XS gate/up and dot rows (AVX2 base/vnni, plus AVX-512 if present)
+    // (1) IQ2/3/4_XS gate/up and dot rows (AVX2 base/vnni)
     for (int type : {16, 17, 18, 21, 22, 23}) {
         cpu::NativeFmt f;
         std::string err;
@@ -353,10 +349,6 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
             if (vnni) {
                 cpu::iq256_gu_rows_vnni(type, blob.data(), f.gu_row, f.up_off, H, nullptr, nt, nullptr, 0, kRows);
                 cpu::iq256_rows_vnni(type, blob.data(), f.gu_row, H, nullptr, nt, nullptr, 0, kRows);
-            }
-            if (avx512 && cpu::iq512_supported(type)) {
-                cpu::iq512_gu_rows(type, blob.data(), f.gu_row, f.up_off, H, nullptr, nt, nullptr, 0, kRows);
-                cpu::iq512_rows(type, blob.data(), f.gu_row, H, nullptr, nt, nullptr, 0, kRows);
             }
         }
         std::vector<std::vector<uint8_t>> act(kBigT, std::vector<uint8_t>(cpu::kNativeActBytes));
@@ -393,7 +385,6 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
         };
         check_pair("avx2-base", cpu::iq256_gu_rows_base, cpu::iq256_rows_base);
         if (vnni) check_pair("avx2-vnni", cpu::iq256_gu_rows_vnni, cpu::iq256_rows_vnni);
-        if (avx512 && cpu::iq512_supported(type)) check_pair("avx512", cpu::iq512_gu_rows, cpu::iq512_rows);
     }
 
     // (2) IQ4_NL down rows (nt = 0, -1, 9, 13: must not overflow stack y[8] for nt > 8)
@@ -437,7 +428,7 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
         }
     }
 
-    // (3) Q2_0 GGUF multi-token down rows (AVX-512 expert.cpp when available, plus AVX2 base/vnni)
+    // (3) Q2_0 GGUF multi-token down rows (AVX2 base/vnni)
     {
         constexpr int NB = FF / 64;
         constexpr size_t ROW = (size_t) NB * 18;
@@ -449,16 +440,15 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
             std::memcpy(&blob[b], &d, 2);
         }
         for (int nt : {0, -1}) {
-            cpu::q2_0_gguf_rows_multi_avx2_base(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
-            if (vnni) cpu::q2_0_gguf_rows_multi_avx2_vnni(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
-            if (avx512) cpu::q2_0_gguf_rows_multi(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
+            cpu::q2_0_gguf_rows_multi_base(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
+            if (vnni) cpu::q2_0_gguf_rows_multi_vnni(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
         }
         std::vector<cpu::ActQ> a(kBigT);
         std::vector<float> h(FF);
         const cpu::ActQ* ap[kBigT];
         for (int t = 0; t < kBigT; ++t) {
             for (float& v : h) v = nd(rng);
-            cpu::act_quant_q8_1_avx2(h.data(), FF, a[(size_t) t]);
+            cpu::act_quant_q8_1(h.data(), FF, a[(size_t) t]);
             ap[t] = &a[(size_t) t];
         }
         auto check_q2 = [&](const char* tag,
@@ -481,9 +471,8 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
                 }
             }
         };
-        check_q2("avx2-base", cpu::q2_0_gguf_rows_multi_avx2_base);
-        if (vnni) check_q2("avx2-vnni", cpu::q2_0_gguf_rows_multi_avx2_vnni);
-        if (avx512) check_q2("avx512", cpu::q2_0_gguf_rows_multi);
+        check_q2("avx2-base", cpu::q2_0_gguf_rows_multi_base);
+        if (vnni) check_q2("avx2-vnni", cpu::q2_0_gguf_rows_multi_vnni);
     }
 
     std::printf("  multi-token bounds (nt <= 0 and nt = 9, 13): %d failures\n", bad);
@@ -504,7 +493,6 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool vnni = cpu::cpu_avxvnni_ok();
-    const bool avx512 = cpu::cpu_avx512_ok();
     std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
     int bad = 0, compared = 0;
     std::mt19937 rng(11);
@@ -792,8 +780,7 @@ int main(int argc, char** argv) {
     {
         constexpr int NB = FF / 64;
         constexpr size_t ROW = (size_t) NB * 18;
-        Stats st, st512;
-        int q2_512_diff = 0;
+        Stats st;
         for (int mode = 0; mode < 3; ++mode) {   // random, all codes 3, random codes with activations at +-127
             std::vector<uint8_t> blob(ROW * (size_t) H);
             std::mt19937_64 wr(2300 + (uint64_t) mode);
@@ -806,20 +793,7 @@ int main(int argc, char** argv) {
             std::vector<float> h(FF);
             for (int t = 0; t < MAXT; ++t) {
                 for (auto& v : h) v = mode == 2 ? (rng() & 1 ? 1.f : -1.f) : nd(rng);
-                cpu::act_quant_q8_1_avx2(h.data(), FF, a[(size_t) t]);
-                if (avx512) {   // the AVX-512 quantizer is the same rule
-                    cpu::ActQ a512;
-                    cpu::act_quant_q8_1(h.data(), FF, a512);
-                    ++compared;
-                    const cpu::ActQ& a2 = a[(size_t) t];
-                    bool same = a512.nchunks == a2.nchunks && !std::memcmp(a512.q, a2.q, FF);
-                    for (int c = 0; same && c < a2.nchunks; ++c)
-                        same = !std::memcmp(&a512.scale[c], &a2.scale[c], 4) && a512.sum[c] == a2.sum[c];
-                    if (!same) {
-                        std::printf("MISMATCH act_quant avx512 mode %d token %d\n", mode, t);
-                        ++bad;
-                    }
-                }
+                cpu::act_quant_q8_1(h.data(), FF, a[(size_t) t]);
             }
             const cpu::ActQ* ap[MAXT];
             for (int t = 0; t < MAXT; ++t) ap[t] = &a[(size_t) t];
@@ -827,27 +801,16 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<float>> ob(nt, std::vector<float>(H)), ov(nt, std::vector<float>(H));
                 float *pb[MAXT], *pv[MAXT];
                 for (int t = 0; t < nt; ++t) { pb[t] = ob[(size_t) t].data(); pv[t] = ov[(size_t) t].data(); }
-                cpu::q2_0_gguf_rows_multi_avx2_base(blob.data(), ROW, NB, ap, nt, pb, 0, H);
-                if (avx512) {   // the AVX-512 rows give the same bits
-                    std::vector<std::vector<float>> oa(nt, std::vector<float>(H));
-                    float* pa[MAXT];
-                    for (int t = 0; t < nt; ++t) pa[t] = oa[(size_t) t].data();
-                    cpu::q2_0_gguf_rows_multi(blob.data(), ROW, NB, ap, nt, pa, 0, H);
-                    for (int t = 0; t < nt; ++t) {
-                        ++compared;
-                        if (std::memcmp(pa[t], pb[t], H * 4)) ++q2_512_diff;
-                        for (int r = 0; r < H; ++r) st512.add(pa[t][r], pb[t][r]);
-                    }
-                }
+                cpu::q2_0_gguf_rows_multi_base(blob.data(), ROW, NB, ap, nt, pb, 0, H);
                 if (vnni) {
-                    cpu::q2_0_gguf_rows_multi_avx2_vnni(blob.data(), ROW, NB, ap, nt, pv, 0, H);
+                    cpu::q2_0_gguf_rows_multi_vnni(blob.data(), ROW, NB, ap, nt, pv, 0, H);
                     for (int t = 0; t < nt; ++t) {
                         ++compared;
                         if (std::memcmp(pb[t], pv[t], H * 4)) { std::printf("MISMATCH Q2_0 down nt %d mode %d token %d\n", nt, mode, t); ++bad; }
                     }
                 }
                 for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::q2_0_gguf_rows_multi_avx2_vnni : cpu::q2_0_gguf_rows_multi_avx2_base;
+                    auto fn = v ? cpu::q2_0_gguf_rows_multi_vnni : cpu::q2_0_gguf_rows_multi_base;
                     float* const* full = v ? pv : pb;
                     std::vector<float> one(H, 0.f);
                     for (int t = 0; t < nt; ++t) {
@@ -889,10 +852,6 @@ int main(int argc, char** argv) {
         }
         std::printf("  Q2_0 down rows: vs double reference: max abs %.3g rel %.3g\n", st.max_abs, st.max_rel);
         if (st.max_rel > 1e-3) { std::printf("REFERENCE ERROR too large for Q2_0 down\n"); ++bad; }
-        if (avx512) {
-            std::printf("  Q2_0 down rows: avx512 vs avx2: %d tokens differ, max abs %.3g rel %.3g\n", q2_512_diff, st512.max_abs, st512.max_rel);
-            if (st512.max_rel > 1e-3) { std::printf("AVX-512 Q2_0 down rows too far from AVX2\n"); ++bad; }
-        }
     }
     // Q8_K hidden activation quantization (`native_quant_h`) and exact multi-token IQ down rows (`iq_exact_256_rows`
     // and `native_down_rows`) against ggml's scalar quantizer and single-token vec_dot, bit for bit.
@@ -972,9 +931,9 @@ int main(int argc, char** argv) {
         }
         std::printf("  exact IQ down rows & Q8_K quant_h (cols=%d): %s\n", kCols, bad ? "FAIL" : "bit-exact ok");
     }
-    bad += check_q8_1_finite(avx512);
-    bad += check_q8_k_edge(avx512);
-    bad += check_multitoken_bounds(vnni, avx512);
+    bad += check_q8_1_finite();
+    bad += check_q8_k_edge();
+    bad += check_multitoken_bounds(vnni);
     std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
     if (bench) {   // 200 gate/up rows (the pool's task) per call, the arena far larger than the caches
@@ -1021,7 +980,7 @@ int main(int argc, char** argv) {
         std::vector<float> h(FF);
         for (auto& v : h) v = nd(rng);
         cpu::native_quant_h(f, h.data(), hq.data());
-        cpu::act_quant_q8_1_avx2(h.data(), FF, a);
+        cpu::act_quant_q8_1(h.data(), FF, a);
         for (int nt : {1, 2, 4}) {
             const void* hp[MAXT];
             const cpu::ActQ* ap[MAXT];
@@ -1031,7 +990,7 @@ int main(int argc, char** argv) {
             for (int t = 0; t < nt; ++t) op[t] = o[(size_t) t].data();
             for (int v = 0; v < (vnni ? 2 : 1); ++v) {
                 auto fi = v ? cpu::iq4nl256_down_rows_vnni : cpu::iq4nl256_down_rows_base;
-                auto fq = v ? cpu::q2_0_gguf_rows_multi_avx2_vnni : cpu::q2_0_gguf_rows_multi_avx2_base;
+                auto fq = v ? cpu::q2_0_gguf_rows_multi_vnni : cpu::q2_0_gguf_rows_multi_base;
                 const int reps = 200;
                 for (int r = 0; r < 5; ++r) fi(blob.data(), f.d_row, FF, hp, nt, op, 0, H);
                 double t0 = now_ms();

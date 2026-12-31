@@ -1,13 +1,15 @@
 """Do two engine builds produce the same greedy tokens?
 
-    python3 tools/greedy_identity.py REF_BIN NEW_BIN --model FILE.basalt [--fixtures DIR] [--tokens N] [-- ENGINE ARGS...]
+    python3 tools/greedy_identity.py REF_BIN NEW_BIN --model FILE.basalt [--fixtures DIR] [--tokens N] [--logits] [-- ENGINE ARGS...]
 
 Each binary runs as `--serve` with BASE plus any flags after `--` (which replace BASE values). The bench fixtures'
 prompts (conv, struct, prose: comma-separated token ids per line; the model's own folder of them when the fixtures have
 one, as basalt-bench picks) run at temperature 0 and every token is compared.
-For qwen4exp packs, adaptive swaps are off so placement cannot drift; pin the main card's tier too (`-- --expert-cache
-N`) when the builds' VRAM use differs, since auto-sized tiers change rounding. A second card's tier holds what fits:
-check that its expert count ("peer GPU 1: N experts" in both logs) matches.
+For qwen4exp packs, adaptive swaps are off so placement cannot drift; pin the VRAM tier too (`-- --expert-cache
+N`) when the builds' VRAM use differs, since auto-sized tiers change rounding.
+
+`--logits` (Qwen3.8-Flash-Next) also compares every accepted row's logits bit for bit: both engines run with
+`--diag-logit-hash`, which writes a hash of each row's logits to stderr (`LH slot position hash`).
 
 Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails.
 """
@@ -28,7 +30,7 @@ from model_file import ModelFile  # noqa: E402
 PROMPTS = ("conv", "struct", "prose")
 # flags after `--` replace these
 BASE = ["--spec", "7", "--max-context", "8192"]
-PINNED = ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
+PINNED = ["--adapt-swaps", "0"]
 
 
 def model_arch(model_path: str) -> str | None:
@@ -115,6 +117,36 @@ def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens
         err.close()
 
 
+def logit_rows(err: Path) -> list[dict[int, str]]:
+    """What an engine wrote with --diag-logit-hash: of each request, the hash of every accepted row by position."""
+    requests: list[dict[int, str]] = []
+    last = None
+    for f in (line.split() for line in err.read_text(errors="replace").splitlines() if line.startswith("LH ")):
+        if len(f) != 4:
+            continue
+        pos = int(f[2])
+        if last is None or pos <= last:   # rows go up within a request
+            requests.append({})
+        requests[-1][pos] = f[3]
+        last = pos
+    return requests
+
+
+def first_difference(ref: list[dict[int, str]], new: list[dict[int, str]], tokens: list[int]) -> str | None:
+    """Where the requests' rows differ, else None. The engines may log other rows around a reply (a prompt's last ones, those
+    of a window past the reply's end), so the ones both have count: they must be the replies' `tokens` at least."""
+    if not len(ref) == len(new) == len(tokens):
+        return f"{len(ref)} requests (ref) and {len(new)} (new) of {len(tokens)} have rows"
+    for i, (x, y, n) in enumerate(zip(ref, new, tokens)):
+        both = sorted(x.keys() & y.keys())
+        if len(both) < n:
+            return f"request {i}: only {len(both)} rows in both"
+        for pos in both:
+            if x[pos] != y[pos]:
+                return f"request {i}, position {pos}"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     extra: list[str] = []
@@ -128,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fixtures", default=str(HERE.parent / "data" / "bench"),
                     help="the fixtures folder; its subfolder named for the model's architecture when there is one")
     ap.add_argument("--tokens", type=int, default=300)
+    ap.add_argument("--logits", action="store_true", help="compare every accepted row's logits too")
     a = ap.parse_args(argv)
 
     fixtures = Path(a.fixtures)
@@ -141,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"greedy_identity: {path} is missing", file=sys.stderr)
             return 2
         prompts.append(path.read_text().strip())
-    args = build_args(a.model, extra)
+    args = build_args(a.model, extra + (["--diag-logit-hash"] if a.logits else []))
 
     logs = Path(tempfile.mkdtemp(prefix="greedy-identity-"))
     results = {}
@@ -159,6 +192,13 @@ def main(argv: list[str] | None = None) -> int:
             i = next((k for k, (x, y) in enumerate(zip(ref, new)) if x != y), min(len(ref), len(new)))
             print(f"GREEDY DIFFERS: {name}, token {i}: ref {ref[i:i + 5]} new {new[i:i + 5]} (logs: {logs})")
             return 1
+    if a.logits:
+        ref, new = (logit_rows(logs / f"{label}.err") for label in ("ref", "new"))
+        where = first_difference(ref, new, [len(r) for r in results["ref"]])
+        if where:
+            print(f"LOGITS DIFFER: {where} (logs: {logs})")
+            return 1
+        print(f"logits: {sum(len(x.keys() & y.keys()) for x, y in zip(ref, new))} rows bitwise")
     print("GREEDY IDENTICAL")
     return 0
 

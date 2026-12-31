@@ -71,7 +71,7 @@ struct NativeExpertLayout {
     bool fp8 = false;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
-/// the peer card, the remote tier) applies it without a signature change.
+/// the staged share) applies it without a signature change.
 /// `up_type`: the up rows' type (-1: gu_type).
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.0f,
                                         int up_type = -1);

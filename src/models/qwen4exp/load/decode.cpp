@@ -336,7 +336,7 @@ int decode(Context& context) {
                 basalt::log::info("basalt generate", "position %lld, %lld tokens, %lld rounds", (long long) p,
                              (long long) produced.size(), (long long) rounds);
         }
-        // the last commit (set_commit_async) before anything reads the session again
+        // the last window's commit before anything reads the session again
         if (!ver.wait_commit(err)) {
             return fatal_start_error(err);
         }

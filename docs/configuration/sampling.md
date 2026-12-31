@@ -91,7 +91,7 @@ runs unchanged.
 - **Naming the request:** every chat response carries `X-Request-Id`, the response's own id (`chatcmpl-...`, `msg_...`, `resp_...`,
   also the `id` of a stream's chunks). Send `{"request_id": "<id>"}`. A client that sends `x-client-request-id` with its request can
   use that value instead, before any reply arrives. Or name the session: `{"session_id": "<id>"}` or the request's
-  [session header](../running.md#session-affinity) on the call, which picks the session's newest running request.
+  [session header](../running.md#several-requests-at-once) on the call, which picks the session's newest running request.
 - **Reply:** `200 {"object": "answer_now", "request_id": "...", "state": "thinking"}`. A request still `queued` or reading its
   `prompt` takes it too, and closes its thinking at its first token.
 - **Refusals:** `409` with `error.code` `not_thinking` and `error.state` `answering` or `finished`, or a message naming thinking off;

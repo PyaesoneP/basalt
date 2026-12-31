@@ -1,8 +1,8 @@
 // src/kernels/cpu/q2_avx2_rows.inc - the Q2_0 expert rows in 256-bit lanes, several tokens at once.
 //
 // Included by q2_avx2.cpp (BASALT_Q2_VNNI 0: `maddubs` and `madd`) and q2_avx2_vnni.cpp (BASALT_Q2_VNNI 1: the AVX-VNNI
-// instruction that does both), which name the exported function through BASALT_Q2_EXPORT.  The arithmetic is the
-// AVX-512 kernels': codes 0..3 against the int8 activation per 32-value chunk, times the weight scale and the chunk
+// instruction that does both), which name the exported function through BASALT_Q2_EXPORT.  The arithmetic:
+// codes 0..3 against the int8 activation per 32-value chunk, times the weight scale and the chunk
 // scale, minus the weight scale times the chunk's `hx` (the -1 code offset).  The four-wise integer sums are exact on
 // both builds (codes 0..3, activations -127..127), so the two give the same bits.
 
@@ -80,7 +80,7 @@ void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
 
 }  // namespace
 
-void BASALT_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
+void BASALT_Q2_EXPORT(q2_0_gguf_rows_multi)(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
                                                  int nt, float* const* out, int r0, int r1) {
     switch (nt) {
         case 1: rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
@@ -90,7 +90,7 @@ void BASALT_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(const uint8_t* w, size_t row_by
         default:
             for (int t0 = 0; t0 < nt; t0 += 4) {
                 const int k = nt - t0 < 4 ? nt - t0 : 4;
-                BASALT_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
+                BASALT_Q2_EXPORT(q2_0_gguf_rows_multi)(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
             }
     }
 }

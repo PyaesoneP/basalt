@@ -118,7 +118,6 @@ int weights(Context& context) {
     auto& o = *context.o;
     auto& srcs = *context.srcs;
     auto& pack_files = *context.pack_files;
-    auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -151,16 +150,14 @@ int weights(Context& context) {
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
     const bool planned =
-        basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
+        basalt::core::NativeDense::plan_bytes(o.native_shards, true, dense_bytes, err) &&
         basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
         (o.mtp.empty() || o.spec < 2 ||
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
     if (planned) {
-        // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
-        const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
-        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes +
+        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + mtp_bytes +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) { return index_names.count(n) > 0; }, g);
         model_bytes = cuda0_fixed_bytes + expert_total_bytes;
@@ -228,7 +225,7 @@ int weights(Context& context) {
 
     basalt::core::NativeDense native_dense;
     {
-        if (!native_dense.load(o.native_shards, wt, err, true, 0, -1, nullptr, 0, context.reads)) {
+        if (!native_dense.load(o.native_shards, wt, err, true, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "native dense projections: %s", err.c_str());
             return 1;
         }
@@ -272,7 +269,7 @@ int weights(Context& context) {
     }
 
     basalt::core::SessionState ss;
-    void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
+    void* sbuf = nullptr;   // allocated once the weights' room is known
     // The engine runs its captured graphs and kernels on its own stream, not the legacy default stream: every
     // session call - `session_capture`, `session_replay`, `session_token` and `session_loop` - is handed that stream,
     // because a launch through stream 0 carries a large fixed per-launch cost.
@@ -289,7 +286,6 @@ int weights(Context& context) {
         return 1;
     }
     ss.db = &db;
-
 
     context.model_bytes = &model_bytes;
     context.expert_total_bytes = &expert_total_bytes;

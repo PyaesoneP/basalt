@@ -8,7 +8,6 @@ struct StreamEntry {
     int32_t l, e;
     const uint8_t* blob;
     int job;
-    const uint8_t* pdev;
     bool held = false;   ///< a layer-major read: its ring slot holds this expert already (no read, no copy)
 };
 
@@ -17,7 +16,7 @@ public:
     template<class WaitForSlot, class RecordedLayer, class ReadyCounts>
     bool skip(const StreamEntry& entry, bool has_snapshot, bool slot_live,
               WaitForSlot wait_for_slot, RecordedLayer recorded_layer, ReadyCounts ready_counts) {
-        if (!has_snapshot || entry.job >= 0 || entry.pdev != nullptr) return false;
+        if (!has_snapshot || entry.job >= 0) return false;
         if (layer_ != entry.l) {
             layer_ = entry.l;
             counts_ = nullptr;

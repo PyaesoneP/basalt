@@ -27,7 +27,7 @@ struct CpuWarm {
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
-    const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
+    const int32_t* res = nullptr;                     ///< the layer's residency
     std::vector<float> logits;                        ///< [kVerifyMaxT][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
@@ -37,12 +37,12 @@ struct CpuWarm {
 
 namespace verify_detail {
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
-/// A warm-up over every layer of `lay` with the router codes `q4`, `s4` (router_codes), the source's blobs and top `k`.
+/// A warm-up over every layer of `lay` with the router codes `q`, `scale` (router_codes), the source's blobs and top `k`.
 CpuWarm* make_cpu_warm(const basalt::kernels::cpu::ExpertLayout& lay, const ModelGeometry& g, int k, ExpertSource* src,
-                       std::vector<uint8_t>&& q4, std::vector<float>&& s4);
-bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
-                  std::vector<uint8_t>* q4, std::vector<float>* s4);
-bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int8_t** rq, float** rs);
+                       std::vector<uint8_t>&& q, std::vector<float>&& scale);
+/// Every layer's 16-bit router [n_expert x n_embd] as 4-bit codes in CpuWarm's layout; false when a layer's router is not
+/// such a table.
+bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<uint8_t>& q, std::vector<float>& scale);
 }
 
 }  // namespace basalt::core

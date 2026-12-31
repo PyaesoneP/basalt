@@ -6,24 +6,21 @@
 namespace basalt::models::qwen4exp::serve {
 
 bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
-    // (a layer split reads its stages as a pipeline over one run's chunks, and always exclusively: a read beside
-    // decoding slots evicts experts at every boundary, so on a split a read owns the cards and the windows wait)
     // lend() decides whether the part is read beside the decoding slots; one it does not share the card with reads
     // alone, with the CPU pool free
-    if (runtime_.o.batch <= 0 || !runtime_.stages.empty() || !beside_) {
+    if (runtime_.o.batch <= 0 || !beside_) {
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
-        const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
+        const bool lend_pool = runtime_.o.batch > 0 && !runtime_.o.no_pool;
         if (lend_pool) { runtime_.sp.set_cpu_pool(&runtime_.pool); runtime_.sp.set_cpu_share(runtime_.o.prefill_cpu_share); }
         const bool ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, e);
         if (lend_pool) runtime_.sp.set_cpu_pool(nullptr);
         return ok;
     }
-    if (runtime_.batch_on() && runtime_.stages.empty()) {
+    if (runtime_.batch_on()) {
         // the whole range is read on a side thread, in the prompt path's own chunks, while this thread keeps
         // running the slots' windows; the work that touches the draft layer or the output runs here, between
         // two windows, when the prompt path asks for it
         if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-        runtime_.apply_pending(true);
         struct Mail {
             std::mutex mu;
             std::condition_variable cv;

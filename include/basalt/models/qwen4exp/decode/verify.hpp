@@ -42,13 +42,11 @@
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
-namespace basalt::kernels { struct DmMixLayer; }
 
 namespace basalt::core {
 class LoadPlan;
 
 class NativeHead;
-class PeerExperts;
 struct DecMoe;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
@@ -116,12 +114,6 @@ public:
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).
     void set_main_priority(bool high) { main_high_ = high; }
-    /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
-    /// per layer.  Before init.
-    void set_peer(PeerExperts* peer) { peer_ = peer; }
-    /// A further peer card's expert tier, served like the first by a persistent kernel of its own (its own ring,
-    /// doorbell and done word); only with the device-planned MoE tail.  Before init, after set_peer.
-    void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
     /// The CPU pool and the expert source the window's CPU tier runs on: between doorbells the parked workers predict
     /// the next layer's CPU experts (its router on this layer's FFN input) and read the likeliest into their caches.
     /// Before init; only with the device-planned MoE tail.
@@ -137,8 +129,8 @@ public:
     /// The read-ahead's approximate pass (approx_pass.cpp): layers l + 1 and l + 2 run again from the state layer l's
     /// FFN read left, on scratch rows and a stream of their own, with each FFN its shared expert alone and each QSA
     /// layer's attention without its appends, to give layer l + 2's router logits before that layer is reached.  It reads the
-    /// window's buffers and states and writes none of them, so what is computed is unchanged.  After init; one card,
-    /// no batch windows.  false (and `err`): the pack's layers are not the kind it runs.
+    /// window's buffers and states and writes none of them, so what is computed is unchanged.  After init; no
+    /// batch windows.  false (and `err`): the pack's layers are not the kind it runs.
     bool approx_open(std::string& err);
     /// Layer l + 2's approximate router logits [n_tok][n_expert] into `out` (host memory), from the window in flight
     /// once layer l has routed; on the calling thread, one call at a time.  false: no window is open, or l + 2 is past
@@ -147,9 +139,8 @@ public:
 
     /// The watchdog's view of the window in flight: the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
-    /// the device plan's words while a window is stalled - the ring CUDA0 last published and its tiers, and on the peer
-    /// card the ring it was rung for, the ring it finished and whether its kernel still runs.  Empty without the
-    /// device plan.
+    /// the device plan's words while a window is stalled: the ring the card last published and its tiers.  Empty without
+    /// the device plan.
     std::string dm_note() const;
 
     /// raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU cannot finish
@@ -175,17 +166,16 @@ public:
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to `host` (basalt/kernels/logprobs.hpp). Valid after run().
     bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host);
-    int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+    int64_t vocab() const { return n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const basalt::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
-        if (next_) next_->set_sampling(sp);
     }
     /// The sampler's buffers for a list longer than its top_k kernels keep (top_k 0, or above 64), on the stream the
-    /// head samples on (the last stage's); false with `err` when the memory cannot be had.
+    /// head samples on; false with `err` when the memory cannot be had.
     bool reserve_wide_sampler(std::string& err);
     /// A list longer than the top_k kernels keep reads every row's logit: a two-stage head (exact only near the top,
     /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's T columns, the
@@ -193,7 +183,7 @@ public:
     bool exact_head_rows(int T, std::string& err);
     /// One request's token bias (one float per vocabulary entry, added to the logits before the sampler chain); empty
     /// clears it.  Applies to this verifier's own sampling only: the drafter never sees it.  Call before set_sampling;
-    /// copied to the final stage's device only when it changed.
+    /// uploaded only when it changed.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
     /// Draws row `t` of the window just run again, with `bias` (one float per vocabulary entry, -inf bans) in place of
     /// the request's logit_bias; the penalties, the filters and the position's draw are the window's own. `pos0` is the
@@ -209,64 +199,34 @@ public:
     void set_history(const int32_t* history, int history_len) {
         hist_d_ = history;
         hist_len_ = history_len;
-        if (next_) next_->set_history(history, history_len);
     }
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose picks are
     /// discarded - a prompt read through windows commits every token - so they cost no sampler launch or sync and
     /// never read a history staged for another position.
-    void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+    void set_head_sampling(bool on) { head_sampling_ = on; }
     /// Skip exact head scoring below this row for the next window.
-    void set_head_from(int t) { head_from_ = t; if (next_) next_->set_head_from(t); }
+    void set_head_from(int t) { head_from_ = t; }
     /// On: a sampled window also leaves draft_prob(t), the probability row t's final distribution gives the window's
     /// token t + 1 (t < T - 1), for relaxed acceptance.  The picks are unchanged.  Off by default; set per request.
-    void set_draft_probe(bool on) { draft_probe_ = on; if (next_) next_->set_draft_probe(on); }
+    void set_draft_probe(bool on) { draft_probe_ = on; }
     /// Valid after a sampled run() with the probe on.
-    float draft_prob(int t) const { return next_ ? next_->draft_prob(t) : ((volatile float*) h_qp_)[t]; }
+    float draft_prob(int t) const { return ((volatile float*) h_qp_)[t]; }
     /// After a sampled run(): row t's kept list at [t * kTopIds, (t + 1) * kTopIds), best first, -1 after it.
     /// nullptr after a window that did not sample.
     static constexpr int kTopIds = 8;
-    const int32_t* top_ids() const { return next_ ? next_->top_ids() : (top_valid_ ? h_top_ : nullptr); }
+    const int32_t* top_ids() const { return top_valid_ ? h_top_ : nullptr; }
 
-    /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
-    /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
-    /// does not end at the last layer writes its residual to `handoff_out` and has no head.  The hand-off holds,
-    /// per token, the residual R (hc x n_embd), the last layer's pending write bo (n_embd) and inject (hc): the next
-    /// stage folds that write into its first read exactly as the unsplit window does, so the split is bit-exact.
-    /// Both pointers must be device-visible (mapped pinned memory, portable when the stages are on two devices).
-    /// Set before `init`.  Default: the whole model, no hand-off.
-    void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
-        lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
-    }
-    /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
-    /// and `final_R` are the last stage's.
-    void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
-    /// floats per token in a hand-off buffer
-    static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
-    /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
+    /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the card, from the
     /// model file's table, their bytes copied in `reads`' pass; called before the expert cache takes the free memory.
-    /// False with `err` when a matrix this device holds has no copy in the table or no VRAM for it.
+    /// False with `err` when a matrix has no copy in the table or no VRAM for it.
     static bool prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPlan& reads, std::string& err);
-    /// The CUDA0 bytes the GDN mixer split by key head loads after the expert cache is sized (CUDA0's packed rows and
-    /// columns of its key heads), for CUDA0 on dev0 and the peer on dev1; 0 when the split is not taken.
-    static int64_t gs_cuda0_bytes(const WeightTable& wt, const ModelGeometry& g, int dev0, int dev1);
-    /// The peer bytes the split loads after the peer's expert tier is filled (its key heads' rows, columns, gates,
-    /// state slices and the mixer's rows); 0 when the split is not taken.
-    static int64_t gs_peer_bytes(const WeightTable& wt, const ModelGeometry& g, int dev0, int dev1);
-    /// Prices the GDN mixer split at start and keeps it only when its modelled decode saving beats its cost: the
-    /// `displaced` expert bytes its peer reserve pushes off the peer.  Windows of up to max_t tokens.  Call before
-    /// gs_cuda0_bytes / gs_peer_bytes; true when the split is taken.
-    static bool gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0, int dev1, int max_t, int64_t displaced);
-    /// The peer bytes the head split by vocabulary loads after the peer's expert tier is filled, for a head of
-    /// `row_bytes` per row and native `type`, windows of up to max_t tokens; 0 when the split is not taken.
-    static int64_t hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1);
-    /// The head is split for its two-stage screen (a Q8_0 head, a peer slower than CUDA0): the peer's bytes are taken
-    /// before its expert tier is filled.
-    static bool hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1);
     /// The bytes prepare_hc8 will place when `has` names the tensors the model holds (0 with the copies off).
     static uint64_t hc8_plan_bytes(const std::function<bool(const std::string&)>& has, const ModelGeometry& g);
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.  `parts`: 1 launches
-    /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).
+    /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).  Returns without waiting for the graph: the
+    /// next window follows it on the device and the drafter reads nothing it writes, so it overlaps the draft
+    /// (wait_commit).
     bool commit(int n_keep, std::string& err, int parts = 3);
     /// the residency tables uploaded now (between windows) rather than at the next run()
     bool dm_presync(std::string& err) { return dm_ == nullptr || dm_sync(err); }
@@ -294,15 +254,14 @@ public:
     // A batch window holds the SEGMENTS of several INDEPENDENT sequences: segment s is `lens[s]` consecutive tokens
     // of slot s at the slot's own positions, reading and writing slot s's own state (GDN recurrence and conv
     // history, QSA K/V and indexer, PLE history), which lives in `slots[s]` - a session carved like this
-    // verifier's own (same layer range, same max_cells).  Everything that is per row (hyper-connections, dense
+    // verifier's own (same max_cells).  Everything that is per row (hyper-connections, dense
     // projections, router, shared expert, the routed experts on the GPU and the CPU, the head) runs once over the
     // window's rows, so the weights are read once per window for all the sequences.  A segment's rows are a solo
     // window of that slot, so a slot's greedy tokens are its solo greedy tokens (modulo the multi-token CPU kernel
     // choice).  The window graph is keyed by the row count alone; the split into segments is data.  Each segment
     // then keeps its own number of rows (commit_slots), as a solo commit does.
     //
-    // No drafting here: the caller supplies the tokens of every segment.  `init_slots` once after `init` (S <= max_t); a layer
-    // split's stages each get their own sessions, and run_slot_segs/commit_slots continue into the next stage.
+    // No drafting here: the caller supplies the tokens of every segment.  `init_slots` once after `init` (S <= max_t).
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
     /// Captures every window width's graph now (the solo windows, and the batch windows when slots exist), so no
@@ -321,27 +280,19 @@ public:
     bool commit_slots_begin(const int* n_keep, std::string& err);
     bool commit_slots_end(std::string& err);
     /// A slot's sampling (temperature / top_p / top_k / min_p / seed / penalties, the histories by set_batch_history):
-    /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
-    /// default.  Set on the first stage, it reaches the last.
+    /// its row is drawn again with Philox(seed, position), as a solo window draws it.  Greedy by default.
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
-        if (next_) next_->set_slot_sampling(slot, sp);
     }
-    /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
-    /// stage's device; a row of a slot with a penalty window is drawn with its tail.  Null: the window has no penalties.
+    /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), in
+    /// VRAM; a row of a slot with a penalty window is drawn with its tail.  Null: the window has no penalties.
     void set_batch_history(const int32_t* rows, int len) {
         bh_d_ = rows;
         bh_len_ = len;
-        if (next_) next_->set_batch_history(rows, len);
     }
-    bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
-    /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
-    /// the same stream and the drafter reads nothing it writes, so it overlaps the draft. Whoever reads or writes
-    /// the session from another stream or the host afterwards (a new request, a checkpoint, a snapshot, the prompt
-    /// path, the end of a run) calls wait_commit() first.
-    static void set_commit_async(bool on);
-    /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
-    /// false with `err` when it failed.  Free when nothing is pending.
+    /// Waits for the last commit graph (an event recorded after it, not the whole device); false with `err` when it
+    /// failed.  Free when nothing is pending.  Whoever reads or writes the session from another stream or the host (a new
+    /// request, a checkpoint, a snapshot, the prompt path, the end of a run) calls it first.
     bool wait_commit(std::string& err);
     /// The solo windows (run, commit) work on session `s` from here on: a session carved like init's, kept at one
     /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
@@ -350,33 +301,9 @@ public:
     /// Captures every solo window width's graph and the commit for session `s` now.
     bool warm_session(SessionState* s, std::string& err);
 
-    // ---- PIPELINED WINDOWS (a layer split of two stages with two chains of verifiers over the same sessions, A and B).
-    // Window A runs; once its stage 0 is done, stage 0 commits A as if every row were kept (the state it reaches when the
-    // guess below holds) and starts window B, whose first token is the guess for A's next token, while stage 1 still runs
-    // A.  A held (every row accepted, and A's last pick is B's first token): stage 1 commits A and runs B (`pair_hold`).
-    // A missed: B's stage 0 drains and stage 0's state is put back as before that commit (`pair_miss`); the caller then
-    // commits A with its real count as for any window.  The head of each chain calls these.
-    /// Before init, on a chain's first stage: the verifier keeps a snapshot of its state in `snap` (`pair_snapshot_bytes`).
-    void set_pipelined(void* snap) { pair_snap_ = snap; }
-    /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
-    /// overlap, such as the drafter's chain.
-    void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
-    static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
-    /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
-    /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.
-    bool run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, const std::function<int(int32_t*)>& guess,
-                  int32_t* tokb, int& tb, PoolMultiFn pool, void* usera, void* userb, int32_t* outa, std::string& err);
-    bool pair_hold_commit(int ta, std::string& err);
-    bool pair_hold_begin(Verifier& b, int ta, int64_t pa, int tb, const int32_t* tokb, std::string& err);
-    /// The next window's first stage, served to its end (the card is then free for the drafter), and its last stage.
-    bool pair_hold_finish_first(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
-    bool pair_hold_finish(Verifier& b, PoolMultiFn pool, void* userb, int32_t* outb, std::string& err);
-    bool pair_miss(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
-
-    Verifier* next_stage() const { return next_; }
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
-    const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    const float* final_R_all() const { return R_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -396,33 +323,17 @@ private:
     /// Opens (run_begin) and closes (run_end, after the pass in flight ends) the window the pass may run in.
     void approx_window(bool open);
     bool main_high_ = false;
-    PeerExperts* peer_ = nullptr;
-    std::vector<PeerExperts*> xpeers_;
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     bool dm_init(std::string& err);
-    // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
-    void hs_init();
-    void hs_free();
-    /// The peer's share of this window's head (T columns), queued behind its persistent window: a no-op without the
-    /// two-stage split or for an exact head.
-    bool hs_launch(int T, std::string& err);
-    // the GDN mixer split by key head with the peer card, when the peer streams the mixer's bytes faster than CUDA0
-    void gs_init();
-    void gs_free();
-    // the peer's heads of every GDN layer between CUDA0's full state and gs_state_: to the peer before the first split
-    // window, back before anything reads the whole state (wait_commit, a batch window); between windows only
-    bool gs_move(bool to_peer, std::string& err);
-    bool dm_sync(std::string& err);        ///< the residency tables to the devices, before a window
-    bool dm_begin(std::string& err, DecodeGaps* gm);   ///< the tail's window start (tables, flags, the peer window)
+    bool dm_sync(std::string& err);        ///< the residency table to the card, before a window
+    bool dm_begin(std::string& err, DecodeGaps* gm);   ///< the tail's window start (tables, the release word)
     bool dm_stage_places(std::string& err);            ///< the staged share's RAM addresses, read again when they moved
-    bool dm_end(std::string& err);         ///< the peer window's end
     void dm_free();
-    std::string peer_released();           ///< after a release: whether the peer window ended (see dm_note)
     bool capture(int T, std::string& err);
     // run(), in three parts: the launch, the host's serving of the rings, the finish
-    bool run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after = nullptr);
+    bool run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     bool run_serve(PoolMultiFn pool, void* user, std::string& err);
     bool run_end(int32_t* out, std::string& err);
     /// A Q8_0 head in bit planes runs two-stage in the window (q80p_vhead) with the exact list this long: the top_k of
@@ -449,24 +360,13 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
-    // the pair's snapshot and optimistic commit
-    void* pair_snap_ = nullptr;
-    cudaEvent_t wait_ev_ = nullptr;
-    cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
-    int64_t snap_pos0_ = 0;
-    int32_t snap_ple_[2] = {-1, -1};
-    bool pl_save(std::string& err);
-    bool pl_qsa_copy(bool save, std::string& err);
-    static constexpr int kPairRows = 4;     ///< indexer pooled rows a commit of one window can complete
-    bool pl_restore(std::string& err);
-    bool pl_commit_opt(int n_keep, std::string& err);
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
-    /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
+    /// One window graph per (row count, doorbell variant) and one commit graph per row count.  Which
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
     std::map<uint64_t, cudaGraphExec_t> exec_bm_;
     std::map<int, cudaGraphExec_t> commit_bm_;
@@ -475,7 +375,6 @@ private:
     int bh_len_ = 0;
     int last_nseg_ = 0, last_seg_slot_[8] = {}, last_seg_len_[8] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
-    std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
     uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
     /// Instantiates a finished batch capture as the executable of a new key.
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
@@ -493,7 +392,7 @@ private:
     basalt::kernels::QsaSeg* h_qseg_ = nullptr; basalt::kernels::QsaSeg* m_qseg_ = nullptr;
     basalt::kernels::QsaSeg* d_qrows_ = nullptr;   ///< kQsaSegMaxRows row entries, then the segment entries
     basalt::kernels::QsaSeg* d_qsegs_ = nullptr;
-    std::vector<basalt::kernels::QsaSegSlot*> d_qslots_;   ///< per QSA layer ordinal: [slot] (null outside the stage)
+    std::vector<basalt::kernels::QsaSegSlot*> d_qslots_;   ///< per QSA layer ordinal: [slot]
     float** d_ple_slots_ = nullptr;        ///< each slot's PLE history
     float* ple_work_ = nullptr;            ///< each row's PLE history while the window runs
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
@@ -521,11 +420,11 @@ private:
     float* row_bias_device_ = nullptr;   ///< resample_row's bias
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     size_t lp_cap_ = 0;                  ///< its rows
-    int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
+    int device_ = -1;                    ///< the card's CUDA ordinal
     std::atomic<bool> released_{false};   // release_gpu_waits ran (maybe on the watchdog thread): no more windows
-    bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
-    /// The zero-doorbell graph plans from the device residency table alone, so it is right only while every expert of
-    /// the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1: the windows then run the
+    bool all_resident_ = false;           ///< 100% of the experts resident in VRAM: zero-doorbell graph
+    /// The zero-doorbell graph plans from the device residency table alone, so it is right only while every expert
+    /// is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1: the windows then run the
     /// doorbell graph (exec_nr_ / the batch key's top bit).  refresh_ar() reads the host table before each window.
     bool ar_off_ = false;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
@@ -535,12 +434,6 @@ private:
     bool device_plan_ = false;   // resident-only layers planned on the device
     uint32_t* skip_ = nullptr;   // per group, the ring whose plan the device built (0: the host's)
     unsigned long long* slot_off_d_ = nullptr;   // the slot offsets on the device
-    int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
-    const float* hand_in_ = nullptr;
-    float* hand_out_ = nullptr;
-    Verifier* next_ = nullptr;
-    void* next_user_ = nullptr;
-    bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
     bool capture_commit(std::string& err);
@@ -578,7 +471,7 @@ private:
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
     bool ple_side_ = false;          // the window's graph computes them there (the host raises h_flag_[8] with the rows)
     cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a model that is all-resident otherwise
     cudaGraphExec_t commit_exec_ = nullptr;
     struct SoloGraphs {
         cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
@@ -606,7 +499,7 @@ private:
     std::function<void()> served_hook_;
     cudaEvent_t fence_ev_ = nullptr;      // dm_fence
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
-    cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
+    cudaEvent_t commit_done_ = nullptr;   // recorded after a commit; see wait_commit
     bool commit_pending_ = false;
     // The async commit's own stream, after an event on cs_.  The next window's first node (the finisher) takes what the
     // commit has not claimed and returns once it is complete; h_pend_ is the epoch whose begin kernel has run.
@@ -621,7 +514,7 @@ private:
     // committed inside the next solo window, on lz_s_ from the previous layer's FFN read (that layer's own items and,
     // until the previous layer's combine has its CPU rows, later ones), joined before the layer's GDN kernels.  The
     // same launches (and one before each QSA layer) read the next layer's projection weights into L2 while the
-    // previous layer's combine waits for the CPU pool or the peer's rows.
+    // previous layer's combine waits for the CPU pool.
     cudaStream_t lz_s_ = nullptr;
     cudaEvent_t lz_fork_ = nullptr, lz_join_ = nullptr;
     bool lz_pending_ = false;                       ///< a commit whose lazy layers no window has applied yet
@@ -671,58 +564,6 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
-    // head split: CUDA0 computes rows [0, hs_rows_), the peer the rest; hs_rows_ 0 means no split
-    int hs_rows_ = 0, hs_dev_ = -1;
-    void* hs_w_ = nullptr;           // peer: head rows [hs_rows_, n_vocab_)
-    void* hs_xq_ = nullptr;          // peer: the head's q8_1 input
-    float* hs_y_ = nullptr;          // peer: its logits, T rows of n_vocab_ - hs_rows_
-    float* hs_y0_ = nullptr;         // CUDA0: its logits, T rows of hs_rows_
-    void* hs_hxq_ = nullptr;         // pinned staging of the input
-    float* hs_hy_ = nullptr;         // pinned staging of the peer's logits
-    cudaStream_t hs_s_ = nullptr;    // peer
-    cudaEvent_t hs_in_ = nullptr;    // CUDA0: the input is staged
-    cudaEvent_t hs_out_ = nullptr;   // peer: its logits are staged
-    // the two-stage head's split (hs_two_): the peer screens its rows on its copy against CUDA0's published thresholds
-    // and lists its scored entries; CUDA0 screens the rest and writes the list into its columns.  The cards meet in
-    // host memory (the link, the input and the list blocks), the peer's part queued behind its persistent window.
-    bool hs_two_ = false;
-    uint32_t hs_seq_ = 0;             // the last window number written to the link
-    int* hs_k_ = nullptr;             // peer: the list length fetched with the input
-    void* hs_scr_ = nullptr;          // peer: its two-stage scratch
-    void* hs_link_ = nullptr;         // pinned, both cards: the window number and each card's words
-    void* hs_input_ = nullptr;        // pinned, both cards: CUDA0's q8_1 columns and list length
-    void* hs_list_ = nullptr;         // pinned, both cards: the peer's listed entries
-    cudaStream_t hs_cs_ = nullptr;    // CUDA0: posts the input beside the head
-    cudaEvent_t hs_fork_ = nullptr;   // CUDA0: the head's input is quantized
-    cudaEvent_t hs_post_ = nullptr;   // CUDA0: the input is posted
-    // GDN mixer split by key head: CUDA0 owns key heads [0, gs_nk0_), the peer the rest; gs_nk0_ 0 means no split
-    struct GsLayer {   // peer: one GDN layer's weights for its heads (gdn_head_split.hpp layout)
-        void *wqkv = nullptr, *wz = nullptr, *wo = nullptr;
-        void *wqkv0 = nullptr, *wz0 = nullptr, *wo0 = nullptr;   // CUDA0: its heads' packed qkv/z rows, out columns
-        float *conv_w = nullptr, *dt = nullptr, *ssm_a = nullptr, *gamma = nullptr;
-        uint16_t *wa = nullptr, *wb = nullptr;
-        bool ab_f16 = false;   // wa and wb are F16 (an EXL3 checkpoint's), not BF16
-        int tq = -1, tz = -1, to = -1;
-    };
-    int gs_nk0_ = 0, gs_dev_ = -1;
-    std::vector<GsLayer> gs_layers_;   // by GDN layer index
-    float* gs_state_ = nullptr;        // peer: its heads' recurrent state and conv history, per GDN layer
-    // the mixer doorbell (DmPeerArgs::mix): mapped q8_1 rows per ring; peer: which rings have one, the rows' copy
-    uint8_t *gs_h_xq_ = nullptr, *gs_m_xq_ = nullptr;
-    uint8_t* gs_mix_ = nullptr;
-    void* gs_pxq_ = nullptr;
-    // mapped: the fp32 rows per ring and the peer's out-projection partial; peer: the layer table and its scratch;
-    // CUDA0: its heads' packed qkv / z
-    float *gs_h_x_ = nullptr, *gs_m_x_ = nullptr, *gs_h_part_ = nullptr, *gs_m_part_ = nullptr;
-    basalt::kernels::DmMixLayer* gs_mixl_ = nullptr;
-    float* gs_pscr_ = nullptr;
-    float *gs_qkv0_ = nullptr, *gs_z0_ = nullptr;
-    // the peer's commit of its heads (the window's rows in gs_pscr_); live: gs_state_ holds the truth of its heads for
-    // session gs_ss_ (CUDA0's copies of them are stale); split: the last window ran split
-    basalt::kernels::GdnCommitLayers gs_ca_;
-    bool gs_live_ = false, gs_split_ = false;
-    SessionState* gs_ss_ = nullptr;
-    float *gs_h_full_ = nullptr, *gs_h_slice_ = nullptr;   // pinned staging for gs_move: CUDA0's whole layers, the slice
     uint8_t* vhead_scratch_ = nullptr;   // the two-stage head's histogram and row list (q6k_vhead, q80p_vhead)
     int32_t* head_from_d_ = nullptr;
     int32_t* head_keep_d_ = nullptr;     // q80p_vhead's list length, read by the captured head (null: no such head)

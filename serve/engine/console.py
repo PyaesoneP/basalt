@@ -4,7 +4,7 @@
     XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
         the counts of the slot's current or last request run, from its start
     XMAP <total> <homes> <routed>,...
-        the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
+        the expert map's sample: one home digit per sampled expert (0 VRAM, 2 RAM, 3 file) and its
         lookups since the last XMAP line
 """
 from __future__ import annotations
@@ -145,17 +145,17 @@ class ConsoleLines:
         if routed <= 0:
             return None                         # a dense model, or no window yet
         cpu = c["lookups"] - c["hits"]
-        out = {"vram": round(c["hits"] / routed, 3), "peer": round(c["offloaded"] / routed, 3),
-               "cpu": round(cpu / routed, 3), "lookups_s": None, "peer_s": None, "ram_s": None}
+        out = {"vram": round(c["hits"] / routed, 3), "pcie": round(c["offloaded"] / routed, 3),
+               "cpu": round(cpu / routed, 3), "lookups_s": None, "pcie_s": None, "ram_s": None}
         recent = [(t, d) for t, d in deltas if now - t <= RATE_SPAN_S]
         if deltas and now - deltas[-1][0] > STALE_S:
-            out.update(lookups_s=0, peer_s=0, ram_s=0)          # the slot's windows stopped
+            out.update(lookups_s=0, pcie_s=0, ram_s=0)          # the slot's windows stopped
         elif len(recent) >= 2:
             span = recent[-1][0] - recent[0][0]
             if span > 0:
                 d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded")}
                 out.update(lookups_s=round((d["lookups"] + d["offloaded"]) / span),
-                           peer_s=round(d["offloaded"] / span), ram_s=round((d["lookups"] - d["hits"]) / span))
+                           pcie_s=round(d["offloaded"] / span), ram_s=round((d["lookups"] - d["hits"]) / span))
         return out
 
     def expert_map(self) -> dict | None:

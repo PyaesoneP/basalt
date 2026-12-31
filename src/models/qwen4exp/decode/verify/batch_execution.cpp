@@ -5,7 +5,6 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -55,9 +54,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const bool do_ple = ss_->ple.ready() && ple_stage();
+    const bool do_ple = ss_->ple.ready();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
@@ -85,8 +82,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
                 prev[1] = tokens[t];
             }
             h_qseg_[t] = QsaSeg{slots[sg], r0, n, 0};
-            SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
-            e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_floats * sizeof(float));
+            SegRow& e = h_segb_[t];
+            e.gdn = sx.gdn_state;
             e.row0 = r0; e.j = j; e.n = n; e.n_keep = n; e.slot = slots[sg]; e.pos = (int32_t) pos;
             last_rows_[t] = slots[sg];
             last_tokens_[t] = tokens[t];
@@ -144,15 +141,12 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
-    if (gs_live_ && !gs_move(false, err)) return false;
-    gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
     const bool dm = dm_ != nullptr && batch_dm_;
     if (dm && !dm_begin(err, nullptr)) return false;
     if (dm && !dm_stage_places(err)) {
         release_gpu_waits(5000);
-        (void) peer_released();
         return false;
     }
     order_after_commit();
@@ -160,18 +154,17 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
     if (le != cudaSuccess) {
-        if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+        if (dm) release_gpu_waits(5000);
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
+    const int64_t steps = ar_on() ? 0 : g.n_layers;   // the zero-doorbell graph rings no layer
     if (ar_on()) ar_handoff();
-    for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
-        const uint32_t want = (uint32_t) (k + 1);
+    for (int64_t l = 0; l < steps; ++l) {
+        const uint32_t want = (uint32_t) (l + 1);
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
         uint32_t spins = 0;
@@ -187,13 +180,12 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
                     const bool drained = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(drained);
                     return false;
                 }
             }
             if (now - a > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000)) +
-                      peer_released();
+                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return false;
             }
         }
@@ -203,9 +195,9 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         set_plan_slot();
         progress_at("verify batch: the CPU experts of layer", l);
         if (dm) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
-            const basalt::kernels::DmRing& Rg = dm_->h_ring[k];
+            const basalt::kernels::DmRing& Rg = dm_->h_ring[l];
             sink_.ext_kind = Rg.kind;
-            if (pool != nullptr) pool(user, dm_->h_x + (size_t) k * dm_->x_stride, Rg.ids, R, ss_->k, h_ymiss_, l);
+            if (pool != nullptr) pool(user, dm_->h_x + (size_t) l * dm_->x_stride, Rg.ids, R, ss_->k, h_ymiss_, l);
             sink_.ext_kind = nullptr;
         } else if (pool != nullptr) pool(user, h_x_, h_ids_, R, ss_->k, h_ymiss_, l);
         progress_tick();
@@ -227,13 +219,11 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     }
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
-    const bool dm_ok = !dm || dm_end(err);
-    if (!window_intact(err) || !dm_ok) return false;
+    if (!window_intact(err)) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
     if (!sample_rows(R, err)) return false;
     for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     progress_at("decode");
@@ -267,16 +257,14 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
-    if (ple_stage())
-        for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
-            SessionState& sx = *slots_[(size_t) last_seg_slot_[sg]];
-            const int k = n_keep != nullptr ? n_keep[sg] : last_seg_len_[sg];
-            for (int j = 0; j < k; ++j) {
-                sx.ple_prev[0] = sx.ple_prev[1];
-                sx.ple_prev[1] = last_tokens_[r0 + j];
-            }
+    for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
+        SessionState& sx = *slots_[(size_t) last_seg_slot_[sg]];
+        const int k = n_keep != nullptr ? n_keep[sg] : last_seg_len_[sg];
+        for (int j = 0; j < k; ++j) {
+            sx.ple_prev[0] = sx.ple_prev[1];
+            sx.ple_prev[1] = last_tokens_[r0 + j];
         }
-    commit_next_keep_.assign(n_keep != nullptr ? n_keep : nullptr, n_keep != nullptr ? n_keep + last_nseg_ : nullptr);
+    }
     return true;
 }
 
@@ -285,7 +273,7 @@ bool Verifier::commit_slots_end(std::string& err) {
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     ms_commit += ms_since(commit_t0_);
-    return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
+    return true;
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {

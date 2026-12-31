@@ -58,8 +58,8 @@ public:
     /// not even one expert fits.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
     bool pin_cache_complement(
-        const ExpertCache& cache, std::string& err, bool pin = true,
-        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
+        const CardExperts& held, std::string& err, bool pin = true,
+        int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
     /// pin_cache_complement in two steps, for a start's one pass: the copy is allocated and laid out and its reads are
@@ -67,8 +67,8 @@ public:
     /// it once they have landed, before the pass copies from it, and finish_complement() reports it (`unbuffered`: the
     /// pass read around the file cache).
     bool plan_cache_complement(
-        LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
-        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
+        LoadPlan& reads, const CardExperts& held, std::string& err, bool pin = true,
+        int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
     bool finish_complement(bool unbuffered, std::string& err);
@@ -235,7 +235,6 @@ private:
         uint64_t read_bytes = 0;
         bool lend = false;
         int64_t n_slots = 0, lend_from_slot = -1;
-        size_t additional_gpu = 0;
         bool pin_after_reads = false;   ///< pinned or locked once the reads have landed
         bool register_arena = false;    ///< by a registration with the driver (else a working-set lock)
         std::vector<uint64_t> bounds;   ///< where a refused registration may be cut

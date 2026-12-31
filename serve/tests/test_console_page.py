@@ -145,7 +145,7 @@ class MissingFieldsHide(unittest.TestCase):
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],
                 "drafts_offered": 40, "drafts_accepted": 30, "draft_len": 2.0,
-                "hit": {"vram": 0.9, "peer": None, "cpu": 0.1, "lookups_s": 1, "peer_s": 0, "ram_s": 1}}
+                "hit": {"vram": 0.9, "pcie": None, "cpu": 0.1, "lookups_s": 1, "pcie_s": 0, "ram_s": 1}}
         out = self.draw(slot, {**self.gpu, "sm_clock": 2680, "throttle": "", "expert_slots": 9})
         for shown in ("Expert lookups", "Elapsed", "Read time", "Drafting", 'class="pos"'):
             self.assertIn(shown, out["slot"])

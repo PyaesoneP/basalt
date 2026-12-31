@@ -23,12 +23,15 @@ basalt_test(batch_window_test cpu
             SOURCES tests/model/batch_window_test.cpp
             LIBS warnings
             INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+# NVFP4 experts with their activations as two FP4 terms against double-precision math
+basalt_test(fp4_two_terms_test gpu
+            SOURCES tests/prefill/fp4_two_terms_test.cpp
+            LIBS prefill_fp4 ggml_quants ${_gpu_runtime_target}
+            ARGS --no-bench
+            SKIP77
+            TIMEOUT 300)
 # the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
 basalt_test(adapter_builtin_test gpu SOURCES tests/model/adapter_builtin_test.cpp LIBS models)
-# the split of a layer's RAM experts between the cards (no GPU)
-add_executable(peer_take_test tests/prefill/peer_take_test.cpp)
-target_include_directories(peer_take_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-basalt_cpu_test(NAME peer_take_test COMMAND peer_take_test)
 # the two-pass QSA scorer's bound and cut-off rule (no GPU)
 add_executable(qsa_two_pass_test tests/models/qwen4exp/kernels/qsa_two_pass_test.cpp)
 target_include_directories(qsa_two_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -37,6 +40,7 @@ basalt_cpu_test(NAME qsa_two_pass_test COMMAND qsa_two_pass_test)
 # a check of the tree's text, in bash and python3: Linux's run covers it for every platform
 add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
 set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
+include(tests/next/tests.cmake)
 # the logit_bias protocol key: what parses and what is refused (host only)
 add_executable(logit_bias_test tests/core/logit_bias_test.cpp)
 target_include_directories(logit_bias_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -67,6 +71,7 @@ basalt_test(host_registration_test gpu SOURCES tests/core/host_registration_test
 # only: CUDA is linked but never initialized) and its transfer-failure paths, and a snapshot round trip on a device
 add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp)
 target_include_directories(conversation_cache_test PRIVATE include)
+target_link_libraries(conversation_cache_test PRIVATE platform)
 basalt_cpu_test(NAME conversation_cache_test COMMAND conversation_cache_test)
 # the RAM copy's pack bound beside the adaptive swaps' free places (header-only sizing, no GPU, no file)
 add_executable(resident_pack_room_test tests/core/resident_pack_room_test.cpp)
@@ -80,7 +85,7 @@ basalt_test(conversation_memory_test cpu
             INCLUDES include)
 basalt_test(checkpoint_transfer_test gpu SOURCES tests/core/checkpoint_transfer_test.cpp LIBS core SKIP77 TIMEOUT 120)
 basalt_test(region_copy_test gpu SOURCES tests/core/region_copy_test.cpp LIBS core SKIP77 TIMEOUT 120)
-basalt_test(kv_arena_test gpu SOURCES tests/core/kv_arena_test.cpp LIBS core SKIP77 TIMEOUT 60)
+basalt_test(kv_arena_test gpu SOURCES tests/core/kv_arena_test.cpp LIBS core kernels SKIP77 TIMEOUT 60)
 
 string(REPLACE "." "\\." _version_regex "${PROJECT_VERSION}")
 basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
@@ -349,10 +354,6 @@ basalt_test(engine_session_test cpu
 
 # the engine log helper: the line each level renders (CPU only)
 basalt_test(log_test cpu SOURCES tests/core/log_test.cpp LIBS warnings INCLUDES include TIMEOUT 60)
-# the expert tiers' admission and placement rules on synthetic id streams (no GPU)
-add_executable(tier_policy_test tests/core/tier_policy_test.cpp)
-target_include_directories(tier_policy_test PRIVATE include)
-basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
 # the prompt stager's unbuffered descriptor cache: identity, demotion and safe retirement (CPU only)
 basalt_test(prefill_stager_direct_test cpu
             SOURCES tests/prefill/stager_direct_test.cpp
@@ -374,17 +375,6 @@ basalt_test(quality_suite_test cpu
             SOURCES tests/program/quality_suite_test.cpp src/program/quality_suite.cpp
             LIBS platform warnings
             INCLUDES src/program include
-            TIMEOUT 60)
-basalt_test(multi_gpu_test cpu
-            SOURCES tests/model/multi_gpu_test.cpp src/model/multi_gpu.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp
-            LIBS warnings
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include
-            TIMEOUT 60)
-
-basalt_test(stage_tuner_test cpu
-            SOURCES tests/model/stage_tuner_test.cpp src/model/stage_tuner.cpp
-            LIBS warnings
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include
             TIMEOUT 60)
 basalt_test(chunk_plan_test cpu
             SOURCES tests/prefill/chunk_plan_test.cpp
@@ -503,12 +493,6 @@ basalt_test(prefill_cpu_share_test gpu
             LIBS mmq kernels_cpu ${_gpu_runtime_target}
             SKIP77
             TIMEOUT 600)
-# a second card's share of a chunk's experts against the main card's MMQ and a double-precision reference (two GPUs)
-basalt_test(peer_share_parity gpu
-            SOURCES tests/prefill/peer_share_parity.cu
-            LIBS peer_share core ggml_quants ${_gpu_runtime_target}
-            SKIP77
-            TIMEOUT 600)
 
 # NVFP4 experts through MMQ (tile loader, per-16-scale dot, scale tail in SwiGLU) against CPU references, with a
 # microbench line
@@ -570,9 +554,9 @@ endforeach()
 basalt_gpu_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
 # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
 basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
-# the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
+# the Q8_K activation quantizer bit for bit against ggml's reference
 basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
-# MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
+# MXFP4 down experts at the deepseek41 geometry: dequantizer, the CPU dot and one native expert
 basalt_cpu_test(NAME native_expert_parity_mxfp4 COMMAND native_expert_parity --mxfp4)
 # the BF16 token embedding gathered and dequantized bit for bit
 basalt_gpu_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
@@ -580,7 +564,7 @@ basalt_gpu_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity
 basalt_gpu_test(NAME native_expert_parity_q6k_embd COMMAND native_expert_parity --q6k-embd)
 # the Q8_0 token embedding with its hot rows in VRAM, bit for bit against the mapped-only gather and ggml's reference
 basalt_gpu_test(NAME native_expert_parity_q8_embd_hot COMMAND native_expert_parity --q8-embd-hot)
-# NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
+# NVFP4 on the CPU tier: the dot vs plain C, the expert with its tail scales vs a double reference
 basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
 set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
 
@@ -601,16 +585,15 @@ basalt_test(pool_affinity_test cpu
 add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
 target_link_libraries(dequant_bf16_test PRIVATE kernels artifact ${_gpu_runtime_target})
 
-# the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
+# the CPU expert kernels on each AVX2-family build side by side (timing; the parity checks are native_expert_parity)
 add_executable(avx_bench tests/kernels/cpu/avx_bench.cpp)
 target_link_libraries(avx_bench PRIVATE kernels_cpu)
 
-# needs the AVX-512 VNNI and VBMI instruction sets, which not every host has
-
+# the NVFP4 CPU rows of every build against the ggml dot, bit for bit
 basalt_test(nvfp4_cpu_rows_test cpu SOURCES tests/kernels/cpu/nvfp4_cpu_rows_test.cpp LIBS kernels_cpu)
 set_tests_properties(nvfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
-# the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
+# the MXFP8 CPU dot, bit for bit against the scalar row
 basalt_test(mxfp8_cpu_rows_test cpu SOURCES tests/kernels/cpu/mxfp8_cpu_rows_test.cpp LIBS kernels_cpu)
 set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 basalt_test(native_mx4a8_test cpu SOURCES tests/kernels/cpu/native_mx4a8_test.cpp LIBS kernels_cpu)
@@ -624,9 +607,6 @@ basalt_test(pool_stress cpu SOURCES tests/kernels/cpu/pool_stress.cpp LIBS kerne
 basalt_test(pool_native_test cpu SOURCES tests/kernels/cpu/pool_native_test.cpp LIBS kernels_cpu platform)
 # the AVX2 i-quant rows: the madd build against the AVX-VNNI build (bitwise) and a double reference
 basalt_test(iq_avx2_test cpu SOURCES tests/kernels/cpu/iq_avx2_test.cpp LIBS kernels_cpu platform)
-# the AVX-512 i-quant rows: frozen output hashes, token-count independence and a double reference
-basalt_test(iq_avx512_test cpu SOURCES tests/kernels/cpu/iq_avx512_test.cpp LIBS kernels_cpu platform)
-set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
 
 # DirectFile's io_uring backend
 add_executable(direct_file_async_test tests/platform/direct_file_async.cpp)

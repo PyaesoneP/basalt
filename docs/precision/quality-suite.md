@@ -2,7 +2,7 @@
 
 The quality suite is how Basalt measures the quality of a model's weights, kernels and options: mean KLD, top-1 agreement and
 the PPL ratio against a stored BF16 reference, on chat conversations, through the same decode path that serves requests. Its scripts
-are in `tools/quality_suite/`. The KLD numbers on some model pages come from [wikitext KLD](quality.md#wikitext-kld).
+are in `tools/quality_suite/`. The quick check is [wikitext KLD](quality.md#wikitext-kld).
 
 ## What it is
 
@@ -104,7 +104,7 @@ before it can have a reference.
 Run the quality suite directly through `basalt-bench`:
 
 ```sh
-basalt-bench --model PACK.basalt --quality ref.safetensors [--smoke] [--quality-top 256] [--quality-role assistant] [--quality-max-context 5120] [--quality-boot 2000]
+bin/basalt-bench --engine bin/basalt-next --model PACK.basalt --quality ref.safetensors [--smoke] [--quality-top 256] [--quality-role assistant] [--quality-max-context 5120] [--quality-boot 2000]
 ```
 
 Alone, `--quality` runs only the quality suite; with `-p` or `-t` it runs after them. `--quality-max-context` (default 5,120) sets
@@ -117,13 +117,12 @@ on `--serve` teacher-forces the whole stream (ids 0 to N are the prompt and ever
 same protocol and save per-conversation row files:
 
 ```sh
-python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safetensors --out DIR [--smoke]
+python3 tools/quality_suite/basalt_score.py --engine bin/basalt-next --pack PACK.basalt --ref ref.safetensors --out DIR [--smoke]
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
-Which models: any model whose session returns head logits (`copy_logits`), which every model in the tree does. The request goes
-through the shared serving loop and the same teacher-forced path as the wikitext gate (`ppl=K`), so the model plugs in nothing of
-its own. The stream is forced token by token, with no drafting. A stream with a token outside the vocabulary, a scored position
+It works for every model: the request goes through the serving loop as any other. The stream is forced token by token, with no
+drafting. A stream with a token outside the vocabulary, a scored position
 outside the stream, a `score_top` above 256 or an image in the request is refused with an `ERR` line.
 
 ## Score a GGUF

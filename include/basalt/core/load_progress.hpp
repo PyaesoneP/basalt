@@ -3,7 +3,7 @@
 //
 //   basalt load: planning                      the start is deciding where everything goes (nothing placed yet)
 //   basalt load: total <bytes>                 the bytes the whole start places, once, before any is placed
-//   basalt load: weights <done> <total>        every byte placed so far, wherever it went (a card, a second card, RAM)
+//   basalt load: weights <done> <total>        every byte placed so far, wherever it went (the card, RAM)
 //   basalt load: stages <target>...            where the pass will place, in order: each card (`cuda<N>`, the main
 //                                              card first, one card after the other), then `ram`; once, before the
 //                                              first `into`
@@ -132,6 +132,11 @@ public:
     }
     /// The start begins planning: the first line, before the total.
     static void planning() { basalt::log::info("basalt load", "planning"); }
+    /// The start's one pass is over: what is read later is not a part of its total.
+    static void pass_over() {
+        std::lock_guard<std::mutex> lk(weights_mu());
+        weights().announced = false;
+    }
     /// The load is over: the final line, done == total.
     static void complete() {
         std::lock_guard<std::mutex> lk(weights_mu());

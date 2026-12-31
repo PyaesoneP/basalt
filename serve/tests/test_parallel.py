@@ -14,11 +14,17 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
+from serve.engine.batched import BatchedRequest
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
 from serve.prompt import REPLY_KEY
 from serve.service import Service
 from serve.util.text import ByteTokenizer
+
+
+def batched(engine, *request):
+    return BatchedRequest(engine, *request).run()
+
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -192,7 +198,7 @@ while True:
         lp_top[None] = lp
         if bslot is not None:
             lp_top[bslot] = lp
-        if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as a layer-split engine
+        if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as an overlapping engine
             print("ERR sampling logprobs: pipelined batch groups are not supported", flush=True)
             continue
         if bslot is not None and bwait > 0 and active:   # no KV room beside the running slots: nothing ran
@@ -381,7 +387,7 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.chat("hello")["choices"][0]["message"]["content"], "ok, done.")
         freed = Path(str(self.log) + ".free")
         deadline = time.time() + 10
-        while not freed.exists() and time.time() < deadline:
+        while not (freed.exists() and freed.read_text()) and time.time() < deadline:
             time.sleep(0.02)
         self.assertEqual(freed.read_text().split(), ["PFREE"])
         self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["GEN"])
@@ -1333,7 +1339,7 @@ class RestartRaces(unittest.TestCase):
 
         e.pick_slot = fake_pick
         cancel = threading.Event()
-        list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {}, cancel, None, None, None))
+        list(batched(e, [1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {}, cancel, None, None, None))
         # must NOT have sent BGEN 0 (which belongs to another request on gen 2) and must NOT have cleared slot_busy[0]
         bgen_cmds = [s for s in sent if s.startswith("BGEN ")]
         self.assertEqual(len(bgen_cmds), 1, sent)
@@ -1407,7 +1413,7 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=finish_slots)
         t.start()
         cancel = threading.Event()
-        list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
+        list(batched(e, list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
         t.join(5)
         self.assertEqual(meet_calls[0], 2)
         bgen = [s for s in sent if s.startswith("BGEN ")]
@@ -1512,6 +1518,90 @@ class RestartRaces(unittest.TestCase):
         from serve.engine.protocol import sampling_keys
         self.assertIn(" reply=37", sampling_keys({REPLY_KEY: 37}))
         self.assertNotIn("reply=", sampling_keys({}))
+
+
+class LeavingAndWaiting(unittest.TestCase):
+    """A request that is closed while the engine owes it an answer, and one that waits for a slot."""
+
+    def engine(self, busy):
+        import queue
+        from serve.engine.process import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl, e.slot_cv, e.admission = threading.Lock(), threading.Condition(), AdmissionQueue()
+        e.lines, e.slot_q = queue.Queue(), [queue.Queue()]
+        e.batch, e.max_context, e.info, e.gen = 1, 4096, {"slot0_solo": 1}, 1
+        e.slot_busy, e.slot_held, e.slot_epoch, e.slot_used = [busy], [0], [0], [0.0]
+        e.slot_order, e.slot_owner, e.slot_thread, e.slot_live = [0], {}, [None], [None]
+        e.slot_ends = e.waiting = e.ctl_epoch = 0
+        e.wait_lens, e._yielded, e.sent = [], None, []
+        e._send, e.alive, e.eos_ids = e.sent.append, lambda: True, lambda: set()
+        e._meet = lambda handle, born: [0]
+        return e
+
+    def request(self, e):
+        return batched(e, list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, threading.Event(), None, None, None)
+
+    def close_while_admitted(self, *answer):
+        """Closes a request whose prompt is being read; `answer`: what the engine then says."""
+        e = self.engine(busy=False)
+        e._send = lambda line: (e.sent.append(line), e.slot_q[0].put("BDONE 0 1 cancel 1.0") if line == "BSTOP 0" else None)
+        e.lines.put("PP 10 60 1 1")
+        r = self.request(e)
+        self.assertIsNone(next(r))          # its chunk's heartbeat, inside the admission
+        self.assertTrue(e.sent[-1].startswith("BGEN 0 "), e.sent)
+        for line in answer:
+            e.lines.put(line)
+        closing = threading.Thread(target=r.close, daemon=True)
+        closing.start()
+        closing.join(5)
+        self.assertFalse(closing.is_alive(), "the close waits for an answer that has come")
+        self.assertTrue(e.lines.empty(), "an answer is left for the next request")
+        self.assertFalse(e.ctl.locked())
+        return e
+
+    def test_a_closed_admission_stops_the_read(self):
+        e = self.close_while_admitted("DONE 0 60 5.0 0.0 cancel 0 0 0", "BADM 0 0")
+        self.assertEqual(e.sent[1:], ["STOP"])
+        self.assertEqual(e.slot_busy, [False])
+
+    def test_a_closed_admission_without_room_is_over(self):
+        e = self.close_while_admitted("BWAIT 0")
+        self.assertEqual(e.slot_busy, [False])
+
+    def test_a_closed_admission_that_goes_on_is_stopped_in_its_slot(self):
+        e = self.close_while_admitted("DONE 0 60 5.0 0.0 length 0 0 0", "BADM 0 2")
+        self.assertEqual(e.sent[1:], ["STOP", "BSTOP 0"])
+        self.assertEqual(e.slot_busy, [False])
+
+    def test_a_closed_admission_takes_its_answer_however_late(self):
+        import itertools
+        e = self.engine(busy=False)
+        e.lines.put("PP 10 60 1 1")
+        r = self.request(e)
+        next(r)
+        said = threading.Timer(0.3, e.lines.put, ["BADM 0 0"])
+        said.start()
+        with mock.patch("serve.engine.process.time.monotonic", side_effect=itertools.count(0, 400).__next__):
+            r.close()
+        said.join()
+        self.assertEqual(e.sent[1:], ["STOP"])
+        self.assertTrue(e.lines.empty(), "an answer is left for the next request")
+
+    def test_a_request_waiting_for_a_slot_sends_heartbeats(self):
+        import itertools
+        e = self.engine(busy=True)
+        got = []
+        r = self.request(e)
+        with mock.patch("serve.engine.batched.time.monotonic", side_effect=itertools.count(0, 11).__next__):
+            waiting = threading.Thread(target=lambda: got.append(next(r)), daemon=True)
+            waiting.start()
+            waiting.join(5)
+        self.assertEqual(got, [None])
+        self.assertTrue(e.slot_cv.acquire(timeout=1), "a heartbeat holds the slots' lock")
+        e.slot_cv.release()
+        r.close()
+        self.assertEqual(len(e.admission), 0)
 
 
 class ConcurrencyLifecycleResources(unittest.TestCase):
@@ -1721,7 +1811,8 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
 
     def test_bgen_does_not_overflow_when_slot_room_exhausted(self):
         import queue
-        from serve.engine.process import AdmissionQueue, SLOT_MARGIN
+        from serve.engine.batched import SLOT_MARGIN
+        from serve.engine.process import AdmissionQueue
 
         e = ProcessEngine("missing-executable", [], lazy=True)
         e.ctl = threading.Lock()
@@ -1759,7 +1850,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         # Prompt leaves 0 tokens of room in the slot: must raise ValueError, NOT send BGEN <slot> 1.
         prompt_len = e.max_context - SLOT_MARGIN
         with self.assertRaisesRegex(ValueError, "leaves no room"):
-            list(e._generate_batched(list(range(prompt_len)), {"handle": 1, "gen": 1},
+            list(batched(e, list(range(prompt_len)), {"handle": 1, "gen": 1},
                                      prompt_len, 4, {}, threading.Event(), None, None, None))
         self.assertEqual([s for s in sent if s.startswith("BGEN ")], [])
         self.assertFalse(any(e.slot_busy))

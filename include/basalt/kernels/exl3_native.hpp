@@ -86,6 +86,13 @@ void persistent_experts(int t, const size_t (&suh)[3], const size_t (&svh)[3], c
 /// and d16 [n_embd][n_ff].
 void dequant_expert_f16(int t, const size_t (&suh)[3], const size_t (&svh)[3], const size_t (&tr)[3], const void* blob,
                         int n_embd, int n_ff, uint16_t* gu16, uint16_t* d16, void* stream);
+/// Where the parts of a blob's gate, up and down matrices lie in it.
+struct ExpertParts {
+    size_t suh[3] = {}, svh[3] = {}, tr[3] = {};
+};
+inline void dequant_expert(int t, const ExpertParts& at, const void* blob, int n_embd, int n_ff, uint16_t* gu16, uint16_t* d16, void* stream) {
+    dequant_expert_f16(t, at.suh, at.svh, at.tr, blob, n_embd, n_ff, gu16, d16, stream);
+}
 /// Rows [r0, r0 + nr) of W as the engine's row layout (dst[r - r0][i] = W[i][r], F16 or BF16 bits, n_in a row);
 /// r0 and nr multiples of 128.
 void dequant_rows(int t, const void* w, uint16_t* dst, bool bf16, int n_in, int n_out, int r0, int nr, void* stream);

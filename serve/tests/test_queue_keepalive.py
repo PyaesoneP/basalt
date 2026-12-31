@@ -3,7 +3,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from serve import service as service_module
+from serve import turn as turn_module
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
@@ -27,11 +27,11 @@ def run(svc, tok, cancel=None, tools=None):
 
 class QueueKeepAlive(unittest.TestCase):
     def setUp(self):
-        self.beat = service_module.QUEUE_BEAT_S
-        service_module.QUEUE_BEAT_S = 0.02
+        self.beat = turn_module.QUEUE_BEAT_S
+        turn_module.QUEUE_BEAT_S = 0.02
 
     def tearDown(self):
-        service_module.QUEUE_BEAT_S = self.beat
+        turn_module.QUEUE_BEAT_S = self.beat
 
     def test_a_waiting_request_pings_then_runs(self):
         svc, tok = service("</think>\n\nok")
@@ -69,13 +69,13 @@ class QueueKeepAlive(unittest.TestCase):
 
 class HeldArgumentKeepAlive(unittest.TestCase):
     def test_a_held_back_argument_pings(self):
-        beat = service_module.KEEPALIVE_S
-        service_module.KEEPALIVE_S = 0.03
+        beat = turn_module.KEEPALIVE_S
+        turn_module.KEEPALIVE_S = 0.03
         try:
             svc, tok = service(CALL, delay_s=0.01)
             kinds = [k for k, _ in run(svc, tok, tools=TOOLS)]
         finally:
-            service_module.KEEPALIVE_S = beat
+            turn_module.KEEPALIVE_S = beat
         self.assertIn("ping", kinds)
         self.assertEqual(kinds[-1], "done")
 

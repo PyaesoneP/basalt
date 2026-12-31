@@ -4,14 +4,13 @@
 
 namespace basalt::program::serve {
 
-// the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
-// count, so that share is said beside it
+// the VRAM share of the experts looked up while decoding; experts the GPU read over PCIe are in neither count,
+// so that share is said beside it
 void Request::report_expert_counts(const DoneCounts& dc) const {
     if (dc.lookups <= 0) return;
     char off[160] = "";
     if (dc.offloaded > 0)
-        std::snprintf(off, sizeof off, "; %lld more read by the GPU over PCIe or from another GPU (%.1f%% of "
-                      "all %lld routed)", (long long) dc.offloaded,
+        std::snprintf(off, sizeof off, "; %lld more read by the GPU over PCIe (%.1f%% of all %lld routed)", (long long) dc.offloaded,
                       100.0 * (double) dc.offloaded / (double) (dc.lookups + dc.offloaded),
                       (long long) (dc.lookups + dc.offloaded));
     basalt::log::info("basalt serve", "decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s",
@@ -63,8 +62,7 @@ Flow Request::complete() {
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
     //      [prompt tokens read]   (fewer than <prompt> - <reused> when a cancel stopped the read)
-    //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
-    //                    not in [lookups])
+    //      [offloaded]   (the decode's routed experts the GPU read over PCIe; not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
     ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
     if (!kv_stop.empty()) {
