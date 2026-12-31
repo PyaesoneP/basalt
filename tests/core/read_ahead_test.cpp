@@ -11,6 +11,8 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -178,7 +180,8 @@ int main(int argc, char** argv) {
         batch(src, 2, {1, 3});
         // random interleavings: predictions for the next two layers, then the layer's batch, as the decode runs them
         std::mt19937 rng(12345);
-        int lends = 0;
+        int lends = 0, cards = 0;
+        const bool lendable = src.lend_bytes() > 0 && cudaGetDeviceCount(&cards) == cudaSuccess && cards > 0;   // it is page-locked
         for (int round = 0; round < 1200; ++round) {
             const int64_t l = round % kLayers;   // layers in decode order, window after window
             for (int64_t t = l; t < l + 2 && t < kLayers; ++t) {
@@ -196,7 +199,7 @@ int main(int argc, char** argv) {
             batch(src, l, ids);
             // a long prompt borrows the segment while predictions are queued: no read lands in it while it is lent,
             // and no batch afterwards returns a blob from it that is not the file's (the batches check every blob)
-            if (round % 150 == 149 && src.lend_bytes() > 0) {
+            if (round % 150 == 149 && lendable) {
                 const int32_t q[4] = {0, 1, 2, 3};
                 src.read_ahead((l + 1) % kLayers, q, 4);
                 const uint64_t part = lends % 2 == 0 ? kLend : kLend / 2;   // a prompt narrower than the segment
@@ -212,8 +215,8 @@ int main(int argc, char** argv) {
                 ++lends;
             }
         }
-        if (src.lend_bytes() > 0) require(lends == 8, "the segment was lent " + std::to_string(lends) + " times");
-        else std::cout << "read_ahead_test: no lendable segment (no page-locked RAM here); lending not checked\n";
+        if (lendable) require(lends == 8, "the segment was lent " + std::to_string(lends) + " times");
+        else std::cout << "read_ahead_test: no lendable segment (or no card to page-lock it); lending not checked\n";
         src.close();
         std::cout << "read_ahead_test: PASS\n";
         return 0;
