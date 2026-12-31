@@ -87,7 +87,7 @@ public:
     }
 
 protected:
-    // ---- the hooks a model writes (docs/architecture/batching.md, "Adding batching to a model")
+    // ---- the hooks a model writes
 
     /// The error messages' prefix: the model's name.
     virtual const char* batch_name() const = 0;

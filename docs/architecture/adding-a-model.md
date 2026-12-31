@@ -1,76 +1,54 @@
 # Adding a model
 
-A model lives in `src/models/<arch>/` and `include/basalt/models/<arch>/`. Shared code never names it
-(`tools/check_model_layering.sh` checks this).
+A model of this project is mixture-of-experts and has kernels of its own. Its engine code goes in `src/models/<model>/next/`, its
+kernels in `src/models/<model>/` and `include/basalt/models/<model>/`. Shared code never names it
+(`tools/check_model_layering.sh`). Mistral 5 Nano (`src/models/mistral5/next/`) is the smaller example to read.
 
-## What a model writes
+## The engine side
 
-- An adapter (`include/basalt/model/adapter.hpp`): validate the file, describe it, make its `LoadedModel`, name its tokens,
-  pre-tokenizer and tool-call form. It is `basalt::models::<arch>::make_adapter()`, in the library `model_<arch>`.
-- A `ModelSession` with `decode_window`, `prefill_chunk` and the state calls it supports.
-  A model whose conversations resume from checkpoints lists its running state in `running_state` (device regions, in a fixed
-  order, and a host head) and takes the head back in `running_restored`; the shared engine copies it through page-locked blocks
-  (`core/checkpoint_transfer.hpp`) and never reads the model's memory itself.
-  A model whose caches hold state that only moves forward - a recurrent state, a conv history - has to restart that state when a read
-  starts at `pos == 0`: the engine keeps one session per slot across conversations, and a model that keeps no checkpoints gets no other
-  signal that a conversation begins (there is no reset hook on `ModelSession`; a model with its own serving restores conversations
-  through its `Request` overrides, such as `restore_image`, in `src/program/serve/request_restore.cpp`'s order). Skipping it does not corrupt one conversation, only every later one in that slot, so it is a
-  perplexity number and not a crash.
-  Not every forward-only buffer needs it, only the ones a read takes before it writes, so ask that of each in turn: a cache written at
-  every position a window reaches cannot serve a stale row, and neither can a handoff keyed by absolute position that every window
-  rewrites.
-- A dialect, one file in `serve/models/`: a `Dialect` subclass (`serve/models/__init__.py`) with the prompt renderer, the
-  streaming output parser, the literal tags kept as text inside messages, the stop texts and the reasoning close. `dialect_for`
-  maps the architecture ids to it.
+| Folder | Files | What they do |
+| --- | --- | --- |
+| `data/` | `spec`, `settings`, `weights`, `buffers`, `plan` | the pack's description, the checked options, where every tensor and buffer is |
+| `calc/` | `spec` | metadata to description |
+| | `settings` | the model's own options, and options to settings or a refusal |
+| | `weights`, `memory` | the layout of tensors and buffers, and the reads that fill them |
+| | `window` or `forward`, `read` | the programs of a decode window, a commit, and a layer of a prompt |
+| `act/` | `model`, `experts`, `reader`, `session` | the start, the experts' tiers, a prompt's read, and the `Engine` the shared code calls |
+| | `entry` | the model's traits and `open()` |
 
-Registering it is one word: the id in `BASALT_BUILTIN_MODELS` (`cmake/models.cmake`), which adds it to `-DBASALT_MODELS`
-([building](../building.md#building-only-some-models)) and to the registration in `src/models/builtin.cpp`. The model's build is
-`src/models/<arch>/<arch>.cmake` (its libraries, kernels, per-file flags and tools) and its tests are
-`tests/models/<arch>/tests.cmake` (`basalt_test`, `cmake/testing.cmake`); `CMakeLists.txt` includes both only when the model is
-built, so a build without it compiles none of it. Shared code is in `src/<area>/<area>.cmake`.
+`entry.cpp` returns a `ModelEntry` (`src/next/act/engine.hpp`): how to open the model, and its `ModelTraits`
+(`src/next/data/traits.hpp`), which hold what the shared code needs to know about its text: end tokens, the token that opens a turn, the form of a
+tool call and of thinking, the pre-tokenizer, the most slots, its own options, and what the quality gate starts it with.
 
-The router then needs one config entry. Nothing in the server names a model.
+Reuse what is there before writing anything: the VRAM and RAM tiers, the caches that follow the conversation, the split between
+CPU and card, the readers, checkpoints, slots, sampling and grammar are shared, and take a model's numbers as arguments.
 
-## Fixtures, flags and loading
+A running state that only moves forward (a recurrence, a convolution's history) has to be part of `save_state`, `load_state` and
+the start of a conversation at position 0. A forgotten one breaks only the second conversation, which a single test prompt
+does not show.
 
-- Benchmark token ids go in `data/bench/<arch>`. Quality is measured against a BF16 reference with the [quality suite](../precision/quality-suite.md) (`basalt-bench --quality REF.safetensors`; `--kld --kld-base FILE` runs the wikitext KLD gate).
-- Flags: `parse_flag` and `finish_flags`. A flag a model lacks is the normal unknown-argument error. Token id flags default to the pack's tokens.
-- The start (`ModelAdapter::start`) runs in three steps. The model's `plan` decides and allocates everything, in the order its
-  sizing depends on (weights, then what is sized from the memory left: caches, tiers), and queues every
-  range of the file it reads in one `LoadPlan` (`basalt/core/loader.hpp`), with copies of bytes the plan itself places (a second
-  home) as memory sources; nothing is placed yet. The start announces the plan's bytes as the one total, places
-  them in one unbuffered pass on a thread pool (the ranges bound for the card first, streamed
-  through small pinned staging; then the ranges bound for RAM; the one bar names the stage and its own part: `loading model
-  weights: cuda0 3.1/12.5`, ..., `ram`; each destination's share is summed from the plan and the result line splits the
-  total by it: `loaded 76.8GiB 30.1s  cuda0=12.5GiB ram=64.3GiB`), then calls the model's `attach`: what needs the bytes landed (packed forms,
-  checks) and the sessions, when nothing was sized after them. A model makes its sessions in
-  `plan` instead when a cache or tier sizes itself from the memory they leave. `core/ram_load` allocates and pins the RAM tier:
-  `plan` allocates it, the pass gives it its pages as it reads into it, and it is pinned once its reads have landed (in
-  `attach`, or as a step of the plan, `LoadPlan::after_reads`, when the pass copies from it), so a start holds no RAM before
-  its bytes arrive; a tier sized before that pin leaves the VRAM the pin maps on its card free (`pin_mapping_bytes`).
-- Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
-- `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
-  the batch check, see [batched decoding](batching.md#adding-batching-to-a-model).
-- A model with its own fast path derives from `serve::Runtime` and `serve::Request`: `src/models/mistral5/serve/` is
-  the small example (one session, no batch slots), `src/models/qwen4exp/serve/` the full one. The model's own
-  `shared_names.hpp` brings in the shared loop's names.
-- A Qwen chat model takes the shared pre-tokenizer, tool form and token names (`basalt/program/qwen_forms.hpp`) and the
-  shared Qwen dialect (`serve/models/qwen.py`).
-- Kernels: shared kernels stay in `src/kernels/`. Every new kernel gets a parity test and a microbench line.
+## The server side
 
-## A new width of the Qwen4 family
+One file in `serve/models/`: a `Dialect` (`serve/models/__init__.py`) with the prompt's rendering, the parser of the streamed reply,
+the stop texts and what closes the thinking. `dialect_for` maps the architecture id to it.
 
-qwen4exp runs every pack of the family from one build: Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose packs name
-themselves `qwen4exp` and `qwen4moe` (the adapter accepts both ids and reads the metadata under the pack's own prefix).
-The widths are rows of `include/basalt/models/qwen4exp/shape.hpp`; the load picks the row the pack's metadata makes
-(`select_shape`, `meta.hpp`) and refuses any other. A new width is:
+## The build
 
-- a row in `kShapes`;
-- a copy in each kernel built per shape: its code is in a `<name>_body.inc` included once per shape namespace, and its
-  entry points switch on `shape_index()` (each `static_assert`s on `kShapeCount`, so a missing copy does not build);
-- nothing in host code, which reads `active_shape()` or the pack's `ModelGeometry`. `geometry.hpp`'s `H`, `FF`, `K` and
-  `NE` are the layout of Flash-Next's Q2 expert blob only: code that runs for every pack must not read them.
+Add the id to `BASALT_BUILTIN_MODELS` in `cmake/models.cmake`. The model's libraries are in `src/models/<model>/<model>.cmake` and its
+tests in `tests/models/<model>/tests.cmake`. Both are included only when the model is built. `basalt-next` takes every built model
+that has a `next/act/entry.cpp`.
 
-What a pack stores picks its precision path, never its shape: a BF16 projection, head or vector table runs the BF16
-path, FP8 block-128 experts the FP8 kernels, an FP8 n-gram table the FP8 rows. Prove a new width with the parity tests
-for its shape and `tools/greedy_identity.py` against the previous build on a pack of every width.
+## Before it is done
+
+- The converter writes its pack (`tools/convert/`, [model file](../model-file.md)).
+- Each kernel has a parity test and a line in a microbenchmark.
+- Each calculation has a CPU test.
+- The [quality suite](../precision/quality-suite.md) has scored it against a reference, and its page in `docs/models/` says how.
+- `basalt-bench` runs on it. Its prompts may need token ids of their own in `data/bench/<model>`.
+
+## Another width of the Qwen4 family
+
+Flash-Next and Qwen4 A3B are one model, `qwen4exp`, at two widths. The engine reads the widths from the pack. A kernel compiled for a
+fixed width has one copy for each: a `<name>_body.inc` included once per shape of
+`include/basalt/models/qwen4exp/shape.hpp`. A new width is a row there and a copy in each such kernel, and a `static_assert` fails where one is
+missing. The formats a pack stores choose its kernels, not its width.

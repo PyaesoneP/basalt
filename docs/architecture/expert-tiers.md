@@ -1,82 +1,86 @@
 # Expert tiers
 
-Where a routed expert's bytes are when a layer needs them, for engine contributors. Settings: [configuration](../configuration/index.md#expert-cache-and-memory).
+Where the bytes of a routed expert are when a layer needs them. Settings: [configuration](../configuration/index.md#experts-and-memory).
 
-| Tier | Holds | Code |
+| Tier | Holds | Filled by |
 | --- | --- | --- |
-| VRAM | the expert cache: the most routed experts, moved by the adaptive tier or kept as placed | `core/expert_cache.hpp` |
-| RAM copy | the experts the GPU does not hold, hottest first, within `--resident-budget-gib` | `core/resident_copy.hpp` |
-| Application cache | experts read from the SSD (`--direct-cache-gib`), least recently used out | `core/expert_slots.hpp` |
-| File | the pack's experts section, or an EXL3 checkpoint's shards | `core/expert_file_map.hpp` |
+| VRAM | slots for experts, in all the memory the weights and caches leave | the ranking at the start, then what windows route |
+| RAM copy (`--resident-budget-gib`) | the experts ranked next, in page-locked RAM | the ranking, then a re-rank between requests |
+| Application cache (`--direct-cache-gib`) | experts read from the SSD, the least recently used out first | every read that misses |
+| Page cache | the operating system's, over the pack | the system, where the application cache is off |
+| SSD | every expert | |
 
-The CPU pool asks an `ExpertSource` (`core/expert_source.hpp`) for each blob it computes. `ArenaExpertSource` reads the whole
-experts section into pinned RAM once; it serves a machine whose RAM holds every expert. `FileExpertSource` serves every other
-start: the RAM copy and the files behind it.
+A model need not use them all:
 
-## `FileExpertSource`
+| | Flash-Next | Qwen4 A3B | Mistral 5 Nano |
+| --- | --- | --- | --- |
+| VRAM | yes | yes | yes |
+| RAM copy | yes | yes, nearly every expert | works, slower |
+| Application cache | yes | not needed | works, slower |
+| Page cache | with the application cache off | yes | yes |
+| Changes while decoding | swaps (`--adapt-swaps`) | swaps (`--adapt-swaps`) | without a profile, free slots fill |
+| Re-rank between requests | with the application cache | with the application cache | no |
+| Read-ahead | `--read-ahead gpu` | no | no |
 
-A facade (`core/file_expert_source.hpp`) that owns the components and answers the `ExpertSource` interface from them. Calls go
-one way: the facade calls the components, the components call the platform layer. Callers reach the RAM copy's own operations
-through `ram()`.
+## The ranking
 
-| Component | Job |
+A start places experts from a ranking, the first of these that there is: the file of `--expert-profile-save` when an earlier run
+wrote it, the file of `--expert-profile`, or for the Qwen4 family `data/profiles/<arch>-<layers>x<experts>.prof` beside the
+engine. Without one the slots start empty in every layer alike, and there is no RAM copy.
+
+## VRAM
+
+The tier is what the caches leave of the card. When a conversation grows, the caches take memory from the tier's last slots, and
+the experts in them move to RAM or are dropped. When a shorter conversation follows, the slots come back with experts in them
+(`act/cache_room.hpp`, `act/expert_tiers.hpp`). A long prompt and an image borrow slots in the same way and return them.
+
+**Swaps** (`--adapt-swaps`): windows count what they route. A round exchanges the experts used most among those without a slot
+for the ones used least among those with one (`calc/swaps.hpp`). The copies run beside the windows and the tables change between
+two of them. Rounds go by windows, never by the clock.
+
+## RAM copy
+
+Page-locked, so the card can read it in place. In each layer the CPU pool takes some of the experts and the card copies the
+others over PCIe, as many as make both finish together (`stage_share`).
+
+**Re-rank:** with the application cache on, before each request the copy takes in the experts the last requests routed most and
+the cache holds whole, in place of its coldest ones: 1 GiB at most, and nothing is read from the SSD.
+
+## Application cache
+
+One block of RAM with slots by blob size. Reads go around the operating system's file cache, a layer's side by side, each split
+into parts. A long prompt borrows a segment of the block for its rows.
+
+It wins where an expert is large and read whole. For Mistral 5 Nano the page cache is faster ([measured](../models/mistral5.md#experts)),
+because it keeps the parts of an expert that were read and loses only pages.
+
+## Read-ahead
+
+`--read-ahead gpu`, for Flash-Next with the application cache. In the middle of a window the card waits while the CPU computes a
+layer. In that time it runs the next layers once more on rows of its own, with each feed-forward part reduced to its shared
+expert, up to the router two layers on. The experts that router clearly chooses are read from the SSD into the cache: those that
+score at least 0.1 above a row's last chosen one, 32 at most, and none that the card holds.
+
+A guess that comes true saves the wait. One that does not costs a read and ages out. The replies are the same either way,
+because the layer itself still decides which experts it uses.
+
+## Rounding
+
+The CPU and the card round an expert's product differently in the last bits. So where an expert is computed can change a
+token that was nearly a tie, and replies can differ between two runs whose experts are placed differently. To compare two runs, pin
+the placement: `--adapt-swaps 0`, the same profile, no `--expert-profile-save`, and a fixed `--expert-cache`.
+
+## Code
+
+| Part | File |
 | --- | --- |
-| `ExpertFileMap` | where each expert's bytes lie: the mapped section, or an EXL3 blob's three role ranges in the checkpoint's files; the geometry |
-| `ResidentCopy` | the RAM copy: its plan, pinning, top-up, the places of each expert, and its moves (`resident_moves.cpp`): the adaptive tier's exchanges and spares, the re-rank's takes, the homes a shrinking VRAM cache gives up |
-| `StagePool` | blob-sized slots for experts no cache holds; a slot is reused only `kStageAge` (3) layer changes after its blob was last asked for |
-| `AppCache` | the application cache: one arena cut into a region per blob size, an LRU list per region, every read unbuffered; its lendable segment goes to a long prompt between prompts |
-| `RoleReaders` | the decode batch's reader threads (`kRoleReaders`, 8): a layer's blobs read side by side, demand first, each in `kDirectChunks` (3) chunks |
-| `AheadReaders` | the read-ahead's reader threads, in chunks of `kAheadChunk` (512 KiB) |
+| The tiers in VRAM and RAM, and the tables on the card | `src/next/act/expert_tiers.hpp` |
+| Which slots there are, what a resize and a swap do | `src/next/calc/vram_tier.hpp`, `src/next/calc/swaps.hpp` |
+| Who computes which expert | `src/next/calc/expert_split.hpp` |
+| The CPU's products | `src/next/act/cpu_experts.hpp` |
+| Copies from RAM and the SSD to the card | `src/next/act/blob_copier.hpp`, `src/next/act/expert_stream.hpp` |
+| Where an expert's bytes are, the RAM copy, the application cache, the reader threads | `include/basalt/core/file_expert_source.hpp` and the parts it owns |
+| The plans of those parts | `core/expert_read_plan.hpp`, `core/expert_tier_plans.hpp`, `core/read_ahead.hpp` |
+| The guess at a later layer | `src/models/qwen4exp/next/calc/ahead.hpp` |
 
-The decisions are calculations, pure functions over plain data with CPU tests: `core/expert_read_plan.hpp` (the chunk split, which
-reads can go unbuffered, the read-ahead's cancel rule, the size class, a layer's batch plan), `core/expert_tier_plans.hpp` (what the
-RAM copy holds and where, the budget's split, the re-rank's moves, the homes, the cache's slots) and `core/read_ahead.hpp` (the pick
-rule). The components apply them in the order they are planned.
-
-## Timelines
-
-- The decode thread runs a layer's batch, `blob()` and the lend; the read-ahead worker runs `read_ahead`. They meet only through
-  the `AppCache` mutex and the readers' queues.
-- The reader threads touch only the slots they were given and the chunks-left counters (atomics).
-- The RAM copy is planned, moved and closed on the source's owner thread, between requests or between verify windows; the pool and
-  the read-ahead threads only read its places while no move runs.
-- `ExpertFileMap` is written only by `open()` and `close()`; everything else reads it.
-
-Each header names its own threads and the lock or queue that guards them.
-
-## Between requests: the re-rank
-
-With the application cache on, before each request the RAM copy swaps its coldest experts for the ones the last requests routed
-most and the cache holds whole: at most 1 GiB of copies, no SSD read. A conversation's routing differs from the profile and stays
-steady within it. Experts move only between RAM places, so output is unchanged. `--expert-profile-save` saves what the re-rank
-learned when the adaptive tier is off.
-
-## Read-ahead: `--read-ahead gpu`
-
-While the CPU pool computes a layer's experts, the GPU runs the next two layers again on scratch rows (each FFN as its shared
-expert alone, each QSA layer's attention left out). The second layer's router logits pick the experts to read: each within
-`kReadAheadMargin` (0.1) of a token's 10th logit, at most `kReadAheadMost` (32), none a GPU holds. They are read into the
-application cache below the layer's own reads. A guessed expert the layer then routes is waited for; one it does not route ages
-out. Output is unchanged. The pass needs Flash-Next's widths and every layer on one card; anywhere else the start warns and
-read-ahead is off.
-
-## Mistral 5 Nano
-
-It uses the same `ExpertCache` and `FileExpertSource`, under its own rules (`src/models/mistral5/experts.hpp`):
-
-- **RAM:** the file's pages in the OS page cache by default. The RAM copy and the application cache run when asked for.
-- **VRAM:** filled from the profile, or without one from the experts the windows route. A window's choices are counted
-  when the next begins and their copies land before the one after, so where an expert is computed never depends on a
-  copy's timing.
-- **Lending:** the last 512 slots go to a layer-by-layer prompt read, and to an image's encode, and get their experts
-  back after.
-- **Size:** the slots follow the conversation's length, as the caches that grow with it are backed in steps of 65,536
-  positions.
-
-There is no re-rank or read-ahead.
-
-## Tests
-
-`file_expert_source_test`, `file_expert_homes_test`, `file_expert_repin_test`, `ram_rerank_test`, `read_ahead_test` (EXL3 and
-mapped packs), `read_ahead_pick_test`, `expert_read_plan_test`, `expert_cache_per_layer_test`, `expert_cache_segmented_test`,
-`expert_profile_save_test`.
+Tests: `expert_split_test`, `vram_tier_test`, `expert_read_plan_test`, `file_expert_source_test`, `ram_rerank_test`, `read_ahead_test`.
