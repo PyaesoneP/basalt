@@ -1,26 +1,33 @@
 # Models
 
-A model is one `.basalt` file. The server reads the architecture from the file and picks the chat format, tool syntax
-and thinking switch. Several models can share one address ([router](../configuration/models.md)). The two Qwen4 models
-share the engine code, chat format and flags, at two widths. Mistral 5 Nano runs on its own code in
-`src/models/mistral5`, over the shared expert tiers and serving loop.
+A model is one `.basalt` file. The server reads from it which model it is, how its prompts and tool calls are written, and its
+default sampling. Guides: [Qwen3.8-Flash-Next](qwen38-flash-next.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), [Mistral 5
+Nano](mistral5.md). Flash-Next and Qwen4 A3B are one model family at two sizes and share their code and options.
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | --- | --- | --- | --- |
-| Architecture id | `qwen4exp` | `qwen4moe` | `mistral5` |
-| Packs | turboderp's EXL3 (this fork's served pack, every tensor as the checkpoint stores it), NVIDIA's NVFP4 experts, or Unsloth's GGUF types ([model file](../model-file.md#flash-next-packs)) | Qwen's FP8 checkpoint as stored: FP8 block-128 experts, BF16 dense weights and head, the FP8 n-gram table; 8-bit copies of the hyper-connections only ([model file](../model-file.md#qwen4-35b-a3b-pack)) | built from Mistral's release: MXFP4 experts as stored, BF16 mixers, head and vision tower ([model file](../model-file.md#mistral-5-pack)) |
-| Experts | 512 per layer, top-10 | 256 per layer, top-8 | 512 per layer, top-10 |
-| Context | default 8,192; `--max-context` sets it, up to 262,144, past it with `--rope-scaling yarn` | as Flash-Next | default 8,192; `--max-context` from 1,024 up to 1,048,576 |
-| Drafting | MTP drafter in the pack, on; `--spec` default 8. The EXL3 pack drafts over its EXL3 output head | the MTP drafter when the pack carries one (the converter writes none; [model file](../model-file.md#qwen4-35b-a3b-pack)); `--spec` default 8 | the MTP block in the pack, off; `--spec` 2 to 4 |
-| Chat, tools, thinking | yes; `<tool_call>` tools | as Flash-Next | yes; `[TOOL_CALLS]` tools |
-| Reasoning effort | `none`, `low`, `medium`, `high`, `max` (`high` = `max`); a number is refused | as Flash-Next | `low`, `high`, `max` (`none` = `low`, `medium` = `high`); a number is refused |
-| Images | `--vision dynamic`, a GPU number or `cpu` | the pack's vision tower, as Flash-Next | `--vision dynamic` only |
-| Video | with images, and FFmpeg on the machine ([video](../running.md#video)) | as Flash-Next, not measured | no |
-| `--kv` | fp16 (default), int8, q4_0, k8v4 | as Flash-Next | fp8 (default), int8 |
-| Parallel slots | yes; each slot drafts | yes | no |
-| SSD experts | the application cache (`--direct-cache-gib`), the RAM copy's re-rank, layer-major prompt reads | as Flash-Next | the page cache, layer-major prompt reads (on by default); the application cache and the RAM copy run, slower ([measured](mistral5.md#experts)) |
-| Read-ahead (`--read-ahead gpu`) | yes, with the application cache | no: the approximate pass needs Flash-Next's widths (off, with a warning) | no |
-| Lossy flags | `--relaxed-drafting`, `--route-prior`, `--route-tail-skip`, `--route-skip-uncached` (off) | as Flash-Next | none |
-| `basalt-bench --quality` | yes | yes | yes |
-| Guide | [guide](qwen38-flash-next.md) | this page | [guide](mistral5.md) |
-| Precision | [precision](../precision/qwen38-flash-next.md) | not measured against BF16 yet | [KLD 0.0080 to the release](mistral5.md#quality) |
+| Architecture id | `qwen4exp` | `qwen4exp` | `mistral5` |
+| Pack | EXL3 as turboderp's checkpoint stores it | NVFP4 experts | MXFP4 experts and BF16 weights, as released |
+| Layers | 48 | 40 | 44 blocks, 28 with experts |
+| Experts | 512 a layer, 10 a token | 256 a layer, 8 a token | 512 a layer, 10 a token |
+| Trained context | 262,144; further with `--rope-scaling yarn` | 1,048,576 | 1,048,576 |
+| Drafting | on, `--spec` 8 | on, `--spec` 8 | off, `--spec` 2 to 4 turns it on |
+| Attention caches (`--kv`) | fp16, int8, k8v4, q4_0, nvfp4 | the same | fp8, int8 |
+| Requests at once | up to 8 | up to 8 | 1 |
+| Parked conversations | in RAM and on disk | the same | no |
+| Images | `dynamic` | `dynamic`, a GPU number or `cpu` | `dynamic` |
+| Video | yes | yes | no |
+| Reasoning effort | `none`, `low`, `medium`, `high`, `max` (`high` = `max`) | the same | `low`, `high`, `max` (`none` = `low`, `medium` = `high`) |
+| Tool calls | `<tool_call>` | `<tool_call>` | `[TOOL_CALLS]` |
+| Sleep, lending VRAM | yes | yes | yes |
+
+## What each one needs of a machine
+
+| | Flash-Next | Qwen4 A3B | Mistral 5 Nano |
+| --- | --- | --- | --- |
+| Pack on the SSD | 115.3 GiB | 43.0 GiB | 57.6 GiB |
+| Its experts | 57.6 GiB | 16.9 GiB | 46.2 GiB |
+| Of them in 12 GB of VRAM | 7 to 8% | 31% | 7% |
+| Decode waits for | the SSD | the CPU | the page cache and the SSD |
+
+The more RAM, the less the SSD is read.

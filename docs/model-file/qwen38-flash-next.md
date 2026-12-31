@@ -1,58 +1,13 @@
 # Flash-Next packs
 
-## Flash-Next NVFP4 pack
+| Pack | Experts | Needs |
+| --- | --- | --- |
+| [EXL3](#flash-next-exl3-pack) | EXL3, as stored | the checkpoint alone |
+| [NVFP4](#flash-next-nvfp4-pack) | NVFP4, as stored | a base pack for the drafter and the vision tower |
+| [QAD](#flash-next-qad-pack) | NVFP4, as stored | the same |
+| [FP4-Local](#flash-next-fp4-local-pack) | NVFP4, as stored | the same |
 
-The official file is NVIDIA's checkpoint ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4),
-revision `fc694b54`) with dense projections as Q6_K. The converter reads the safetensors directly: experts move bit for bit, dense
-tensors are quantized once from BF16.
-
-```sh
-hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54 --local-dir nvidia
-
-# 6-bit dense (the official file)
-python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --checkpoint nvidia \
-    --out Qwen3.8-FN-NVIDIA-NVFP4.basalt --name "Qwen3.8-Flash-Next NVIDIA-NVFP4"
-
-# 8-bit dense variant
-python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --checkpoint nvidia --dense-q8-0 \
-    --out Qwen3.8-FN-NVIDIA-NVFP4-Q8.basalt --name "Qwen3.8-Flash-Next NVIDIA-NVFP4"
-```
-
-`--mtp-dense FILE` (the `mtp/dense` bytes of an official NVFP4, UD-IQ1_M, UD-IQ2_XS or UD-IQ3_XXS pack) swaps in a tuned drafter layer; the converter
-records it in `meta.mtp.dense`. The base's vocabulary must be NVIDIA's.
-
-## Flash-Next QAD pack
-
-An alternative to the NVFP4 pack, from NVIDIA's quantization-aware distillation export
-([nvidia/Qwen3.8-Flash-Next-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD)): lower PPL, further from
-BF16, no faster ([measured](../precision/qwen38-flash-next.md#qad-checkpoint)). The routed experts keep their NVFP4 codes and
-scales; the MXFP8 projections and NVFP4 shared experts become Q6_K (Q8_0 where rows are not whole blocks), the indexer and
-GDN a/b rows BF16, the FP8 n-gram shards Q8_0. The drafter and the vision tower come from a base pack.
-
-```sh
-hf download nvidia/Qwen3.8-Flash-Next-NVFP4-QAD --local-dir qad
-python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint qad \
-    --out Qwen3.8-FN-NVFP4-QAD.basalt --name "Qwen3.8-Flash-Next NVFP4-QAD"
-```
-
-## Flash-Next FP4-Local pack
-
-`--checkpoint` also reads Model Optimizer's FP4-Local layout, as in
-[nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local): the shards sit in `tensors/`,
-the routed experts' scales are CSF stream pairs (`weight_scale.nvfp4_csf_fixed`, `weight_scale.nvfp4_csf_exceptions`), the
-projections are MXFP8, the norm weights F32 and the n-gram table NVFP4.
-
-- **Experts:** each CSF pair decodes to the UE4M3 scales bit for bit; codes and scales then move as in the NVFP4 pack.
-- **Projections:** MXFP8 values (E4M3 codes, one E8M0 scale per 32) widen to f32 exactly, then become Q6_K (Q8_0 where rows
-  are not whole blocks), or BF16 where the engine reads BF16, as in the QAD pack.
-- **N-gram table:** E2M1 code × UE4M3 block scale × `weight_scale_2`, stored as Q8_0 (one rounding).
-- **Drafter and vision:** copied from the base pack.
-
-```sh
-hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6 --local-dir fp4-local
-python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint fp4-local \
-    --out Qwen3.8-FN-FP4-Local.basalt --name "Qwen3.8-Flash-Next FP4-Local"
-```
+This project runs the EXL3 pack. The engine has the kernels of the others, but they are not tested here end to end.
 
 ## Flash-Next EXL3 pack
 
@@ -89,20 +44,58 @@ stored format.
   are zero. The vision sidecar (`--vision cpu` or a GPU number) has no EXL3 kernels and refuses this projector.
 - **hc8:** the int8 copies of the hyper-connection matrices, quantized from the stored F16 values.
 
-The pack holds everything it runs from, so the checkpoint can be deleted once it is made. A start whose experts fit in RAM
-copies them into the resident expert arena, as other packs do. Otherwise, and with `--mmap-experts`, each expert is read from
-the `experts.exl3` section as it is used: a blob is assembled from its three ranges. With an expert profile, the RAM takes the hottest experts
-that fit beside the GPU cache.
-With the application cache (`--direct-cache-gib`), that RAM copy then follows the conversation: before each request, the experts
-the last requests routed most and the cache holds whole replace the copy's coldest ones, at most 1 GiB of copies per request and
-no SSD read. Which experts a conversation routes differs from the profile and stays steady within it, so this cut the SSD reads
-of a 12-turn agent conversation by 12% and sped its decode up 10%. Experts move only between RAM places, so output is unchanged.
+The pack holds everything it runs from, so the checkpoint can be deleted once it is made. How it runs:
+[Flash-Next](../models/qwen38-flash-next.md).
 
-The pack drafts with its MTP drafter. With no `mtp/draft_vocab` (a pack made from the checkpoint alone has none) the drafter
-reads the whole EXL3 output head, which is already in VRAM. A pack with a draft vocabulary cuts the draft head from the output
-head's rows instead: at load the engine decodes those rows in blocks of 4,096 and requantizes them to Q8_0 (275.7 MiB over
-106,299 tokens, built in about 10 s). The main model scores every drafted token, so the drafter moves only the acceptance rate.
-The experts run in verify windows, and a wider window rounds them differently from the plain decode: an 8-row window differed
-from it in tests, so `--spec 1` (one row per step) is the plain decode.
-The expert placement (the RAM copy's size and the adaptive tier) also changes the rounding, so
-pin it for repeatable output: `--resident-budget-gib N --adapt-swaps 0`.
+## Flash-Next NVFP4 pack
+
+From NVIDIA's checkpoint ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4),
+revision `fc694b54`), with the drafter and the vision tower of a base pack. The experts move bit for bit, and the dense tensors are quantized
+once from BF16.
+
+```sh
+hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54 --local-dir nvidia
+
+# 6-bit dense projections
+python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --checkpoint nvidia \
+    --out Qwen3.8-FN-NVIDIA-NVFP4.basalt --name "Qwen3.8-Flash-Next NVIDIA-NVFP4"
+
+# 8-bit dense projections: slower, closer to BF16
+python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --checkpoint nvidia --dense-q8-0 \
+    --out Qwen3.8-FN-NVIDIA-NVFP4-Q8.basalt --name "Qwen3.8-Flash-Next NVIDIA-NVFP4"
+```
+
+The base pack's vocabulary has to be NVIDIA's. `--mtp-dense FILE` takes another drafter layer.
+
+## Flash-Next QAD pack
+
+An alternative to the NVFP4 pack, from NVIDIA's quantization-aware distillation export
+([nvidia/Qwen3.8-Flash-Next-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD)). On wikitext it has a
+lower PPL than the NVFP4 pack and is further from BF16 (KLD 0.0833 against 0.0628, measured by upstream). The routed experts keep their NVFP4 codes and
+scales; the MXFP8 projections and NVFP4 shared experts become Q6_K (Q8_0 where rows are not whole blocks), the indexer and
+GDN a/b rows BF16, the FP8 n-gram shards Q8_0. The drafter and the vision tower come from a base pack.
+
+```sh
+hf download nvidia/Qwen3.8-Flash-Next-NVFP4-QAD --local-dir qad
+python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint qad \
+    --out Qwen3.8-FN-NVFP4-QAD.basalt --name "Qwen3.8-Flash-Next NVFP4-QAD"
+```
+
+## Flash-Next FP4-Local pack
+
+`--checkpoint` also reads Model Optimizer's FP4-Local layout, as in
+[nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local): the shards sit in `tensors/`,
+the routed experts' scales are CSF stream pairs (`weight_scale.nvfp4_csf_fixed`, `weight_scale.nvfp4_csf_exceptions`), the
+projections are MXFP8, the norm weights F32 and the n-gram table NVFP4.
+
+- **Experts:** each CSF pair decodes to the UE4M3 scales bit for bit; codes and scales then move as in the NVFP4 pack.
+- **Projections:** MXFP8 values (E4M3 codes, one E8M0 scale per 32) widen to f32 exactly, then become Q6_K (Q8_0 where rows
+  are not whole blocks), or BF16 where the engine reads BF16, as in the QAD pack.
+- **N-gram table:** E2M1 code × UE4M3 block scale × `weight_scale_2`, stored as Q8_0 (one rounding).
+- **Drafter and vision:** copied from the base pack.
+
+```sh
+hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6 --local-dir fp4-local
+python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint fp4-local \
+    --out Qwen3.8-FN-FP4-Local.basalt --name "Qwen3.8-Flash-Next FP4-Local"
+```
