@@ -5,6 +5,7 @@
 #include "next/data/reply.hpp"
 #include "next/data/report.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace basalt::next {
@@ -18,6 +19,10 @@ struct SlotRequest {
 SlotRequest slot_request(const std::string& line, int slots);
 /// The slot a command names as its only word: BSTOP <slot>, BYIELD <slot>; -1: none.
 int slot_named(const std::string& line);
+
+/// The answer to PMATCH <handle>: <match>:<held> for each slot. A slot holds nothing between requests: whichever one a prompt
+/// comes in, it goes on from the longest start the card, the RAM or the disk has.
+std::string match_line(uint64_t handle, int slots);
 
 /// Whether a reply that has had the card for `ran` ms gives it to the next one, when the change takes `change` ms.
 bool turn_is_over(double ran, double change);

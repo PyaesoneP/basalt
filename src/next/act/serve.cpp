@@ -212,10 +212,10 @@ bool Server::command(const Command& c) {
     if (name == "ENC") return encode(words), true;
     if (name == "ENCV") return encode_video(c.line), true;
     if (name == "BSTOP") return stop_slot(slot_named(c.line)), true;
-    if (name == "PMATCH") {   // what each idle slot holds of the prompt
+    if (name == "PMATCH") {
         std::vector<int32_t> ids;
         if (!pipe_.held(handle, ids)) throw Failure("the held prompt is gone", true);
-        return emit_text("PMATCH " + std::to_string(handle) + "\n"), true;
+        return emit_text(match_line(handle, (int) o_.batch)), true;
     }
     for (const char* other : {"PROBE", "SGEN", "SGENI"})
         if (name == other) throw Failure(name + ": this engine does not take it", true);

@@ -45,6 +45,12 @@ int slot_named(const std::string& line) {
     return (int) std::min<int64_t>(number_at(line, at), 1 << 20);
 }
 
+std::string match_line(uint64_t handle, int slots) {
+    std::string line = std::format("PMATCH {}", handle);
+    for (int i = 0; i < slots; ++i) line += " 0:0";
+    return line + "\n";
+}
+
 bool turn_is_over(double ran, double change) { return ran >= std::clamp(change / kOfTurn, kLeast, kMost); }
 
 std::string slot_lines(int slot, const int32_t* picks, const Sent& s, const float* logprobs, int top) {
