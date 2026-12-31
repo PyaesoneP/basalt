@@ -18,7 +18,7 @@ std::optional<int> select_gpu(const CommonOptions& o) {
     const std::vector<GpuCard> visible = visible_gpus(known);
     const GpuChoice choice = choose_gpu(o.gpu, visible, known);
     if (o.gpu_plan) {
-        StartPlan plan{o.arch, o.model_name, o.quality_flags, o.quality_window, o.plan_spec, o.max_context, {}};
+        StartPlan plan{o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context, {}};
         for (const auto& f : o.lossy) plan.lossy += (plan.lossy.empty() ? "" : ",") + f.flag;
         std::printf("%s\n", gpu_plan_json(visible, choice, plan).c_str());
         return choice.error.empty() ? 0 : 2;

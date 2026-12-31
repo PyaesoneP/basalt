@@ -68,13 +68,12 @@ int main() {
               "{\"devices\":\"1\",\"cards\":[{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"warning\":\"\",\"error\":\"\"}");
     StartPlan plan;
     plan.arch = "qwen4exp";
-    plan.model_name = "Qwen3.8-Flash-Next";
     plan.quality_window = 0;
     plan.spec = 8;
     plan.max_context = 8192;
     plan.lossy = "--route-tail-skip";
     CHECK_STR(gpu_plan_json({}, GpuChoice{}, plan),
-              "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+              "{\"arch\":\"qwen4exp\",\"quality_flags\":\"\",\"quality_window\":\"0\","
               "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"warning\":\"\",\"error\":\"\"}");
     // Under CUDA_VISIBLE_DEVICES the numbers count within its list, and the narrowed view keeps the card's token.
     {

@@ -48,7 +48,6 @@ void apply_gpu(const std::vector<GpuCard>& visible, int index);
 /// What a start would run, beside its card, for --gpu-plan.
 struct StartPlan {
     std::string arch;               ///< the model's architecture; empty: no model given, only the card is printed
-    std::string model_name;
     std::string quality_flags;
     int quality_window = 1;
     int spec = 0;                   ///< the verify window

@@ -201,12 +201,6 @@ public:
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
-    /// The model's name for the pack whose metadata is `gguf_kv` (--gpu-plan's "model"); empty for
-    /// a model that has none.
-    virtual const char* model_name(const core::Json& gguf_kv) const {
-        (void) gguf_kv;
-        return "";
-    }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
     /// The most parallel slots (--batch) the model batches: each slot's window takes at least one row of a batch window. A

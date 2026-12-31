@@ -187,7 +187,7 @@ void apply_gpu(const std::vector<GpuCard>& visible, int index) {
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const StartPlan& p) {
     std::string out = "{";
     if (!p.arch.empty())
-        out += "\"arch\":" + json_str(p.arch) + ",\"model\":" + json_str(p.model_name) + ",\"quality_flags\":" + json_str(p.quality_flags) +
+        out += "\"arch\":" + json_str(p.arch) + ",\"quality_flags\":" + json_str(p.quality_flags) +
                ",\"quality_window\":\"" + std::to_string(p.quality_window) + "\",\"lossy\":" + json_str(p.lossy) + ",\"spec\":" +
                std::to_string(p.spec) + ",\"max_context\":" + std::to_string(p.max_context) + ",";
     std::string devices, cards;

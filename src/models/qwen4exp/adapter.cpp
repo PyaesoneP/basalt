@@ -34,12 +34,6 @@ public:
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --resident-experts"; }
     int quality_window() const override { return 0; }
 
-    const char* model_name(const core::Json& kv) const override {
-        std::string why;
-        const int s = shape_of_meta(kv, why);
-        return kShapes[s < 0 ? kFlashShape : s].name;
-    }
-
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};
     }
