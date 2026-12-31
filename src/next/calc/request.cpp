@@ -125,6 +125,15 @@ Request read_request(const std::string& line, int vocab, bool more_samplers) {
     return r;
 }
 
+HeldPrompt read_held(const std::string& text) {
+    HeldPrompt h;
+    const char* const end = text.data() + text.size();
+    const auto read = std::from_chars(text.data() + 1, end, h.handle);
+    if (read.ec != std::errc() || (read.ptr != end && *read.ptr != '+')) return {};
+    if (read.ptr != end) h.more.assign(read.ptr + 1, end);
+    return h;
+}
+
 std::vector<std::string> words_of(const std::string& line) {
     std::istringstream in(line);
     std::vector<std::string> words;

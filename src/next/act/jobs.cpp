@@ -12,7 +12,6 @@
 #include "next/calc/request.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <utility>
 
 namespace basalt::next {
@@ -37,9 +36,10 @@ void JobReader::read_prompt_ids(const Command& c, Job& j) {
     }
     const bool named = more[0] == '#';   // a held prompt, and with + the reply so far
     if (named) {
-        char* end = nullptr;
-        if (!pipe_.held(std::strtoull(more.c_str() + 1, &end, 10), ids)) throw Failure("bad request: the held prompt is gone", true);
-        more = *end == '+' ? end + 1 : "";
+        HeldPrompt h = read_held(more);
+        if (h.handle == 0) throw Failure("bad request: expected #<handle>[+<id>,...]", true);
+        if (!pipe_.held(h.handle, ids)) throw Failure("bad request: the held prompt is gone", true);
+        more = std::move(h.more);
         if (!more.empty()) j.ask.reply = (int64_t) ids.size();
     }
     if (named && more.empty()) return;

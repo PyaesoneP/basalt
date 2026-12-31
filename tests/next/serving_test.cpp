@@ -46,6 +46,12 @@ static void request_lines() {
     CHECK(error("tfs=1 typ=0").empty());   // off
 }
 
+static void held_prompts() {
+    const HeldPrompt bare = read_held("#12"), more = read_held("#12+3,4");
+    CHECK(bare.handle == 12 && bare.more.empty() && more.handle == 12 && more.more == "3,4");
+    for (const char* bad : {"#", "#abc", "#12abc", "#12,3", "#-1", "#99999999999999999999"}) CHECK(read_held(bad).handle == 0);
+}
+
 static void text_headers() {
     CHECK(has_text("GENT 5 3") && has_text("PROMPT 3") && !has_text("GEN 5 3") && !has_text("PROMPTI 3"));
     TextHeader h = read_text_header("GENT 24 temperature=0 clip=1 61 plain=4:9,20:31");
@@ -338,6 +344,7 @@ int main() {
     turns();
     moves();
     request_lines();
+    held_prompts();
     text_headers();
     held();
     spelled_alike();

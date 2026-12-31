@@ -9,6 +9,7 @@ constexpr int kMostPenaltyRows = 4096;   ///< the tokens a request's penalties c
 
 /// A GEN or GENI line. `more_samplers`: --more-samplers on.
 Request read_request(const std::string& line, int vocab, bool more_samplers);
+HeldPrompt read_held(const std::string& text);
 /// Whether `line` is a command with text after it.
 bool has_text(const std::string& line);
 TextHeader read_text_header(const std::string& line);

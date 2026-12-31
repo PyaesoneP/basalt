@@ -31,6 +31,12 @@ struct Request {
     std::string error;                ///< why it is no request
 };
 
+/// Where a request names a held prompt in place of ids: #<handle>[+<id>,...].
+struct HeldPrompt {
+    uint64_t handle = 0;              ///< 0: it is none
+    std::string more;                 ///< the ids that follow the prompt
+};
+
 /// The header of a command whose prompt follows as text: PROMPT, GENT, SGENT, BGENT.
 struct TextHeader {
     std::string command;              ///< the command line that takes ids, without them; empty for PROMPT
