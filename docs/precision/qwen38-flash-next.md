@@ -1,107 +1,58 @@
 # Qwen3.8-Flash-Next precision
 
-Where Flash-Next rounds and what each rounding costs. Guide: [Flash-Next](../models/qwen38-flash-next.md).
-Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
+Where Flash-Next rounds and what it costs. Qwen4 A3B runs the same code. Guide: [Flash-Next](../models/qwen38-flash-next.md).
+Method: [how quality is measured](quality.md).
 
-Test setup: RTX 5090 at 400 W, 128 GB of system RAM. Numbers marked `400 W + 180 W` had an RTX 5060 Ti holding experts
-beside it, which Basalt no longer supports. Each number names its build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10.
+## Scores
 
-## Summary
+[Wikitext KLD](quality.md#wikitext-kld) of the EXL3 4.18-bit pack against the BF16 model, `--kv int8`, windows of three tokens:
 
-- **Drafting does not change output** unless `--relaxed-drafting` is set. With the tiers pinned, 275 of 275 greedy prompts gave
-  identical tokens on both packs tested (IQ3_XXS and IQ3_S), and every full-vocabulary logit row matched bit for bit. The EXL3
-  pack is the exception: its experts round by window width ([below](#drafting-does-not-change-output)).
-- **Lossy flags are opt-in:** `--relaxed-drafting`, `--route-prior`, `--route-tail-skip`, `--route-skip-uncached`. Each is named in one start warning,
-  which `basalt-bench` shows too; it marks such a run LOSSY.
-- **Closer to BF16 than llama.cpp.** Same Q8_0 weights, against the BF16 reference: llama.cpp scores KLD 0.0325, top-1 93.98%;
-  the Basalt Q8_0 pack scores KLD 0.0200, top-1 95.34%.
-- **Quantized once.** GGUF packs keep their blocks. The NVIDIA NVFP4 pack keeps NVIDIA's expert codes and scales bit for bit and
-  quantizes each dense tensor once from BF16. A pack from an FP4-Local checkpoint keeps its expert codes and scales the same way
-  (the CSF scale streams decode bit for bit), quantizes each MXFP8 projection once after an exact widening to f32, and stores the
-  NVFP4 n-gram table as Q8_0.
-- **Only one rounding costs measurable quality by default:** the Q6_K dense projections, about 0.006 KLD and 0.3 to 0.6 points of
-  top-1 against NVIDIA's precision. Everything else costs about 0.001 or less.
-
-## Where each stage rounds
-
-| Stage | Format | Arithmetic |
-|---|---|---|
-| Routed experts (GGUF packs) | GGUF blocks, byte for byte; mixed types across layers, and within one (UD-IQ1_S: IQ2_S gate, IQ2_XXS up) | q8_1 activations, dp4a or int8 mma, fp32 scales |
-| Routed experts (NVFP4) | NVIDIA's E2M1 codes and UE4M3 scales, 4.5 bits/weight; FP32 tail `{s_gate, s_up, s_down}` | q8_1 activations, exact int32 per 16-value sub-block, fp32 scales; tails applied in fp32 |
-| Dense projections (attention, GDN qkv/z/out, QSA) | Q8_0 (or Q6_K in the NVFP4 pack; Q4_K/Q5_K/Q6_K in others) | q8_1 activations, int8 tensor-core dot, exact int32 per 32 block |
-| Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored | fp32 activations and sums |
-| Hyper-connections | int8 copy, one fp16 scale per 32 inputs (`hc8`); the hc read takes fp32 activations | fp32 sums; the up product uses fp16 hi/lo mma |
-| Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
-| Output head | Q8_0 (NVFP4 pack) or Q6_K (IQ3_S pack) | two-stage in verify, see [head](#two-stage-verify-head) |
-| Drafter | Q8_0 and BF16 dense; Q2_0 experts in VRAM | proposes only; verify decides |
-| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4 | K/V dequantized to fp32; scores and softmax fp32 |
-| GDN state and conv history | fp32 | fp32 |
-
-`q4_0` fuses K/V post-processing (norm, RoPE, the Hadamard rotation and the Q4_0 pack) and uses the same decode
-attention launches as `int8`. Attention copies packed rows directly into shared memory, then unpacks in registers
-for the FP32 dot products and value accumulation. It reads 576 bytes per selected cell across both KV heads,
-compared with 1,056 for `int8`. A streamed cache (`--kv-resident`) uses the per-token path and also writes the host copy.
-
-Random Q4_0 attention outputs match the GPU reference bit for bit, with a maximum absolute error of 1.8e-8 against the
-double-precision CPU reference (`q4_attn_bench`). The fused Q4_0 prelude rotates Q, K and V with warp shuffles and exchanges K and
-V together across warps; the rotated Q/K and the packed K/V blocks match the separate kernels bit for bit (`qsa_dec_fused_parity`).
-
-Decode activations are int8 (q8_1) into every quantized matmul. The hc read stays fp32 (llama.cpp quantizes it to Q8_0).
-
-### Expert tiers
-
-GPU experts run the same kernels wherever their bytes come from. CPU experts quantize activations with
-ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
-which experts sit where changes the last bits. Pin `--adapt-swaps 0` for identity checks.
-
-### Prefill
-
-Prefill is a different computation from decode: fp16 and BF16 GEMMs, int8 MMQ, and FP4 tensor cores for NVFP4 experts. The gate
-scores the decode path.
-
-| Path | Format | Rounding |
-|---|---|---|
-| Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
-| Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
-| Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
-| Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
-| Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
-| GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
-
-Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens per chunk (32,768 for NVFP4), and the K/V rounding follows
-the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. The CPU computes a fixed 0.6 of streamed prompt experts.
-
-Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
-
-| Measurement | Result |
-|---|---|
-| FP4 tensor cores vs MMQ, 2,049-token prompts, 24 chunks | KLD 0.0455 against 0.0437 (+0.0018 [+0.0002, +0.0035]); top-1 -0.19 points |
-| FP4 vs MMQ, 8,193-token prompts, 6 chunks | KLD +0.0008 [-0.0015, +0.0030]; not resolved at 6 chunks |
-| FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
-| CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
-| K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
-
-## QAD checkpoint
-
-The [QAD pack](../model-file/qwen38-flash-next.md#flash-next-qad-pack) keeps the routed experts bit for bit and re-quantizes the checkpoint's
-MXFP8 projections and NVFP4 shared experts to Q6_K. Gate: 100 chunks, 400 W + 180 W, tiers pinned, int8 KV; decode is
-`basalt-bench` on two cards, int8 KV.
-
-| Pack | PPL | KLD mean | same top-1 | decode |
+| Chunks | Engine | PPL (BF16: 3.2733) | KLD | Same first choice |
 | --- | --- | --- | --- | --- |
-| NVFP4 | 3.3076 | 0.0628 | 91.55% | 484 tok/s |
-| QAD | 3.1516 | 0.0833 | 90.49% | 470 tok/s |
-| QAD, Q8_0 dense | 3.1552 | 0.0794 | 90.78% | 469 tok/s |
+| 100 | the older one | 3.2997 | 0.0437 | 93.27% |
+| 10 | the older one | | 0.0648 | 94.4% |
+| 10 | `basalt-next` | | 0.0653 | 95.2% |
 
-QAD against NVFP4, paired: dKLD +0.0205 [+0.0175, +0.0236], dNLL -0.048 [-0.055, -0.041]. The Q6_K re-quantization is
-+0.0039 [+0.0025, +0.0053] of that KLD; the rest is the checkpoint, which the distillation made sharper on wikitext and
-further from the BF16 model. On one RTX 5090 decode is the same (355 against 357 tok/s).
+The first ten chunks score higher than the hundred. The two engines agree on them within the noise of so few.
+
+## Where each part rounds
+
+| Part | EXL3 pack | NVFP4 and GGUF packs | Arithmetic |
+| --- | --- | --- | --- |
+| Experts | EXL3 codes as stored | NVFP4 codes and scales, or GGUF blocks, as stored | 8-bit activations, on the card and on the CPU |
+| Projections of attention and DeltaNet | EXL3 | Q6_K or Q8_0 | 8-bit activations |
+| Router, DeltaNet gates, n-gram projections | F16 | BF16 | fp32 |
+| Hyper-connections | an 8-bit copy with an fp16 scale for 32 values | the same | fp32 sums |
+| Output head | EXL3 | Q8_0, or Q6_K | see [the head](#the-output-head) |
+| Attention rows | as `--kv` says | the same | fp32 scores |
+| Running state | fp32 | fp32 | fp32 |
+| Drafter | EXL3 | Q8_0 dense, Q2_0 experts | proposes only |
+
+**Prompts** are computed in another way than windows: 16-bit products over a whole chunk, or the FP4 tensor cores for NVFP4 experts. On
+2,049-token prompts of an NVFP4 pack the FP4 path costs 0.0018 KLD (0.0002 to 0.0035) against 8-bit activations.
+
+**The CPU** rounds about 1% of a layer's routed output differently from the card. With 98.8% of the rows on the CPU the KLD moved by
+-0.0005 (-0.0015 to +0.0005), which is nothing measurable, but single tokens can change ([what changes a
+reply](index.md#what-changes-a-reply)).
+
+## Attention caches
+
+What a form of `--kv` costs, paired against `int8` for the smaller ones and against `fp16` for `int8`, 100 chunks:
+
+| Switch | Paired dKLD [95% CI] | Top-1 points | Verdict |
+|---|---|---|---|
+| int8 KV against fp16 KV | +0.0000 [-0.0010, +0.0010] | +0.15 | lossless |
+| k8v4 KV | +0.0056 [+0.0038, +0.0073] | -0.20 | measurable |
+| q4_0 KV | +0.0093 [+0.0074, +0.0112] | -0.38 | measurable |
+
+`int8` is as good as `fp16` and takes half the memory. `nvfp4` has not been scored on its own.
 
 ## Measured costs
 
-Gate: 100 chunks, 400 W + 180 W, tiers pinned. Paired against the default (Q6_K dense, int8 KV),
-the mean over chunks with a 95% interval. **Lossless** means the interval contains 0 or the output is bitwise equal. **Measurable**
-means it excludes 0.
+These and the tables above for caches, prompts and the CPU were measured by upstream on its NVFP4 pack, with an RTX 5090 (400 W) and an RTX 5060 Ti
+(180 W) holding experts beside it: 100 chunks, the experts pinned, the mean over chunks with a 95% interval. They say what a
+rounding costs, which does not depend on the machine. A row shows what taking its rounding away does to the KLD, so a negative number is
+its cost. **Lossless** means the interval contains 0.
 
 | Switch | Paired dKLD [95% CI] | Top-1 points | Verdict |
 |---|---|---|---|
@@ -114,112 +65,27 @@ means it excludes 0.
 | int8 activations into the head | -0.00009 [-0.00012, -0.00005] | 0.00 | measurable, 0.1% of KLD |
 | int8 activations into routed experts (W4A8) | +0.0002 [-0.0008, +0.0012] | -0.15 | lossless |
 | fast math and approximate intrinsics | -0.0003 [-0.0012, +0.0006] | +0.11 | lossless |
-| int8 KV against fp16 KV | +0.0000 [-0.0010, +0.0010] | +0.15 | lossless |
-| fp16 KV prompt attention, one fp16 mma against hi + lo parts | -0.0003 [-0.0012, +0.0006] | -0.09 | lossless |
-| k8v4 KV | +0.0056 [+0.0038, +0.0073] | -0.20 | measurable |
-| q4_0 KV | +0.0093 [+0.0074, +0.0112] | -0.38 | measurable |
-| CPU tier against GPU tiers (98.8% of rows on the CPU) | -0.0005 [-0.0015, +0.0005] | +0.28 | lossless |
-| prompt path against decode | -0.0000 [-0.0010, +0.0009] | +0.13 | lossless |
 | verify window width, T 1 against T 3 | 0 | 0 | lossless, 5,100 of 5,100 rows bitwise equal |
-| fp16 against fp32 indexer keys (below 2,048 tokens) | 0 | 0 | no effect, 25,500 of 25,500 rows equal |
-| Q5_0 down layers on MMQ prefill and the device-planned decode tail, against the dequant GEMM and the host-planned tail: UD-Q3_K_XL (20 such layers) | -0.0005 [-0.0014, +0.0005] | +0.17 | lossless |
-| the same on UD-Q2_K_XL (one such layer) | +0.0004 [-0.0006, +0.0013] | -0.03 | lossless |
 
-All roundings off at once (BF16 dense, fp32 activations everywhere, fp16 KV, exact math): PPL 3.2866 against 3.2975 default,
-KLD 0.05308 against 0.06213, top-1 92.55% against 91.59%. Removing every rounding lowers KLD by about 0.009 (15%). The Q8_0-dense
-pack alone gives -0.0059 of that. The Q8_0-dense pack is about 7% slower on prose and 3% on struct than the default.
+With every rounding off at once the KLD falls from 0.0621 to 0.0531.
 
-UD-IQ1_S, converted as shipped (layer 18: IQ2_S gate, IQ2_XXS up; each half on its own format's kernels, the same bits as
-a uniform layer's rows): PPL 3.4049, KLD 0.2676, top-1 82.76% (100 chunks, T 3, int8 KV, resident experts).
+## Drafting
 
-The Q5_0 rows: KLD 0.0943 against 0.0948 on UD-Q3_K_XL, 0.1520 against 0.1517 on UD-Q2_K_XL, tiers auto-sized. The
-device-planned tail runs only when every layer's expert formats are in it, so on these packs the decode rounding moves as well as
-the prompt's.
+Verification decides every token, so the drafter's own rounding moves the share of drafts accepted and never the text. A biased
+request, a grammar or a stop applies to each verified row. On an EXL3 pack the draft head is the output head itself.
 
-IQ2_S, IQ3_XXS and IQ3_S gate/up with Q5_1 down can use the device-planned tail. On the mixed IQ3_S-Q4 pack, enabling
-these pairs changes the decode path. With tiers pinned, the BF16 gate (100 chunks, T 3, INT8 KV) measured PPL 3.23857 to
-3.24341, mean KLD 0.0954673 to 0.0954654, and top-1 agreement 89.8314% to 89.8471%.
+## The output head
 
-## 6-bit dense projections
+Reading all 248,320 rows of the head for each row of a window is slow, so the GGUF heads are scored in two stages:
 
-The NVFP4 pack's default `DQ6_K` stores attention q/k/v/o, GDN qkv/z/out and the shared experts' gate/up as Q6_K. The `DQ8` variant
-stores them as Q8_0. Each tensor is quantized once from NVIDIA's BF16, never from the Q8_0 copy (which would round twice).
+- **Q8_0, exact.** A first pass over the upper bits bounds every logit. Rows whose bound reaches the K-th best are then scored in full, where K
+  covers what the sampler can choose. The result is the exact head's.
+- **Q6_K, approximate tail.** A 2-bit copy scores every row, and those within 4 of the 64th best are scored in full. The tail keeps the
+  copy's error: KLD +0.0022, no change of the first choice in 25,500 rows.
 
-Speed, 400 W + 180 W, ABBA, 6 fresh processes per arm:
+An EXL3 head is computed whole.
 
-| Test | 8-bit dense tok/s | 6-bit dense tok/s | Change |
-|---|---:|---:|---:|
-| prose | 213.4 | 229.9 | +7.8% |
-| conversation | 251.0 | 265.1 | +5.6% |
-| structured | 420.4 | 463.5 | +10.2% |
-| prefill 8K and 32K | 3,806 and 7,791 | 3,845 and 7,856 | +1% |
-
-Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
-
-## Drafting does not change output
-
-The drafter proposes; verify decides. A window runs T rows (default 8) through the same kernels. Each row's logits equal plain decode's
-at any width, and a rejected row leaves no trace.
-
-- **Exactness:** 275 prompts, 256 greedy tokens, `--spec 0` against `--spec 7`, tiers pinned. IQ3_XXS: 275 identical, 62,271 of 62,271
-  logit rows bit-identical, 69.9% of drafts accepted, 183.9 to 319.8 tok/s. IQ3_S: 275 identical, 60,878 of 60,878 rows, 70.1% accepted,
-  145.1 to 239.5 tok/s. Prompts are short (19 to 395 tokens); this is the decode path, not long context.
-- **Forced windows:** teacher-forced at T 1, 3 and 7, the 5,100 per-row lines (IQ3_S, 20 chunks, base PPL 2.2883) are byte identical.
-- **Sampled requests** are drawn from the model's distribution, but the window length sets which random draw each position uses, so a
-  seeded sampled reply can differ between window widths.
-- **Logit bias** is applied on every verified row, and a draft is accepted only if it equals the biased pick. A -100 bias never yields
-  the token. A biased request accepts fewer drafts.
-- **EXL3 pack:** its experts run in verify windows, and their products round differently at different window widths, so a drafted
-  reply can part from `--spec 1`'s. The wikitext gate at T 3 scores KLD 0.04336 with the drafter against 0.04374 for the build
-  before it (paired -0.00038 [-0.00123, +0.00047]). The draft head is requantized from the EXL3 output head, which moves the
-  acceptance rate, never the text.
-
-## Request grammar
-
-- **Grammar** is checked after each window. The first refused token is redrawn under the grammar mask, and the window ends there. The
-  prompt is not constrained. Tool-call grammars start at the call opener. Relaxed drafting is off for a request with a grammar.
-
-## Relaxed drafting
-
-Under sampling, a draft with target probability P or more is kept even when the target's own draw would differ. At that row the output
-is then greedy: total-variation distance from the model's distribution is 1 - p(d), and 0 elsewhere. Greedy, `logit_bias`, JSON
-formats, the quality gate, batch slots and tool-name tokens stay exact.
-
-Replay, per generated token (TV = mean total-variation per token; gain = extra tokens per window):
-
-| Model | Temperature | Exact accept | P = 0.5 gain / TV | P = 0.3 gain / TV | P = 0.2 gain / TV |
-|---|---|---|---|---|---|
-| IQ3_S, natural prompts | 1.0 | 62.3% | +7.1% / 0.042 | +11.9% / 0.072 | +14.7% / 0.089 |
-| IQ3_XXS, natural prompts | 1.0 | 62.9% | +6.6% / 0.043 | +12.1% / 0.073 | +15.2% / 0.089 |
-
-Speed, 400 W + 180 W, IQ3_XXS, prose and natural prompts at temperature 1.0, two seeds: exact 332.5 tok/s, P = 0.5 366.9 (+10.3%), P = 0.3 385.5 (+15.9%),
-P = 0.2 399.1 (+20.0%). Greedy struct is unchanged.
-
-Quality, IQ3_S served with temperature 1.0, top_p 0.95, top_k 20, thinking off, paired per item: gsm8k (300 items) exact 0.947, P = 0.5
-0.973 (+0.027 ± 0.020), P = 0.3 0.980 (+0.033 ± 0.022); MMLU-Pro (280) exact 0.682, P = 0.5 0.714 (+0.032 ± 0.040), P = 0.3 0.725.
-The KLD gate cannot see this change, because it scores logits and relaxed drafting changes which token is emitted. Drafts kept by the
-rule: 3.0% of generated tokens at P = 0.5, 5.0% at P = 0.3. Diversity is what this costs; these tasks do not measure it.
-
-`--relaxed-drafting` alone means 0.5: the smallest cost, +5% at temperature 0.6 and +6 to 10% at 1.0.
-
-## Two-stage verify head
-
-The verify window reads all 248,320 rows of the head for every column. Two stages avoid the full read:
-
-- **Q8_0 head (NVFP4 pack), exact.** Each row is held as bit planes. A screen reads each row's block scales and bits 2 to 7, and
-  bounds every logit with an interval that provably holds it. Rows whose upper bound reaches the column's K-th largest lower bound are
-  scored exactly. Every consumer reads the exact head's values, so the result is lossless by proof. K is 1 for greedy, `top_k` for a
-  sampled list of 64 or fewer, and 0 (all rows exact) otherwise. Exact rows per column on real inputs: K=1 2 on average; K=20 301;
-  K=64 1,214.
-- **Q6_K head (IQ3_S pack), approximate tail.** Every row is scored from a 2-bit copy. Rows within 4 of the 64th-best approximate logit
-  are rescored exactly. The softmax tail outside them carries the copy's error (about 0.7 logit rms). Top-64 recall 99.97% to 99.98%
-  at margin 4 on 3,614 real inputs.
-
-Costs: the Q6_K head adds KLD 0.0022 [0.0018, 0.0025] (1.5%) and PPL 0.25% (IQ3_S, 100 chunks, 400 W + 180 W), with no argmax change on
-25,500 rows. The Q8_0 two-stage head is 350 us per window against 439 us for the Q8_0 head (NVFP4, cold prose, 400 W + 180 W).
-Greedy output with the tiers pinned matches the exact head token for token.
-
-## Video input
+## Video
 
 A video reaches the encoder as transformers' Qwen3VLVideoProcessor prepares it. On four clips the sampled frames, canvas, groups and
 timestamps are identical. The pixel values after normalisation are within one uint8 step: 0.016% and 0.007% of values are one step
@@ -230,23 +96,33 @@ A group's two frames go through the patch embedding's two temporal taps apart (W
 precision). A picture keeps the summed taps. In the prompt, the template's whole video marker
 becomes per-group `<t seconds>` text and pads, as the processor at the model's release (transformers 4.57.1) writes it.
 
-## Lossy routing flags
+## Relaxed drafting
 
-What the two flags do, on every MoE model: [quality](quality.md#lossy-routing-flags). On Flash-Next they need the device-planned
-MoE tail, and `--route-prior` adds LAMBDA to the router logit (the log probability of its softmax; bare 0.5).
-`--route-tail-skip` alone is R 9 (k = 10).
+`--relaxed-drafting P` keeps a draft in a sampled reply when its row gave it at least the probability P, even where the row's own
+draw was another token. At that row the reply takes the likelier token instead of drawing. Greedy replies, biases, JSON, tool names
+and slots stay exact.
 
-Quality gate (100 chunks, 400 W + 180 W, int8 KV, both flags together) and prose decode:
+Measured by upstream on a GGUF pack at temperature 1 (RTX 5090 at 400 W, RTX 5060 Ti at 180 W):
 
-| Pack | Flags | PPL | KLD mean | Same top-1 | Prose tok/s |
-|---|---|---:|---:|---:|---:|
-| IQ3_S | off | 3.382 | 0.1499 | 87.54% | 341.1 |
-| IQ3_S | 1.5 / 7 | 3.437 | 0.1828 | 86.55% | 314.1 |
-| NVFP4 | off | 3.304 | 0.0614 | 91.81% | 281.6 |
-| NVFP4 | 1.5 / 7 | 3.616 | 0.2240 | 85.00% | 289.0 |
-| NVFP4 | 16 / 1 | 4.422 | 0.4800 | 78.72% | 329.0 |
-| Q8_0 | off | 3.282 | 0.0197 | 95.39% | 112.4 |
-| Q8_0 | 16 / 1 | 8.873 | 1.2338 | 62.26% | 274.9 |
+| P | Tokens a window | Decode | Mean distance from the model's distribution |
+| --- | --- | --- | --- |
+| off | | 332.5 tok/s | 0 |
+| 0.5 | +7% | 366.9 tok/s | 0.043 |
+| 0.3 | +12% | 385.5 tok/s | 0.073 |
+| 0.2 | +15% | 399.1 tok/s | 0.089 |
 
-The flags' speed comes from fewer misses, so it grows with the share
-of experts outside VRAM, and so does the error. The bare defaults are not measured.
+Accuracy on gsm8k and MMLU-Pro did not fall. What it costs is variety, which those tasks do not measure, and which the KLD gate cannot
+see because it scores logits and not draws.
+
+## Lossy routing options
+
+What they do: [quality](quality.md#lossy-routing-flags). `--route-prior` and `--route-tail-skip` together, measured by upstream (100 chunks, 400
+W and 180 W):
+
+| Pack | Prior / kept | KLD | Same first choice | Decode |
+| --- | --- | --- | --- | --- |
+| NVFP4 | off | 0.0614 | 91.81% | 281.6 tok/s |
+| NVFP4 | 1.5 / 7 | 0.2240 | 85.00% | 289.0 tok/s |
+| NVFP4 | 16 / 1 | 0.4800 | 78.72% | 329.0 tok/s |
+
+The gain and the error both grow with the share of experts outside VRAM. The bare defaults are not measured.
