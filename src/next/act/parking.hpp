@@ -33,7 +33,8 @@ public:
     int64_t put_back(core::SavedConversation& in, Text& live, Checkpoints& checkpoints);
 
     /// The live conversation into `copy`, while another one has the card for a while: all of it with its checkpoints where
-    /// there is none yet, else the rows since. False when the RAM has no room, and the copy stays as it was.
+    /// there is none yet, else the rows since: its pictures and checkpoints have to be those of the first time. False when the
+    /// RAM has no room, and the copy stays as it was.
     bool lift(const Text& live, const Checkpoints& checkpoints, std::unique_ptr<core::SavedConversation>& copy);
     /// The rows and the state of one of these on the card again; its position, 0 when it is of another form. `shrink`: the
     /// caches give back what they hold past it.
