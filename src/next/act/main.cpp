@@ -47,10 +47,11 @@ std::string help() {
     return option_help(traits);
 }
 
-/// The model --model names: its entry and its vocabulary; an empty entry without --model.
+/// The model --model names: its entry, its vocabulary and whether the pack has a drafter; an empty entry without --model.
 struct Named {
     ModelEntry entry;
     core::Json vocabulary;
+    bool drafts = false;
 };
 
 Named find_model(const std::string& path) {
@@ -64,7 +65,7 @@ Named find_model(const std::string& path) {
     const std::string name = arch ? arch->s : "";
     for (ModelEntry& m : models()) {
         if (m.traits.arch != name) continue;
-        Named out{m, {}};
+        Named out{m, {}, !m.traits.drafter.empty() && file.range(m.traits.drafter).bytes > 0};
         if (!core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
             !core::parse_json((const char*) text.data(), text.size(), out.vocabulary, err))
             throw Failure("the pack's vocabulary: " + err);
@@ -74,13 +75,14 @@ Named find_model(const std::string& path) {
 }
 
 /// The card, before any CUDA call; false when printing the choice was all that was asked.
-bool choose_card(const Options& o, const ModelTraits& m) {
+bool choose_card(const Options& o, const Named& model) {
+    const ModelTraits& m = model.entry.traits;
     bool known = false;
     const std::vector<program::GpuCard> cards = program::visible_gpus(known);
     const program::GpuChoice choice = program::choose_gpu(o.gpu, cards, known);
     if (o.gpu_plan) {
         program::StartPlan plan;
-        plan.arch = m.arch, plan.spec = o.spec >= 2 ? (int) o.spec : o.spec < 0 ? m.spec : 0, plan.max_context = o.max_context, plan.lossy = o.lossy;
+        plan.arch = m.arch, plan.spec = window_rows(o, m, model.drafts), plan.max_context = o.max_context, plan.lossy = o.lossy;
         plan.quality_flags = m.quality_flags, plan.quality_window = m.quality_window;
         std::printf("%s\n", program::gpu_plan_json(cards, choice, plan).c_str());
         if (choice.error.empty()) return false;
@@ -119,7 +121,7 @@ int run(const std::vector<std::string>& args) {
     if (o.help || !o.error.empty()) return log::raw_text(help()), o.help ? 0 : 2;
     const TokenIds ids = token_ids(model.entry.traits, model.vocabulary, o);
     if (const std::string why = refusal(o, model.entry.traits, ids); !why.empty()) throw Failure(why);
-    if (!choose_card(o, model.entry.traits)) return 0;
+    if (!choose_card(o, model)) return 0;
     if (model.entry.open == nullptr) throw Failure("--model FILE.basalt is required");
     if (!kernels::cpu::cpu_kernels_ok())
         throw Failure("this CPU (" + kernels::cpu::cpu_name() + ") has no AVX2 with FMA and F16C, which the experts in RAM need");

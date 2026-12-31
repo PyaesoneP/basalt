@@ -16,6 +16,8 @@ const std::vector<Option>& shared_options();
 Options read_options(const std::vector<std::string>& args, const std::vector<Option>& own);
 /// Those of them that are on and change what the model says.
 std::vector<const Option*> lossy_options(const Options& o, const std::vector<Option>& own);
+/// The rows of a window (0: a token at a time), `drafts`: with the pack's own drafter.
+int window_rows(const Options& o, const ModelTraits& m, bool drafts);
 /// The help: the shared options, then each model's own.
 std::string option_help(const std::vector<ModelTraits>& models);
 /// Token ids separated by commas or blanks.

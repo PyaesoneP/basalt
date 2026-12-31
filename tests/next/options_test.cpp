@@ -71,11 +71,20 @@ static void ids() {
     CHECK(refusal(read_options({"--batch", "8"}, {}), m, pack).empty() && !refusal(read_options({"--batch", "9"}, {}), m, pack).empty());
 }
 
+static void windows() {
+    ModelTraits m;
+    m.spec = 8;
+    CHECK(window_rows(read_options({}, {}), m, true) == 8 && window_rows(read_options({}, {}), m, false) == 0);
+    CHECK(window_rows(read_options({"--spec", "4"}, {}), m, true) == 4 && window_rows(read_options({"--spec", "4"}, {}), m, false) == 4);
+    CHECK(window_rows(read_options({"--spec", "0"}, {}), m, true) == 0 && window_rows(read_options({"--spec", "1"}, {}), m, true) == 0);
+}
+
 int main() {
     values();
     refused();
     help();
     ids();
+    windows();
     if (g_failed == 0) std::printf("options_test: ok\n");
     return g_failed != 0;
 }

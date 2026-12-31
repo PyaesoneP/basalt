@@ -169,6 +169,11 @@ std::string option_help(const std::vector<ModelTraits>& models) {
     return out;
 }
 
+int window_rows(const Options& o, const ModelTraits& m, bool drafts) {
+    if (o.spec < 0) return drafts ? m.spec : 0;
+    return o.spec >= 2 ? (int) o.spec : 0;
+}
+
 std::vector<int32_t> read_ids(const std::string& text, std::string& error) {
     std::string blanks = text;
     std::replace(blanks.begin(), blanks.end(), ',', ' ');

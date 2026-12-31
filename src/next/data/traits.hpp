@@ -32,6 +32,7 @@ struct ModelTraits {
     std::vector<PreTokenizer> pretokenizers;   ///< those the model's packs may name
     std::vector<Option> options;       ///< the command line's options that only this model takes
     int spec = 0;                      ///< --spec where the command line has none and the pack a drafter
+    std::string drafter;               ///< the pack's section that says it has one
     std::string quality_flags;         ///< what basalt-bench's quality gate starts it with, space separated
     int quality_window = 1;            ///< the widest window that gate scores on it (0: what the gate is asked for)
 };

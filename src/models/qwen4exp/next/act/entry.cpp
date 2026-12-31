@@ -10,7 +10,7 @@ namespace {
 
 next::ModelTraits traits() {
     next::ModelTraits t;
-    t.spec = kDraftedRows, t.max_slots = 8;
+    t.spec = kDraftedRows, t.drafter = "mtp/dense.index", t.max_slots = 8;
     t.quality_flags = "--spec 5 --adapt-swaps 0", t.quality_window = 0;   // (experts that stay where they are)
     t.arch = "qwen4exp";
     t.eos = {"<|endoftext|>", "<|im_end|>"}, t.turn = "<|im_start|>", t.reply_role = "assistant";
