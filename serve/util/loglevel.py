@@ -3,7 +3,7 @@
 Markers, one per kind of writer:
   engine   basalt <area>: <text>            info
            basalt <area>: warning: <text>   warning
-           basalt <area>: error: <text>     error      (older engines: "basalt warning: <text>", "basalt error: <text>")
+           basalt <area>: error: <text>     error      (legacy log lines: "basalt warning: <text>", "basalt error: <text>")
   server   [server] <text>                  info
            [server] warning: <text>         warning    (a startup block line reads `warning  <text>`)
            [server] error: <text>           error

@@ -21,7 +21,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "vision", "parallel", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "vision", "parallel", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -99,7 +99,7 @@ class ModelEntry:
     argv: list[str] = field(default_factory=list)
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
-    engine_bin: str | None = None           # the entry's own engine binary ("engine-bin"); None: basalt serve's own
+    engine_bin: str | None = None           # the entry's own engine binary ("engine-bin"); None: basalt-next serve's own
 
 
 @dataclass
@@ -192,7 +192,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
     for key, value in server.items():
         name = config_name(key)
         if name == "engine-bin":
-            raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
+            raise ValueError("server.engine-bin: engine-bin is set by basalt-next serve")
         if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
             raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
         if name not in known:
@@ -261,7 +261,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         settings[0].skipped = skipped
-        if entry.engine_bin:                                 # basalt serve's --engine-bin is only the default
+        if entry.engine_bin:                                 # basalt-next serve's --engine-bin is only the default
             settings[0].engine_bin = entry.engine_bin
         out.append(settings)
     return out
@@ -293,11 +293,6 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
             if flag in file_words or flag in cli_words:
                 raise ValueError(f"parallel and engine {flag} both set: use parallel")
         (cli_words if a_cli.parallel else file_words).extend(["--batch", str(a.parallel)])
-    if not a.kv_pool:   # every slot's KV its own, fixed at start at the whole --max-context
-        if not (a.parallel and a.parallel > 1) and not any(f in file_words + cli_words for f in ("--batch", "--slots")):
-            raise ValueError("kv-pool off takes parallel 2 or more; with one slot leave it out (the default pool backs "
-                             "the slot's KV as its conversation grows)")
-        (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
     return a, file_argv + cli, file_words, cli_words
 
 
@@ -353,9 +348,9 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(parallel: int, per_slot: int, pool: bool) -> str:
-    """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--no-kv-pool)."""
-    return f"slots {parallel} \u00d7 {'up to ' if pool else ''}{per_slot} ctx"
+def slots_text(parallel: int, per_slot: int) -> str:
+    """The startup slot line: the slots and the context each one holds."""
+    return f"slots {parallel} \u00d7 {per_slot} ctx"
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -392,7 +387,7 @@ def _whole(v):
     return isinstance(v, float) and math.isfinite(v) and v.is_integer()
 
 
-# the engine's penalty window holds at most this many tokens (src/program/serve/state.hpp, kPenaltyWindowCap)
+# the engine's penalty window holds at most this many tokens (src/next/calc/request.cpp, kMostPenaltyRows)
 PENALTY_WINDOW_MAX = 4096
 # sampling key -> (converter, test, what is expected); the model file, the launch options and every request share it
 SAMPLING_KEYS = {
@@ -602,17 +597,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mock-engine", action="store_true",
                     help="run a scripted engine instead of the model, for clients and tests (no --model needed)")
     ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
-    ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
+    ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt-next serve`
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--parallel", type=parallel_count, metavar="N",
                     help=f"requests served at once, 1..{PARALLEL_MAX} (default 1: one at a time); more requests wait "
-                         "their turn. Every slot can reach the whole --max-context: a model with a KV pool backs the "
-                         "slots' cells from it as their conversations grow (the start log states its size), any other, "
-                         "or any with --no-kv-pool, gives each slot the whole context's cache")
-    ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
-                    help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
-                         "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
-                         "start: N slots cost N times the KV cache (needs --parallel 2 or more)")
+                         "their turn. Every slot holds the whole --max-context's cache")
     ap.add_argument("--config", metavar="FILE",
                     help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "

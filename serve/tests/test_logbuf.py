@@ -32,7 +32,7 @@ class Levels(unittest.TestCase):
         e = engine_line("11-26 09:15:02 basalt serve: warning: low")
         self.assertEqual((e.tag, e.level, e.text), ("basalt serve", "warn", "low"))
 
-    def test_older_engine_markers(self):
+    def test_legacy_log_markers(self):
         self.assertEqual(self.read("basalt error: boom", "basalt warning: slow disk"), ["err", "warn"])
 
     def test_words_decide_nothing(self):

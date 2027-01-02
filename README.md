@@ -100,7 +100,7 @@ functions with CPU tests, and small executors carry it out.
 
 | | This fork |
 |---|---|
-| Engine | `basalt-next`, written anew in layers. The engine it replaces, `basalt`, is still built ([the older engine](docs/building.md#the-older-engine)) |
+| Engine | `basalt-next`, the sole engine, written in layers |
 | Added | Mistral 5 Nano, EXL3 packs, layer by layer prompts, the application cache for experts from the SSD, read-ahead on the GPU, attention caches in RAM at any context |
 | Removed | the other models, several GPUs, AVX-512 kernels, Windows and Arm64, release archives |
 | Releases | none: `main` is the current version. Upstream's release notes are [upstream](https://github.com/jesdga95/basalt/releases) |

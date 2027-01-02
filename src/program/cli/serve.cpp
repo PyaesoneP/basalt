@@ -11,7 +11,7 @@
 
 namespace basalt::program::cli {
 
-/// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
+/// `basalt-next serve --config FILE` or `basalt-next serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
 /// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
 /// Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
@@ -41,7 +41,7 @@ int serve_subcommand(int argc, char** argv) {
         else extra.push_back(a);
     }
     if (extra.empty()) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: basalt-next serve --config FILE | MODEL.basalt [--python PY] [server args...]");
         return 2;
     }
     const std::string exe = basalt::platform::module_path();

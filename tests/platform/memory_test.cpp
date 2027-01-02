@@ -204,18 +204,17 @@ int exhausted_message_cases() {
     using basalt::platform::ram_exhausted_message;
     int fail = 0;
     const uint64_t margin = gib(4.0);
-    struct Case { const char* what; bool resident; double copy_gib; bool names_budget; bool names_mmap; };
+    struct Case { const char* what; bool resident; double copy_gib; bool names_budget; };
     const Case cases[] = {
-        {"mapped experts, nothing resident", false, 0.0, false, true},
-        {"tiny resident copy", true, 0.008, false, false},
-        {"empty resident copy", true, 0.0, false, false},
-        {"large resident copy", true, 60.0, true, false},
+        {"mapped experts, nothing resident", false, 0.0, true},
+        {"tiny resident copy", true, 0.008, false},
+        {"empty resident copy", true, 0.0, false},
+        {"large resident copy", true, 60.0, true},
     };
     for (const Case& c : cases) {
         const std::string m = ram_exhausted_message(gib(1.0), c.resident, gib(c.copy_gib), margin);
         const bool budget = m.find("--resident-budget-gib") != std::string::npos;
-        const bool mmap = m.find("--mmap-experts") != std::string::npos;
-        const bool ok = budget == c.names_budget && mmap == c.names_mmap && m.find("1024 MiB free") != std::string::npos;
+        const bool ok = budget == c.names_budget && m.find("1024 MiB free") != std::string::npos;
         std::printf("ram message %-56s -> %s%s\n", c.what, m.c_str(), ok ? "" : "   <-- WRONG");
         fail |= !ok;
     }

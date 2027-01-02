@@ -8,8 +8,7 @@
 // because gguf-py cannot represent type 42 / Q2_0). It must:
 //   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
 //   * be multi-shard aware (split.* keys)
-//   * expose general.architecture; the model adapter registry (basalt/model/adapter.hpp) decides
-//     which architectures are accepted
+//   * expose general.architecture for callers that validate model packs
 //   * have no ggml dependency
 //
 // This file is the reader plus a `--check` mode that validates it the way the Python one is

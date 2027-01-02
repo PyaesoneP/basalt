@@ -1,6 +1,6 @@
 // tests/program/logprobs_test.cpp - the P line fields (logprobs.hpp) from a row of kernels::row_logprobs: the pick's
 // value, the alternatives in order, the clamp to 20, a masked value's floor and a row shorter than asked.
-#include "logprobs.hpp"
+#include "next/calc/logprobs.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-using namespace basalt::program::serve;
+using namespace basalt::next;
 using basalt::kernels::kLogprobStride;
 
 static int g_fail = 0;

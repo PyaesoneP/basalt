@@ -9,7 +9,6 @@
 //     build/hc_fused_parity [iters] [T min] [T max] [--tol] [--check-only] [--stress N]
 //
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
-#include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"

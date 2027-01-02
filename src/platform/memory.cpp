@@ -300,7 +300,7 @@ std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_b
     char buf[384];
     if (!resident) {
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); use "
-                                       "--resident-experts or --mmap-experts", mib);
+                                       "--resident-budget-gib", mib);
     } else if (copy_bytes < (1ull << 30)) {
         // a budget of 1 GiB or more would not shrink a copy this small, so it is not offered
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); the resident copy is only "

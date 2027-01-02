@@ -1534,7 +1534,7 @@ class PcieShare(unittest.TestCase):
         engine = DoneLineEngine(tok, "</think>\n\nok", max_context=CTX, done_lines=[
             "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20 25",     # 25 more over PCIe: 20% of 125 routed
             "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20 0",
-            "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20"])       # an older engine
+            "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20"])       # legacy protocol
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             for _ in range(3):
@@ -1654,7 +1654,7 @@ class StartFailureLog(unittest.TestCase):
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None):
                 with self.assertRaises(EngineStartError) as cm:
-                    ProcessEngine("basalt", [], log=str(log))
+                    ProcessEngine("basalt-next", [], log=str(log))
             self.assertEqual(str(cm.exception), "cannot open the pack packs/x")
             self.assertEqual(cm.exception.log, str(log))
 
@@ -1667,7 +1667,7 @@ class StartFailureLog(unittest.TestCase):
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None):
                 with self.assertRaises(EngineStartError) as cm:
-                    ProcessEngine("basalt", [], log=str(log))
+                    ProcessEngine("basalt-next", [], log=str(log))
             self.assertIn("exited before it was ready", str(cm.exception))
 
     def test_a_failed_reload_says_so_and_raises_engine_died(self):
@@ -1691,7 +1691,7 @@ class StartFailureLog(unittest.TestCase):
     def test_the_engines_own_error_is_the_message(self):
         fake = ("import sys\nsys.stderr.write('basalt generate: GPU 0\\n')\n"
                 "sys.stderr.write('basalt error: the experts need 40.0 GiB of RAM, 27.1 GiB is available; use "
-                "--resident-experts or --mmap-experts\\n')\nsys.exit(1)\n")
+                "--resident-budget-gib\\n')\nsys.exit(1)\n")
         with tempfile.TemporaryDirectory() as d:
             script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"
             script.write_text(fake, encoding="utf-8")
@@ -1701,9 +1701,9 @@ class StartFailureLog(unittest.TestCase):
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None):
                 with self.assertRaises(EngineStartError) as cm:
-                    ProcessEngine("basalt", [], log=str(log))
+                    ProcessEngine("basalt-next", [], log=str(log))
             self.assertEqual(str(cm.exception), "the experts need 40.0 GiB of RAM, 27.1 GiB is available; use "
-                                                "--resident-experts or --mmap-experts")
+                                                "--resident-budget-gib")
 
     def test_error_lines(self):
         from serve.engine.progress import engine_error
@@ -2176,7 +2176,7 @@ class CancelledRead(unittest.TestCase):
         last = {"finish": "cancel", "reused": 1000, "prompt_read": 2000}
         self.assertEqual(prompt_tokens_seen(98179, last), 3000)
         self.assertEqual(prompt_tokens_seen(98179, {**last, "finish": "stop"}), 98179)   # read in full: all of it
-        self.assertEqual(prompt_tokens_seen(98179, {"finish": "cancel", "reused": 0}), 98179)   # an older engine
+        self.assertEqual(prompt_tokens_seen(98179, {"finish": "cancel", "reused": 0}), 98179)   # legacy protocol
         self.assertEqual(prompt_tokens_seen(98179, {}), 98179)                          # no DONE at all
         self.assertEqual(prompt_tokens_seen(10, {**last, "prompt_read": 50}), 10)       # never past the prompt
 
@@ -2185,7 +2185,7 @@ class CancelledRead(unittest.TestCase):
         engine = DoneLineEngine(tok, "</think>\n\nok", max_context=CTX, done_lines=[
             "DONE 0 20 400.0 0.0 cancel 0 0 0 0 0 0 0 0.0 8",      # stopped after 8 prompt tokens
             "DONE 4 20 40.0 30.0 stop 0 0 0 0 0 0 0 0.0 20",
-            "DONE 0 20 400.0 0.0 cancel 0 0 0"])                   # an older engine: no read count
+            "DONE 0 20 400.0 0.0 cancel 0 0 0"])                   # no read-count field
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -3691,7 +3691,7 @@ class RestartWindow(unittest.TestCase):
             with mock.patch.object(subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
                 gate.touch()
-                eng = ProcessEngine("basalt", ["--gate", str(gate)])
+                eng = ProcessEngine("basalt-next", ["--gate", str(gate)])
                 try:
                     self.assertEqual(eng.max_context, 4096)
                     self.assertTrue(eng.alive())
@@ -3737,7 +3737,7 @@ class RestartWindow(unittest.TestCase):
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                  mock.patch.object(ProcessEngine, "RESTART_RETRY_S", 0.0):
                 gate.touch()
-                eng = ProcessEngine("basalt", ["--gate", str(gate), "--fail", str(fail)])
+                eng = ProcessEngine("basalt-next", ["--gate", str(gate), "--fail", str(fail)])
                 try:
                     self.assertEqual(eng.max_context, 4096)
                     self.assertEqual(eng.known_ctx, 4096)
@@ -3897,7 +3897,7 @@ class LostStep(unittest.TestCase):
             real = subprocess.Popen
             with mock.patch.object(subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
-                eng = ProcessEngine("basalt", ["--mark", str(mark), "--mode", mode])
+                eng = ProcessEngine("basalt-next", ["--mark", str(mark), "--mode", mode])
                 eng.silence_s = 0.5
                 tok = ByteTokenizer()
                 svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))

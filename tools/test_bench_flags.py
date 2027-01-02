@@ -1,6 +1,6 @@
 """Every flag the engine lists in its help reaches the engine through basalt-bench.
 
-    BASALT_BIN=bin/basalt BASALT_BENCH_BIN=bin/basalt-bench python3 -m unittest tools.test_bench_flags
+    BASALT_BIN=bin/basalt-next BASALT_BENCH_BIN=bin/basalt-bench python3 -m unittest tools.test_bench_flags
 """
 import json
 import os
@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt"))
+ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt-next"))
 BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / "basalt-bench"))
 # bench's own options that share an engine flag's name
 BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu"}
@@ -22,7 +22,7 @@ def engine_flags() -> list[str]:
     return sorted(set(re.findall(r"^\s+(--[a-z0-9][a-z0-9-]*)", out, re.M)))
 
 
-@unittest.skipUnless(ENGINE.is_file() and BENCH.is_file(), "build bin/basalt and bin/basalt-bench first")
+@unittest.skipUnless(ENGINE.is_file() and BENCH.is_file(), "build bin/basalt-next and bin/basalt-bench first")
 class BenchFlags(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -45,12 +45,8 @@ class BenchFlags(unittest.TestCase):
         # Every flag the help lists is one the engine parser accepts; an empty or cut-short list would make the
         # per-flag test vacuous.
         flags = engine_flags()
-        sources = [ROOT / "src/program/cli/arguments.cpp", ROOT / "src/model/rope_flags.cpp", ROOT / "src/model/route_flags.cpp",
-                   *sorted((ROOT / "src/models").glob("*/flags.cpp")),
-                   *sorted((ROOT / "src/models").glob("*/adapter.cpp"))]
-        parsed = {f for s in sources for f in re.findall(r'a == "(--[a-z0-9-]+)"', s.read_text())}
         tables = [ROOT / "src/next/calc/options.cpp", *sorted((ROOT / "src/models").glob("*/next/calc/settings.cpp"))]
-        parsed |= {f for t in tables for f in re.findall(r'^\s+\{"(--[a-z0-9-]+)"', t.read_text(), re.M)}
+        parsed = {f for t in tables for f in re.findall(r'^\s+\{"(--[a-z0-9-]+)"', t.read_text(), re.M)}
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
         for known in ("--spec", "--kv", "--max-context", "--gpu"):
@@ -77,8 +73,8 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--kv") + 1], "f16")
 
     def test_a_switch_does_not_take_the_next_option(self):
-        cmd = self.command("--resident-experts", "-p", "16384", "-t", "prose", "--vram-reserve-mib", "-1")
-        self.assertIn("--resident-experts", cmd)
+        cmd = self.command("--stop-eos", "-p", "16384", "-t", "prose", "--vram-reserve-mib", "-1")
+        self.assertIn("--stop-eos", cmd)
         self.assertNotIn("-p", cmd)
         self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "-1")
 
@@ -93,7 +89,7 @@ class BenchFlags(unittest.TestCase):
         cmd = self.command()
         self.assertNotIn("--spec", cmd)
         self.assertNotIn("--kv", cmd)
-        self.assertNotIn("--resident-experts", cmd)
+        self.assertNotIn("--stop-eos", cmd)
 
     def test_spec_zero_is_passed_when_given(self):
         cmd = self.command("--spec", "0")
@@ -112,7 +108,7 @@ class BenchFlags(unittest.TestCase):
 
     def test_help_lists_the_engine_flags(self):
         r = subprocess.run([str(BENCH), "--help", "--engine", str(ENGINE)], capture_output=True, text=True)
-        self.assertIn("Engine flags (passed to basalt):", r.stdout)
+        self.assertIn("Engine flags (passed to basalt-next):", r.stdout)
         self.assertIn("--max-context", r.stdout)
         self.assertIn("--quality FILE", r.stdout)
         self.assertIn("--smoke", r.stdout)

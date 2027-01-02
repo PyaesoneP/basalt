@@ -8,7 +8,7 @@ target_include_directories(artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(artifact INTERFACE platform warnings)
 
 add_executable(basalt-gguf src/artifact/gguf_reader.cpp)
-target_link_libraries(basalt-gguf PRIVATE artifact models)
+target_link_libraries(basalt-gguf PRIVATE artifact)
 
 add_executable(basalt-dequant src/artifact/dequant.cpp)
 target_link_libraries(basalt-dequant PRIVATE artifact)

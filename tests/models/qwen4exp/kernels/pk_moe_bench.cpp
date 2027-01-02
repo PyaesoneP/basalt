@@ -9,7 +9,6 @@
 // Per layer, reference: hc_fused_read (router, q8_1 rows) -> dec_moe_glue (gate/up, SwiGLU, down) with the shared
 // expert on a side stream -> dec_moe_wait -> dec_moe_combine.  pk: hc_fused_read -> pk_moe_experts with the shared
 // expert on the side stream and its end flagged to the experts kernel.
-#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/iq_kernels.hpp"

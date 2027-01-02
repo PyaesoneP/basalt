@@ -1,6 +1,6 @@
 // include/basalt/program/gpu_select.hpp - which GPU a run uses.
 //
-// The `gpu` setting means the same in the server, the engine, basalt-bench and basalt-probe: one card's number, the first
+// The `gpu` setting means the same in the server, the engine and basalt-bench: one card's number, the first
 // visible card when unset (one warning names the others when there are any). Cards are numbered as nvidia-smi numbers
 // them; under CUDA_VISIBLE_DEVICES the numbers count within that list. The choice is made before any CUDA call and
 // narrows CUDA_VISIBLE_DEVICES to the chosen card, so the engine always runs on device 0. The decisions are pure
@@ -58,7 +58,7 @@ struct StartPlan {
 /// The choice as one JSON line (the engine's --gpu-plan answer, read by the server).
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const StartPlan& plan = {});
 
-/// For a launcher (basalt-bench, basalt-probe): resolves the setting, prints its warning under `label` and narrows the
+/// For a launcher (basalt-bench): resolves the setting, prints its warning under `label` and narrows the
 /// environment the engine inherits, where the chosen card is GPU 0. False with `err` set when it cannot run.
 bool select_gpu(const std::string& text, const char* label, std::string& err);
 

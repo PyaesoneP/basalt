@@ -11,18 +11,8 @@ basalt_test(conversation_load_test cpu SOURCES tests/core/conversation_load_test
 # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
 basalt_test(gguf_split_test cpu
             SOURCES tests/core/gguf_split_test.cpp
-            LIBS artifact model
+            LIBS artifact
             INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-# the adapter registry: lookup by architecture and the refusals of a file it cannot run (synthetic)
-basalt_test(adapter_registry_test cpu
-            SOURCES tests/model/adapter_registry_test.cpp
-            LIBS model
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-# several sessions' windows as one window of segments (header-only, CPU)
-basalt_test(batch_window_test cpu
-            SOURCES tests/model/batch_window_test.cpp
-            LIBS warnings
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 # NVFP4 experts with their activations as two FP4 terms against double-precision math
 basalt_test(fp4_two_terms_test gpu
             SOURCES tests/prefill/fp4_two_terms_test.cpp
@@ -30,8 +20,6 @@ basalt_test(fp4_two_terms_test gpu
             ARGS --no-bench
             SKIP77
             TIMEOUT 300)
-# the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
-basalt_test(adapter_builtin_test gpu SOURCES tests/model/adapter_builtin_test.cpp LIBS models)
 # the two-pass QSA scorer's bound and cut-off rule (no GPU)
 add_executable(qsa_two_pass_test tests/models/qwen4exp/kernels/qsa_two_pass_test.cpp)
 target_include_directories(qsa_two_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -41,6 +29,12 @@ basalt_cpu_test(NAME qsa_two_pass_test COMMAND qsa_two_pass_test)
 add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
 set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
 include(tests/next/tests.cmake)
+# the console's per-slot counts and the expert map's sample (header-only, CPU)
+basalt_test(console_stats_test cpu SOURCES tests/program/console_stats_test.cpp LIBS warnings INCLUDES src include TIMEOUT 60)
+# a sent pick's log probability and the row's likeliest tokens (header-only, CPU)
+basalt_test(logprobs_test cpu SOURCES tests/program/logprobs_test.cpp LIBS warnings INCLUDES src include TIMEOUT 60)
+# where a prompt read from token 0 places the chain's root (header-only, CPU)
+basalt_test(prompt_parts_test cpu SOURCES tests/program/prompt_parts_test.cpp LIBS warnings INCLUDES src include TIMEOUT 60)
 # the logit_bias protocol key: what parses and what is refused (host only)
 add_executable(logit_bias_test tests/core/logit_bias_test.cpp)
 target_include_directories(logit_bias_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -83,12 +77,10 @@ basalt_test(conversation_memory_test cpu
             SOURCES tests/core/conversation_memory_test.cpp src/core/conversation_memory.cpp
             LIBS platform
             INCLUDES include)
-basalt_test(checkpoint_transfer_test gpu SOURCES tests/core/checkpoint_transfer_test.cpp LIBS core SKIP77 TIMEOUT 120)
-basalt_test(region_copy_test gpu SOURCES tests/core/region_copy_test.cpp LIBS core SKIP77 TIMEOUT 120)
 basalt_test(kv_arena_test gpu SOURCES tests/core/kv_arena_test.cpp LIBS core kernels SKIP77 TIMEOUT 60)
 
 string(REPLACE "." "\\." _version_regex "${PROJECT_VERSION}")
-basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
+basalt_cpu_test(NAME version_flag_test COMMAND basalt-next --version)
 set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
 
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
@@ -132,7 +124,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
 basalt_gpu_test(NAME stdin_stop_test
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/stdin_stop_test.py
-                        $<TARGET_FILE:basalt> ${BASALT_STDIN_STOP_MODEL} ${CMAKE_CURRENT_SOURCE_DIR}/data/bench/conv.ids
+                        $<TARGET_FILE:basalt-next> ${BASALT_STDIN_STOP_MODEL} ${CMAKE_CURRENT_SOURCE_DIR}/data/bench/conv.ids
                         ${BASALT_STDIN_STOP_ARGS})
 set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
 endif()
@@ -142,7 +134,7 @@ endif()
 if(BASALT_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)
 basalt_gpu_test(NAME grammar_engine_test
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/grammar_engine_test.py
-                        $<TARGET_FILE:basalt> ${BASALT_GRAMMAR_MODEL} ${BASALT_GRAMMAR_ARGS})
+                        $<TARGET_FILE:basalt-next> ${BASALT_GRAMMAR_MODEL} ${BASALT_GRAMMAR_ARGS})
 set_tests_properties(grammar_engine_test PROPERTIES TIMEOUT 900)
 endif()
 
@@ -151,7 +143,7 @@ endif()
 if(BASALT_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)
 basalt_gpu_test(NAME grammar_batch_test
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/grammar_batch_test.py
-                        $<TARGET_FILE:basalt> ${BASALT_GRAMMAR_MODEL} ${BASALT_GRAMMAR_BATCH_ARGS})
+                        $<TARGET_FILE:basalt-next> ${BASALT_GRAMMAR_MODEL} ${BASALT_GRAMMAR_BATCH_ARGS})
 set_tests_properties(grammar_batch_test PROPERTIES TIMEOUT 1500)
 endif()
 
@@ -160,7 +152,7 @@ endif()
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
 basalt_gpu_test(NAME batch_spec_identity_test
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_spec_identity_test.py
-                        $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+                        $<TARGET_FILE:basalt-next> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
 set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
@@ -169,7 +161,7 @@ endif()
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
 basalt_gpu_test(NAME batch_stop_test
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_stop_test.py
-                        $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+                        $<TARGET_FILE:basalt-next> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
 set_tests_properties(batch_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
@@ -177,7 +169,7 @@ endif()
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
 basalt_gpu_test(NAME reply_checkpoint_test
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/reply_checkpoint_test.py
-                        $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+                        $<TARGET_FILE:basalt-next> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
 set_tests_properties(reply_checkpoint_test PROPERTIES TIMEOUT 600)
 endif()
 
@@ -363,9 +355,6 @@ basalt_test(prefill_stager_direct_test cpu
 # the shared expert tier on a synthetic pack: slots follow a routing stream with an admission threshold (needs a GPU)
 basalt_test(exact_slots_test cpu SOURCES tests/core/exact_slots_test.cpp LIBS warnings INCLUDES include TIMEOUT 60)
 
-# basalt-probe's report: rates block and layout (CPU only)
-basalt_test(probe_report_test cpu SOURCES tests/program/probe_report_test.cpp LIBS engine_session warnings TIMEOUT 60)
-
 # the gpu setting: parsing, the card choice and the roles, over fake card tables (CPU only)
 basalt_test(gpu_select_test cpu SOURCES tests/program/gpu_select_test.cpp LIBS engine_session warnings TIMEOUT 60)
 basalt_test(ppl_gate_test cpu SOURCES tests/program/ppl_gate_test.cpp LIBS engine_session warnings TIMEOUT 60)
@@ -382,29 +371,8 @@ basalt_test(chunk_plan_test cpu
             INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include
             TIMEOUT 60)
 
-# basalt-probe's suggested values: the worker pick, the balance share and the suggestion lines (CPU only)
-basalt_test(probe_derive_test cpu SOURCES tests/program/probe_derive_test.cpp LIBS engine_session warnings TIMEOUT 60)
-
 # the start-up picks for settings left out: the rules and the printed line (CPU only)
 basalt_test(image_loan_test cpu SOURCES tests/program/image_loan_test.cpp LIBS engine_session warnings TIMEOUT 60)
-# the rows a verify window keeps when it ends the reply or not (CPU only)
-basalt_test(reply_rows_test cpu
-            SOURCES tests/program/reply_rows_test.cpp
-            LIBS warnings
-            INCLUDES src/program/serve
-            TIMEOUT 60)
-# the console's per-slot counts and the expert map's sample (CPU only)
-basalt_test(console_stats_test cpu
-            SOURCES tests/program/console_stats_test.cpp
-            LIBS warnings
-            INCLUDES src/program/serve include
-            TIMEOUT 60)
-# a sent pick's log probability and the row's likeliest tokens (CPU only)
-basalt_test(logprobs_test cpu
-            SOURCES tests/program/logprobs_test.cpp
-            LIBS warnings
-            INCLUDES src/program/serve include
-            TIMEOUT 60)
 # the lines the server reads from the engine: the conversation cache's figures and the context-overflow ERR
 basalt_test(protocol_lines_test cpu
             SOURCES tests/program/protocol_lines_test.cpp
@@ -432,7 +400,6 @@ endforeach()
 target_include_directories(grammar_llama_schema_test PRIVATE src/program/grammar)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-basalt_test(pinned_shared_test cpu SOURCES tests/core/pinned_shared_test.cpp LIBS core ${_gpu_runtime_target})
 endif()
 
 basalt_test(loader_test cpu SOURCES tests/core/loader_test.cpp LIBS core ${_gpu_runtime_target})
@@ -472,12 +439,6 @@ basalt_test(draft_policy_test cpu SOURCES tests/spec/draft_policy_test.cpp LIBS 
 add_executable(conv_cache_test tests/program/conv_cache_test.cpp)
 target_include_directories(conv_cache_test PRIVATE include)
 basalt_cpu_test(NAME conv_cache_test COMMAND conv_cache_test)
-# a held conversation met against a prompt, the model's own pieces standing for the same bytes (header-only, CPU)
-basalt_test(prefix_anchor_test cpu SOURCES tests/program/prefix_anchor_test.cpp LIBS warnings INCLUDES src)
-# where a prompt read from token 0 places the chain's root: the system prompt's end, never the reply's header (CPU)
-basalt_test(prompt_parts_test cpu SOURCES tests/program/prompt_parts_test.cpp LIBS warnings INCLUDES src)
-# a round's windows over a batch's rows: each slot's share and the first-fit groups (header-only, CPU)
-basalt_test(batch_plan_test cpu SOURCES tests/program/batch_plan_test.cpp LIBS warnings INCLUDES src include)
 # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
 add_executable(bf16_bits_test tests/kernels/bf16_bits_test.cpp)
 target_include_directories(bf16_bits_test PRIVATE include)

@@ -32,7 +32,7 @@
 #include "basalt/program/host_rates.hpp"
 #include "basalt/program/engine_session.hpp"
 #include "basalt/program/gpu_select.hpp"
-#include "basalt/program/options.hpp"
+#include "basalt/program/defaults.hpp"
 #include "basalt/program/run_info.hpp"
 #include "quality_suite.hpp"
 
@@ -335,7 +335,7 @@ void usage(const std::string& engine) {
     // the engine's flags are defined once, in the engine: print its own help
     std::string bin = engine.empty() ? engine_default() : engine;
     if (!bin.empty() && fs::exists(bin)) {
-        std::printf("\nEngine flags (passed to basalt):\n");
+        std::printf("\nEngine flags (passed to basalt-next):\n");
         std::fflush(stdout);
         if (const auto help = basalt::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
     }
@@ -1123,7 +1123,7 @@ int main(int argc, char** argv) {
                 if (a.empty()) continue;
                 if (f + 1 < kld_flags.size() && kld_flags[f + 1].rfind("--", 0) != 0) {
                     set_arg(qa, a, kld_flags[++f]);
-                } else if (!has_arg(qa, a) && !(a == "--resident-experts" && has_arg(qa, "--mmap-experts"))) {
+                } else if (!has_arg(qa, a)) {
                     qa.push_back(a);
                 }
             }

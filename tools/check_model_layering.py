@@ -79,8 +79,6 @@ fail("shared code names a model or its token ids", hits)
 # A model's widths in shared code: what a name check cannot see. Each allowed file says why.
 WIDTHS = re.compile(r"\b(2560|10240|1382400|1,382,400)\b|\bFF = 640\b|\b48 ?[x*] ?512\b")
 WIDTH_OK = {
-    "include/basalt/program/options.hpp": "2560 MiB, a RAM floor",
-    "src/program/cli/help.cpp": "2560 MiB, a RAM floor",
     "src/next/data/options.hpp": "2560 MiB, a RAM floor",
     "src/next/calc/options.cpp": "2560 MiB, a RAM floor",
     "src/kernels/cuda/gu2.cuh": "a shared kernel's instance for this width; other widths take the other path",

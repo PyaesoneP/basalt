@@ -7,11 +7,13 @@
 #include <variant>
 #include <vector>
 
+#include "basalt/program/defaults.hpp"
+
 namespace basalt::next {
 
 struct Options {
     std::string model, tokens, tokens_file;
-    int64_t max_new = 16, max_context = 8192;
+    int64_t max_new = 16, max_context = basalt::program::kDefaultContext;
     std::string gpu;
     bool help = false, gpu_plan = false, serve = false, stop_eos = false, greedy = false;
     std::string eos_ids;

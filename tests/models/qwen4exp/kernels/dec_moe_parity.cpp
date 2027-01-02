@@ -537,7 +537,7 @@ int main(int argc, char** argv) {
                 const double uc = time_us(s0, 200, [&] { combine_after_wait(d_parts, d_plan, d_sh, d_bo, T); });
                 std::printf("  bench: wait and combine T=%d (%d cpu rows of %d): %.2f us per launch\n", T, nc, n, uc);
             }
-            // the combine waiting for the CPU pool's word itself (verify's call without --wait-stats): the same sums with
+            // the combine waiting for the CPU pool's word itself (verify's call without wait statistics): the same sums with
             // the word there from the start and with the pool's rows and word landing while it waits; cpu_seen holds the ring
             for (int late = 0; late < 2; ++late) {
                 float* d_bo4 = dmal<float>((size_t) MT * H);

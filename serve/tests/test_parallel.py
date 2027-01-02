@@ -803,7 +803,7 @@ class ParallelService(unittest.TestCase):
         e._carry_drafts(carry, True)
         self.assertEqual(e.last["windows"], 7)
         self.assertEqual((e.last["drafts_accepted"], e.last["drafts_offered"]), (20, 40))
-        e._bdone_last("BDONE 0 30 stop 9.0 20 40".split())                           # an older engine: no windows
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40".split())                           # no windows field
         self.assertNotIn("windows", e.last)
 
     def timed_chats(self, texts, gap=0.05, max_tokens=200):

@@ -1,14 +1,14 @@
 // tests/program/console_stats_test.cpp - the console's per-slot counts (console_stats.hpp) and the expert map's sample
 // (core/expert_map.hpp): windows and drafts by position per slot, a round's lookups to every slot in it, a request's
 // start from zero, the lines' text; the sample's spread, determinism and counting.
-#include "console_stats.hpp"
+#include "next/act/console_stats.hpp"
 #include "basalt/core/expert_map.hpp"
 
 #include <cstdio>
 #include <set>
 #include <string>
 
-using namespace basalt::program::serve;
+using namespace basalt::next;
 
 static int g_fail = 0;
 #define CHECK(c)                                                                         \

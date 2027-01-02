@@ -16,7 +16,7 @@ Settings and the expert profile are not in it.
 | Flash-Next, EXL3 | turboderp's EXL3 checkpoint | `convert.py --checkpoint DIR --out PACK` ([details](model-file/qwen38-flash-next.md#flash-next-exl3-pack)) |
 | Flash-Next, NVFP4 | NVIDIA's checkpoint and a base pack | [details](model-file/qwen38-flash-next.md#flash-next-nvfp4-pack) |
 | Flash-Next, GGUF types | Unsloth's GGUF | [below](#from-a-gguf) |
-| Qwen4 A3B, FP8 | Qwen's FP8 checkpoint | `convert.py --checkpoint DIR --out PACK` ([below](#qwen4-35b-a3b-pack)) |
+| Qwen4 A3B, FP8 | Qwen's FP8 checkpoint | `convert.py --checkpoint DIR --out PACK` (format conversion only; not runnable by `basalt-next`) |
 | Mistral 5 Nano | Mistral's release | `convert.py --checkpoint DIR --out PACK` ([below](#mistral-5-pack)) |
 
 The NVFP4 pack of Qwen4 A3B comes from upstream's converter ([Qwen4 A3B](models/qwen4-35b-a3b.md#pack)).
@@ -28,7 +28,9 @@ hyper-connections get 8-bit copies (`hc8`). The n-gram table is read in place fr
 is. The converter writes no drafter. Another A3B pack can lend its own: `append_section` in `tools/model_file.py` adds its four
 `mtp/` sections behind the file's end, and `undo_append` takes them off again.
 
-The pack names itself `qwen4moe`, which only [the older engine](building.md#the-older-engine) starts.
+The pack names itself `qwen4moe`. Full FP8 pack loading is a known unsupported gap in `basalt-next`: the FP8 kernels and format tests
+are present, but there is no complete runtime model entry or pack loader for this format. Use the NVFP4 `qwen4exp` pack for Qwen4 A3B
+with `basalt-next`.
 
 ## Mistral 5 pack
 

@@ -23,7 +23,7 @@ namespace basalt::kernels {
 ///
 /// THE WEIGHT LAYOUT IS THE MANIFEST'S: shape [n_in, n_out] with ne0 = n_in CONTIGUOUS, so row `o` is a
 /// contiguous run of `n_in` bf16 values.  That is the same convention `s_gemv` uses, and it is what
-/// `basalt::core::WeightRef::ne0/ne1` already report.
+/// The model's weight readers use the same row-major layout.
 void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, void* stream);
 
 /// The row-split variant, for the same reason `s_gemv_split` exists: with one thread per output row the

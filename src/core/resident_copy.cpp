@@ -3,7 +3,6 @@
 #include "basalt/core/resident_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/loader.hpp"
-#include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"

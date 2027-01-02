@@ -14,5 +14,7 @@ basalt_test(read_plan_test cpu SOURCES tests/next/read_plan_test.cpp LIBS next_c
 basalt_test(options_test cpu SOURCES tests/next/options_test.cpp LIBS next_calc core warnings)
 # the server's decisions: request lines, what of a prompt is held and read, a reply window by window, pictures, its lines
 basalt_test(serving_test cpu SOURCES tests/next/serving_test.cpp LIBS next_calc grammar warnings)
+# calculations shared with the old serving area, now owned by next
+basalt_test(shared_calculations_test cpu SOURCES tests/next/shared_calculations_test.cpp LIBS next_calc warnings)
 # a conversation parked in RAM and on disk and put back, its caches a model of a card's
 basalt_test(parking_test gpu SOURCES tests/next/parking_test.cpp LIBS next_act warnings)

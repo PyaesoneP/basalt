@@ -1,6 +1,6 @@
 """Score a Basalt pack against the reference through the engine's `score=N score_top=K` serve mode.
   basalt_score.py --pack FILE.basalt --ref ref.safetensors --out DIR [--smoke] [--top 256] [--engine BIN] [--gpu 0]
-Starts `basalt --serve --ppl-out DIR/rows.txt`, sends one `GEN 1 score=0 score_top=K <ids>` per conversation (the
+Starts `basalt-next --serve --ppl-out DIR/rows.txt`, sends one `GEN 1 score=0 score_top=K <ids>` per conversation (the
 whole stream is teacher-forced, so every reference row exists), splits the rows file per conversation by byte offset
 and writes DIR/conv_NNNN.txt. Then: score.py REF --basalt DIR/conv_*.txt [--smoke]."""
 import argparse, os, subprocess, sys, time
@@ -10,7 +10,7 @@ from common import smoke_convs
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True); ap.add_argument("--ref", required=True); ap.add_argument("--out", required=True)
 ap.add_argument("--smoke", action="store_true"); ap.add_argument("--top", type=int, default=256)
-ap.add_argument("--engine", default=str(Path(__file__).resolve().parents[2] / "bin" / "basalt"), help="the basalt binary (default: bin/basalt in the repo)"); ap.add_argument("--gpu", default="0")
+ap.add_argument("--engine", default=str(Path(__file__).resolve().parents[2] / "bin" / "basalt-next"), help="the basalt-next binary (default: bin/basalt-next in the repo)"); ap.add_argument("--gpu", default="0")
 ap.add_argument("--max-context", type=int, default=5120); ap.add_argument("--ppl-t", type=int, default=16); ap.add_argument("--limit", type=int)
 a = ap.parse_args()
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):

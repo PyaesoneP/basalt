@@ -24,8 +24,7 @@ docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
 
 - `/data` holds `basalt_config.json` and takes each model's log and parked conversations. The packs go on `/models`, and the config names
   them there (`/models/<pack>.basalt`).
-- The entrypoint is `basalt serve --config /data/basalt_config.json --host 0.0.0.0`, which starts [the older
-  engine](building.md#the-older-engine). For this one, give each model entry `"engine-bin": "/opt/basalt/bin/basalt-next"`.
+- The entrypoint is `basalt-next serve --config /data/basalt_config.json --host 0.0.0.0`.
 - Arguments after the image name follow the entrypoint. Give `--api-key` when others can reach the port.
 - The served port is `server.port` (8080), and the mapped port has to match it.
 

@@ -2,7 +2,7 @@
 // pre-tokenizer, the `<tool_call><function=...>` tool-call form and the names of its special tokens.
 #pragma once
 
-#include "basalt/model/adapter.hpp"
+#include "basalt/program/token_names.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 
 #include <cstddef>
@@ -32,7 +32,7 @@ inline grammar::ToolForm qwen_tool_form() {
 }
 
 /// The end-of-turn, turn, image-pad and video-pad tokens.
-inline model::TokenNames qwen_token_names() {
+inline TokenNames qwen_token_names() {
     return {{"<|endoftext|>", "<|im_end|>"}, "<|im_start|>", "<|image_pad|>", "<|video_pad|>", "assistant"};
 }
 

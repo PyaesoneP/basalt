@@ -4,7 +4,6 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
-#include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/file.hpp"

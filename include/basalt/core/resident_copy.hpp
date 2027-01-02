@@ -41,7 +41,7 @@ public:
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open as a
     /// fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
-    /// The resident RAM mode (`--resident-experts`, `--resident-cpu-experts`):
+    /// The resident RAM mode (`--resident-budget-gib`):
     ///   - `pin`: page-locked and mapped (`cudaHostAlloc`), so the prompt path copies it by DMA and the verify window
     ///     may read a share of the misses over PCIe; when the driver refuses, ordinary memory locked in the working set
     ///     instead.  `pin = false` is ordinary pageable memory.
@@ -54,7 +54,7 @@ public:
     /// `rank` order (the expert profile: the hottest after the GPU cache's), are copied; the rest stay on the mapped
     /// files (the SSD tier).  No lend region then (a lent slot's expert is read from the files).
     /// `budget_bytes` = `kResidentWhatFits` is that path sized by the RAM alone (ram_tier_room of the available RAM and
-    /// the headroom) - the soft --resident-experts mode's second try when the whole complement does not fit; false when
+    /// the headroom) - the soft mode's second try when the whole complement does not fit; false when
     /// not even one expert fits.
     static constexpr uint64_t kResidentWhatFits = ~0ull;
     bool pin_cache_complement(

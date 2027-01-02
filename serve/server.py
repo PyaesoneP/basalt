@@ -1,12 +1,12 @@
 """OpenAI, Anthropic and Responses endpoints over engines that map token ids to tokens, one model loaded at a time.
 
-    basalt serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0] [--api-key KEY] ...
-    python -m serve.server --model FILE.basalt --engine-bin bin/basalt ...
+    basalt-next serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0] [--api-key KEY] ...
+    python -m serve.server --model FILE.basalt --engine-bin bin/basalt-next ...
     python -m serve.server --config config.json          (each entry of its "models" is one model)
     python -m serve.server --mock-engine --port 8080
 
 The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel)` -> token ids. ProcessEngine keeps
-one `basalt --serve` process resident; MockEngine is a scripted stand-in for tests. Prompts that do not fit the
+one `basalt-next --serve` process resident; MockEngine is a scripted stand-in for tests. Prompts that do not fit the
 context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
@@ -146,7 +146,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     except ValueError as e:
         fail(str(e))
     if not a.mock_engine and not (a.model and a.engine_bin):
-        fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+        fail("the server needs --model and the engine binary: run it as basalt-next serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         fail("engine flags need --model")
     pack = bool(a.model) and not (a.mock_engine and a.config)   # the scripted engine of a config file reads no model files
@@ -522,7 +522,7 @@ def announcer(s: Service, m, multi: bool):
             if not m.mock_engine:
                 warn_tight_ram(engine.info.get("arena_mib"))
             if getattr(engine, "batch", 0):
-                print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"), flush=True)
+                print(tagged("slots", slots_text(engine.batch, engine.max_context) + ", others queue"), flush=True)
         print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                 f"images={'on' if s.vision else 'off'}"), flush=True)
         # with image input on, whether video works too: the encoder's own word (FFmpeg found or not)

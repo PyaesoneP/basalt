@@ -32,10 +32,3 @@ Turns also keep each reply independent of the others: a window never holds anoth
 `turn_is_over`, the slot commands and the reports are calculations with tests in `serving_test`; saving and restoring rows has
 `parking_test`. `tools/batch_identity.py ENGINE --model PACK --slots 2,4` runs prompts alone and then together and compares the
 tokens.
-
-## The older engine
-
-`bin/basalt` runs the rows of all slots in one pass. Its window is a list of segments, one a conversation: consecutive rows
-with that conversation's positions, caches and running state (`model/batch_window.hpp`, `kernels/window_segs.hpp`). A row's result
-may not depend on the other rows of its window, which `--diag-batch-check` verifies (`model/batch_check.hpp`). The model's session
-derives from `model::BatchSession` (`model/batch_driver.hpp`), and `src/program/serve/batch_round.cpp` schedules the rounds.

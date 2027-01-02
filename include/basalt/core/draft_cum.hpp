@@ -8,7 +8,6 @@
 // Only what is proposed changes: acceptance and outputs stay exact.
 #pragma once
 
-#include "basalt/core/diag.hpp"
 
 #include <cmath>
 

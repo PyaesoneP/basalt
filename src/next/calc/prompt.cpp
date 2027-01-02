@@ -2,8 +2,8 @@
 #include "next/calc/prompt.hpp"
 
 #include "basalt/program/conv_cache.hpp"
-#include "program/serve/prefix_anchor.hpp"
-#include "program/serve/prompt_parts.hpp"
+#include "next/calc/prefix_anchor.hpp"
+#include "next/calc/prompt_parts.hpp"
 
 #include <algorithm>
 
@@ -30,7 +30,6 @@ Resume resume_point(const Text* live, const std::vector<const Text*>& checkpoint
 
 Respelled respelled(const Text& held, const Text& prompt, int64_t want, int64_t context,
                     const std::function<std::string_view(int32_t)>& bytes) {
-    using namespace program::serve;
     Respelled out;
     if (!held.images.empty() || !prompt.images.empty() || held.steered != prompt.steered) return out;
     const int64_t n = (int64_t) prompt.ids.size();
@@ -54,7 +53,7 @@ TurnStops turn_stops(const Text& prompt, int64_t resume, int64_t reply, const To
     s.turn = t.turn_is_users && end - 1 > resume ? end - 1 : turn_before(end);
     if (s.turn > 0 && t.tail_role >= 0)   // a short turn the server adds before the reply stays out
         if (const int64_t tail = turn_before(s.turn); tail > 0 && ids[(size_t) tail + 1] == t.tail_role) s.turn = tail;
-    if (resume == 0) s.root = program::serve::root_boundary(ids, s.turn, t.turn, t.reply_role, least_root);
+    if (resume == 0) s.root = root_boundary(ids, s.turn, t.turn, t.reply_role, least_root);
     if (!prompt.images.empty()) {
         int64_t at = prompt.images.back().start;
         while (at < n && (ids[(size_t) at] == t.image_pad || (t.video_pad >= 0 && ids[(size_t) at] == t.video_pad))) ++at;

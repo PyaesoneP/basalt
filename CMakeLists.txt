@@ -59,7 +59,6 @@ set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
 # flags (set_source_files_properties) reach only the targets of their own directory scope, and paths stay relative to
 # this directory.
 include(src/artifact/artifact.cmake)
-include(src/model/model.cmake)
 include(src/core/core.cmake)
 include(src/kernels/kernels.cmake)
 include(src/spec/spec.cmake)
