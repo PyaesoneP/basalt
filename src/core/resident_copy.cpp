@@ -117,6 +117,8 @@ bool ResidentCopy::pin_cache_complement(
     return finish_complement(loader.unbuffered(), err);
 }
 
+void ResidentCopy::abort_cache_complement() { release_complement(); }
+
 bool ResidentCopy::plan_cache_complement(
     LoadPlan& load_plan, const CardExperts& held, std::string& err, bool pin,
     int64_t lend_from_slot,

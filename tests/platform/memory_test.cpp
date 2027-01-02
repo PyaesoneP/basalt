@@ -199,21 +199,22 @@ int drop_view_cases() {
     std::filesystem::remove(path, ec);
     return fail;
 }
-// The watchdog's line: advice names a setting only when it could reduce RAM use.
+// The watchdog's line: cache advice only when that cache is active; otherwise name other programs.
 int exhausted_message_cases() {
     using basalt::platform::ram_exhausted_message;
     int fail = 0;
     const uint64_t margin = gib(4.0);
-    struct Case { const char* what; bool resident; double copy_gib; const char* advice; };
+    struct Case { const char* what; bool resident; double copy_gib; const char* advice; bool direct_cache; };
     const Case cases[] = {
-        {"mapped experts, nothing resident", false, 0.0, "--direct-cache-gib"},
-        {"tiny resident copy", true, 0.008, "resident copy is only"},
-        {"empty resident copy", true, 0.0, "resident copy is only"},
-        {"large resident copy", true, 60.0, "--resident-budget-gib 57"},
-        {"reserve consumes the copy", true, 1.0, "--resident-budget-gib 0"},
+        {"mapped experts, nothing resident", false, 0.0, "--direct-cache-gib", true},
+        {"no cache, other programs", false, 0.0, "other programs are probably using the memory", false},
+        {"tiny resident copy", true, 0.008, "resident copy is only", false},
+        {"empty resident copy", true, 0.0, "resident copy is only", false},
+        {"large resident copy", true, 60.0, "--resident-budget-gib 57", false},
+        {"reserve consumes the copy", true, 1.0, "--resident-budget-gib 0", false},
     };
     for (const Case& c : cases) {
-        const std::string m = ram_exhausted_message(gib(1.0), c.resident, gib(c.copy_gib), margin);
+        const std::string m = ram_exhausted_message(gib(1.0), c.resident, gib(c.copy_gib), margin, c.direct_cache);
         const bool adds_copy = !c.resident && m.find("use --resident-budget-gib") != std::string::npos;
         const bool ok = m.find(c.advice) != std::string::npos && !adds_copy && m.find("1024 MiB free") != std::string::npos;
         std::printf("ram message %-56s -> %s%s\n", c.what, m.c_str(), ok ? "" : "   <-- WRONG");

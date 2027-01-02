@@ -72,6 +72,8 @@ public:
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool allow_empty = false);
     bool finish_complement(bool unbuffered, std::string& err);
+    /// Abandon a planned copy after a failed plan, read, or finish. The caller reports no copy with a zero byte count.
+    void abort_cache_complement();
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
     uint64_t pin_pending() const;
