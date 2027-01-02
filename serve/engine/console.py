@@ -1,4 +1,4 @@
-"""The engine's console lines, sent once the server asks with STATS (src/program/serve/console_stats.hpp), and what
+"""The engine's console lines, sent once the server asks with STATS (src/next/act/console_stats.hpp), and what
 /slots and /metrics show of them.
 
     XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...

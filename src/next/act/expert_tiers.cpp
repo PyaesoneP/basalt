@@ -2,8 +2,10 @@
 #include "next/act/expert_tiers.hpp"
 
 #include "basalt/core/expert_tier_plans.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "next/calc/memory.hpp"
 #include "next/calc/program.hpp"
 
@@ -27,6 +29,7 @@ ExpertTiers::ExpertTiers(Device& card, core::FileExpertSource& src, BlobCopier& 
       tier_(open_tier(m_.layers, m_.experts, m_.live, even_slots(0, 0), {}).tier), granule_(core::vmm::granularity()),
       heat_(tier_.slot_of.size(), 0.0), recent_(tier_.slot_of.size(), 0.f),
       places_in_ranking_(places_in(ranking_, m_.layers, m_.experts)) {
+    platform::watch_resident_ram(src_.ram().complement_ready(), src_.ram().resident_bytes(), src_.app_cache_on());
     publish();
 }
 
@@ -280,21 +283,39 @@ uint64_t ExpertTiers::ram_room(uint64_t headroom) const {
 }
 
 bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
+    core::ResidentCopy& ram = src_.ram();
+    platform::watch_resident_ram(ram.complement_ready(), ram.resident_bytes(), src_.app_cache_on());
     if (ranking_.empty()) {
         basalt::log::warn(m_.tag, "--resident-budget-gib needs an expert profile: no RAM expert tier");
         return false;
     }
     const Clock::time_point t0 = Clock::now();
     std::string err;
-    core::ResidentCopy& ram = src_.ram();
     if (follows()) ram.set_spares(following_.most * kMoreSwaps);
     core::CardExperts held{tier_.slots, tier_.slot_of, true, {}};
     for (int64_t s = 0; s < tier_.slots; ++s) held.at.push_back(base() + tier_.at[(size_t) s]);
     // (RAM with room to spare keeps the experts of slots that are lent too)
-    if (!ram.pin_cache_complement(held, err, true, first_lent(tier_), headroom, budget, &ranking_)) {
+    core::LoadPlan reads;
+    const auto abort = [&] {
+        ram.abort_cache_complement();
+        platform::watch_resident_ram(false, 0, src_.app_cache_on());
+    };
+    bool opened = ram.plan_cache_complement(reads, held, err, true, first_lent(tier_), headroom, budget, &ranking_);
+    if (!opened) {
+        abort();
+    } else {
+        // The plan has allocated and sized the copy; its reads and pinning happen in the loader.
+        platform::watch_resident_ram(ram.complement_ready(), ram.resident_bytes(), src_.app_cache_on());
+        core::Loader loader;
+        opened = loader.run(reads, err);
+        if (opened) opened = ram.finish_complement(loader.unbuffered(), err);
+        if (!opened) abort();
+    }
+    if (!opened) {
         basalt::log::warn(m_.tag, "no RAM expert tier (%s): the rest are read from the pack", err.c_str());
         return false;
     }
+    platform::watch_resident_ram(ram.complement_ready(), ram.resident_bytes(), src_.app_cache_on());
     basalt::log::info(m_.tag, "RAM expert tier: %.2f GiB of experts in page-locked RAM (%.1f%%), read in %.1f s", gib(ram.resident_bytes()),
                       100.0 * (double) ram.resident_bytes() / (double) src_.expert_bytes(), ms_since(t0) / 1000.0);
     if (t_.ram == nullptr) return false;

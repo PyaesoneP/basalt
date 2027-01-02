@@ -1,11 +1,5 @@
 # qwen4exp's tests and parity programs.
 
-# which --kv formats run with batch slots, and the refusal for the rest (host only)
-basalt_test(qwen4exp_kv_batch_test cpu
-            SOURCES tests/models/qwen4exp/cli/kv_batch_test.cpp
-            LIBS warnings
-            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src)
-
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 basalt_test(qsa_prompt_attn_parity gpu
             SOURCES tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
@@ -25,15 +19,15 @@ basalt_test(qsa_topk_active_parity gpu
 
 basalt_test(file_expert_source_test cpu
             SOURCES tests/core/file_expert_source_test.cpp
-            LIBS model_qwen4exp_engine
+            LIBS core tiers
             TIMEOUT 60)
-basalt_test(read_ahead_test cpu SOURCES tests/core/read_ahead_test.cpp LIBS model_qwen4exp_engine)
+basalt_test(read_ahead_test cpu SOURCES tests/core/read_ahead_test.cpp LIBS core tiers)
 basalt_cpu_test(NAME read_ahead_test_small COMMAND read_ahead_test small)
 basalt_cpu_test(NAME read_ahead_test_plain COMMAND read_ahead_test plain)
 basalt_cpu_test(NAME read_ahead_test_plain_small COMMAND read_ahead_test small plain)
 set_tests_properties(read_ahead_test read_ahead_test_small read_ahead_test_plain read_ahead_test_plain_small
                      PROPERTIES TIMEOUT 60)
-basalt_test(ram_rerank_test cpu SOURCES tests/core/ram_rerank_test.cpp LIBS model_qwen4exp_engine TIMEOUT 60)
+basalt_test(ram_rerank_test cpu SOURCES tests/core/ram_rerank_test.cpp LIBS core tiers TIMEOUT 60)
 basalt_gpu_test(NAME ram_rerank_swap_test COMMAND ram_rerank_test swap)
 set_tests_properties(ram_rerank_swap_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 if(BASALT_EXL3)
@@ -46,82 +40,51 @@ endif()
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)
 basalt_test(expert_profile_save_test cpu
             SOURCES tests/core/expert_profile_save_test.cpp
-            LIBS model_qwen4exp_engine
+            LIBS core tiers
             TIMEOUT 60)
 
-# the shape check over a synthetic weight table: the canonical shapes pass, one wrong dimension or form fails
-basalt_test(layout_check_test cpu SOURCES tests/core/layout_check_test.cpp LIBS model_qwen4exp_engine core)
 # the expert layout text: real models' layouts and the refusals
 add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
-target_link_libraries(expert_layout_test PRIVATE model_qwen4exp_engine)
+target_link_libraries(expert_layout_test PRIVATE core tiers)
 basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
 set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
-basalt_test(conversation_validation_test cpu
-            SOURCES tests/core/conversation_validation_test.cpp
-            LIBS model_qwen4exp_engine)
-set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
 # the disk tier: write, match, cut reads (queued and from the file, in a fresh store), corruption, identity, budget
-basalt_test(conversation_store_test cpu SOURCES tests/core/conversation_store_test.cpp LIBS model_qwen4exp_engine)
+basalt_test(conversation_store_test cpu SOURCES tests/core/conversation_store_test.cpp LIBS core tiers)
 set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
-# The transfer-failure paths are reached by GNU ld's --wrap, which symbolizes the runtime calls.
-add_executable(conversation_transfer_test tests/core/conversation_validation_test.cpp)
-target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
-target_link_options(conversation_transfer_test PRIVATE
--Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
--Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError)
-target_link_libraries(conversation_transfer_test PRIVATE model_qwen4exp_engine)
-basalt_cpu_test(NAME conversation_transfer_test COMMAND conversation_transfer_test)
-set_tests_properties(conversation_transfer_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
-basalt_test(conversation_snapshot_test gpu
-            SOURCES tests/core/conversation_snapshot_test.cpp
-            LIBS model_qwen4exp_engine
-            SKIP77
-            TIMEOUT 120)
-# the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, the hc8 table
-basalt_test(model_file_test cpu SOURCES tests/core/model_file_test.cpp LIBS model_qwen4exp_engine TIMEOUT 60)
-# the elastic-KV regrow publishes only refills whose copies landed (host only)
-add_executable(qwen4exp_regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
-target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(qwen4exp_regrow_refill_test PRIVATE warnings)
-basalt_cpu_test(NAME qwen4exp_regrow_refill_test COMMAND qwen4exp_regrow_refill_test)
-# a PLE key held unquantized in the dense index stays in the arena; a quantized key row loads as before
-basalt_test(native_dense_ple_key_test gpu
-            SOURCES tests/core/native_dense_ple_key_test.cpp
-            LIBS model_qwen4exp_engine models
-            SKIP77
-            TIMEOUT 60)
+# the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, and the hc8 table
+basalt_test(model_file_test cpu SOURCES tests/core/model_file_test.cpp LIBS model_file artifact kernels_cpu TIMEOUT 60)
 # per-layer admission on a sized cache starts each layer in its own range
 basalt_test(expert_cache_per_layer_test gpu
             SOURCES tests/core/expert_cache_per_layer_test.cpp
-            LIBS model_qwen4exp_engine
+            LIBS core tiers
             SKIP77
             TIMEOUT 60)
 basalt_test(expert_cache_segmented_test gpu
             SOURCES tests/core/expert_cache_segmented_test.cpp
-            LIBS model_qwen4exp_engine
+            LIBS core tiers
             SKIP77
             TIMEOUT 60)
 # a failed batch fill drains the accepted copies before a slot is reused (fault injection)
 add_executable(expert_cache_fill_failure_test tests/core/expert_cache_fill_failure_test.cpp)
-target_link_libraries(expert_cache_fill_failure_test PRIVATE model_qwen4exp_engine)
+target_link_libraries(expert_cache_fill_failure_test PRIVATE core tiers)
 target_link_options(expert_cache_fill_failure_test PRIVATE
   -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize)
 _basalt_labelled_test(gpu NAME expert_cache_fill_failure_test COMMAND expert_cache_fill_failure_test)
 set_tests_properties(expert_cache_fill_failure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 basalt_test(file_expert_homes_test gpu
             SOURCES tests/core/file_expert_homes_test.cpp
-            LIBS model_qwen4exp_engine
+            LIBS core tiers
             SKIP77
             TIMEOUT 120)
 basalt_test(file_expert_repin_test gpu
             SOURCES tests/core/file_expert_repin_test.cpp
-            LIBS model_qwen4exp_engine
+            LIBS core tiers
             SKIP77
             TIMEOUT 120)
 
 basalt_gpu_test(NAME generate_prompt_test
               COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/generate_prompt_test.py
-                      --engine $<TARGET_FILE:basalt>
+                      --engine $<TARGET_FILE:basalt-next>
                       --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen3.8-FN-NVFP4.basalt)
 set_tests_properties(generate_prompt_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
@@ -160,14 +123,13 @@ basalt_gpu_test(NAME dec_commit_lazy COMMAND dec_commit_parity --lazy)
 # the prompt path's chunked DeltaNet recurrence against the token-serial kernel before it and a double-precision
 # CPU reference, output and state (GPU, synthetic, no model; --bench adds timings)
 add_executable(gdn_chunk_parity tests/models/qwen4exp/prefill/gdn_chunk_parity.cu)
-target_link_libraries(gdn_chunk_parity PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+target_link_libraries(gdn_chunk_parity PRIVATE model_qwen4exp_prompt_kernels kernels ${_gpu_runtime_target})
 target_include_directories(gdn_chunk_parity PRIVATE ${CMAKE_SOURCE_DIR}/include)
 basalt_gpu_test(NAME gdn_chunk_parity COMMAND gdn_chunk_parity)
-# the hyper-connection reads and prompt-path products on matrices held only as 8-bit copies
-# against the bf16 ones (GPU, synthetic, no model; --bench adds timings)
+# the hyper-connection reads on matrices held only as 8-bit copies against the BF16 ones (GPU, synthetic, no model)
 basalt_test(hc8_parity gpu
             SOURCES tests/models/qwen4exp/kernels/hc8_parity.cpp
-            LIBS model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target}
+            LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories})
 # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the separate launches (GPU, synthetic,
 # no model; --bench adds timings of a window's calls in a graph)
@@ -330,7 +292,7 @@ endif()
 # INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
 basalt_test(kv_q8_parity gpu
             SOURCES tests/models/qwen4exp/kernels/kv_q8_parity.cpp
-            LIBS model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target}
+            LIBS model_qwen4exp_prompt_kernels model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories})
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
@@ -432,75 +394,24 @@ basalt_test(s2_expert_grouped_parity gpu
             LIBS model_qwen4exp_kernels ${_gpu_runtime_target}
             INCLUDES ${_gpu_include_directories}
             ARGS --selftest)
-# a prompt loan's table work: the re-lend split and the routed experts' trades, on a model of the cache (CPU only)
-basalt_test(loan_moves_test cpu
-            SOURCES tests/program/loan_moves_test.cpp src/models/qwen4exp/serve/loan_moves.cpp
-            LIBS warnings
-            INCLUDES include src/models/qwen4exp/serve
-            TIMEOUT 60)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
 target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
-# a token's dense prompt product at its full window width against the same rows in narrower and wider batches
-basalt_test(prefill_width_qwen4exp_test gpu
-            SOURCES tests/cuda/prefill_width_test.cpp
-            LIBS model_qwen4exp_prefill ${_gpu_runtime_target}
-            SKIP77
-            TIMEOUT 300)
-# the fused int8 experts against a double-precision reference and the MMQ path (exit 77 without int8 tensor cores)
-basalt_test(prefill_fused_moe_test gpu
-            SOURCES tests/models/qwen4exp/prefill/prefill_fused_moe_test.cpp
-            LIBS model_qwen4exp_moe_fused ${_gpu_runtime_target}
-            SKIP77
-            TIMEOUT 300)
-# the same for the native packs' formats (IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL)
-basalt_test(prefill_fused_iq_test gpu
-            SOURCES tests/models/qwen4exp/prefill/prefill_fused_iq_test.cpp
-            LIBS model_qwen4exp_moe_fused ${_gpu_runtime_target}
-            SKIP77
-            TIMEOUT 600)
-add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
-target_include_directories(prefill_pinned_copy_test PRIVATE src)
-basalt_cpu_test(NAME prefill_pinned_copy_test COMMAND prefill_pinned_copy_test)
 # the prompt path's routed-entry histogram against a host count
 basalt_test(prefill_route_count_test gpu
             SOURCES tests/models/qwen4exp/prefill/prefill_route_count_test.cpp
-            LIBS model_qwen4exp_prefill ${_gpu_runtime_target}
+            LIBS model_qwen4exp_prompt_kernels ${_gpu_runtime_target}
             SKIP77
             TIMEOUT 120)
-# a layer-major prompt read's groups of chunks
-basalt_test(layer_major_groups_test cpu
-            SOURCES tests/models/qwen4exp/prefill/layer_major_groups_test.cpp
-            LIBS model_qwen4exp_prefill ${_gpu_runtime_target})
-# the prompt path's buffer layout against its sizing (no device memory), once per expert layout
-add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
-target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
-foreach(_mode nvfp4 mixed kquant q2)
-basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
-set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-endforeach()
 # MMQ for the K-quant experts against the FP16 dequant + cuBLAS path and a double-precision reference (--bench: timings)
 basalt_test(prefill_mmq_iq1s_test gpu
             SOURCES tests/cuda/prefill_mmq_iq1s_test.cpp
-            LIBS model_qwen4exp_prefill mmq kernels ${_gpu_runtime_target}
+            LIBS mmq kernels ${_gpu_runtime_target}
             SKIP77
             TIMEOUT 600)
-basalt_test(prefill_mmq_kq_test gpu
-            SOURCES tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
-            LIBS model_qwen4exp_prefill mmq model_qwen4exp_kernels ${_gpu_runtime_target}
-            SKIP77
-            TIMEOUT 600)
-
-# the hc up product fused with the mix against cuBLAS + gr_mix_r (bitwise) and a double-precision reference
-basalt_test(prefill_hc_up_mix_test gpu
-            SOURCES tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp
-            LIBS model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target}
-            ARGS --no-bench
-            SKIP77
-            TIMEOUT 300)
 # the SwiGLU epilogue's branch-free SiLU quotient against the plain expression on every float (built as the product is)
 add_executable(silu_parity tests/kernels/silu_parity.cu)
 set_target_properties(silu_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

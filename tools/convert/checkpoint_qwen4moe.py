@@ -365,7 +365,7 @@ def build(a, Job, fingerprint, die) -> None:
         ck = C.Checkpoint(a.checkpoint)
         check_config(ck)
         dense_src = C.CheckpointDense(ck, q6k=True, compat_bf16=a.compat_bf16, v_heads=32, mat_bf16=True, native_dtype=True)
-        # the head and the token embedding are read through the GGUF view (NativeHead, NativeEmbed); every other
+        # the head and the token embedding are read through the GGUF view; every other
         # tensor is in the dense pool only (one copy each)
         for n in ("token_embd.weight", "output.weight"):
             dense_src.tensors[n].served = True

@@ -23,7 +23,6 @@
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/core/diag.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>

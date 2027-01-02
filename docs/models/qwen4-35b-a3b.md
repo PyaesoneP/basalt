@@ -11,8 +11,9 @@ table in Q8_0. Its metadata
 names it `qwen4exp`. The converter in this repository does not write it; upstream's does, from Qwen's BF16 checkpoint
 ([jesdga95/basalt](https://github.com/jesdga95/basalt)). The optional DFlash section such a pack may have is not used.
 
-The converter here writes Qwen's FP8 checkpoint as it is ([model file](../model-file.md#qwen4-35b-a3b-pack)). That pack names itself
-`qwen4moe`, and only [the older engine](../building.md#the-older-engine) starts it.
+The converter here also writes Qwen's FP8 checkpoint as it is ([model file](../model-file.md#qwen4-35b-a3b-pack)). That pack names itself
+`qwen4moe`. Full FP8 pack loading is a known unsupported gap in `basalt-next`: the FP8 kernels and format tests are present, but the pack
+is not a supported runtime input. Use the NVFP4 pack above.
 
 ## Settings for 12 GB of VRAM and 32 GB of RAM
 
@@ -49,7 +50,9 @@ Against the BF16 model with the [quality suite](../precision/quality-suite.md), 
 | Pack | Scored with | KLD | Same first choice | PPL ratio |
 | --- | --- | --- | --- | --- |
 | NVFP4 | an upstream build | 0.0894 ± 0.0045 | 92.86 ± 0.27% | 1.0670 ± 0.0035 |
-| FP8 | the older engine | 0.0372 ± 0.0020 | 95.55 ± 0.18% | 1.0107 ± 0.0008 |
+| FP8 | the previous engine | 0.0372 ± 0.0020 | 95.55 ± 0.18% | 1.0107 ± 0.0008 |
+
+The FP8 row is a historical measurement, not a `basalt-next` result.
 
 `basalt-next` agrees with the upstream build on the smoke slice (13,288 rows of the NVFP4 pack): 0.0727 against 0.0734, 93.6%
 against 93.7%.

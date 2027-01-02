@@ -2,7 +2,7 @@
 #include "next/calc/turns.hpp"
 
 #include "basalt/kernels/sampler.hpp"
-#include "program/serve/logprobs.hpp"
+#include "next/calc/logprobs.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -59,7 +59,7 @@ std::string slot_lines(int slot, const int32_t* picks, const Sent& s, const floa
     for (int i = 0; i < s.count; ++i) {
         const int32_t id = picks[s.first + i];
         if (logprobs != nullptr)
-            out += std::format("BP {}{}\n", slot, program::serve::logprob_fields(logprobs + (size_t) i * kernels::kLogprobStride, id, top));
+            out += std::format("BP {}{}\n", slot, logprob_fields(logprobs + (size_t) i * kernels::kLogprobStride, id, top));
         ids += std::format(" {}", id);
     }
     return out + ids + "\n";

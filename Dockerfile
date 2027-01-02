@@ -15,7 +15,7 @@
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
 # binary finds its install root as the directory above itself, and reads the
 # expert profiles from <install root>/data/profiles, execs the python of
-# <install root>/.venv for `basalt serve` and looks for the basalt-vision
+# <install root>/.venv for `basalt-next serve` and looks for the basalt-vision
 # sidecar beside itself. The top directory is the same fixed path in both stages
 # because the venv's own scripts name it absolutely.
 #
@@ -78,4 +78,4 @@ ENV HOME=/data \
 # server.port (8080) and the host mapping has to match it.
 EXPOSE 8080
 
-ENTRYPOINT ["basalt", "serve", "--config", "/data/basalt_config.json", "--host", "0.0.0.0"]
+ENTRYPOINT ["basalt-next", "serve", "--config", "/data/basalt_config.json", "--host", "0.0.0.0"]

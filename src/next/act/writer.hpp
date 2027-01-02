@@ -7,7 +7,7 @@
 #include "next/act/engine.hpp"
 #include "next/act/job.hpp"
 #include "next/act/window_log.hpp"
-#include "program/serve/console_stats.hpp"
+#include "next/act/console_stats.hpp"
 
 #include <vector>
 
@@ -24,7 +24,7 @@ public:
     /// Its next window: the tokens go out, and the drafts for the one after it are made meanwhile.
     void step(Job& j, Writing& s);
 
-    program::serve::ConsoleStats& console() { return console_; }
+    ConsoleStats& console() { return console_; }
     void tell_console(bool now);
 
 private:
@@ -32,7 +32,7 @@ private:
     int hold_to_grammar(Job& j, const Reply& r, const Window& w, std::vector<int32_t>& picks, int last, bool& dead);
     Relaxed relaxed_rule(const Job& j) const;
     Drafting& drafting(const Job& j) { return drafting_[(size_t) std::max(j.slot, 0)]; }
-    program::serve::LookupCounts lookups() const;
+    LookupCounts lookups() const;
 
     Engine& engine_;
     const EngineFacts& f_;
@@ -40,7 +40,7 @@ private:
     const TokenIds& ids_;
     std::vector<Drafting> drafting_;   // a slot's own; the first one's for a request without a slot
     WindowLog log_;
-    program::serve::ConsoleStats console_;
+    ConsoleStats console_;
 };
 
 }  // namespace basalt::next

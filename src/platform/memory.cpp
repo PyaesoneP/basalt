@@ -292,15 +292,19 @@ namespace {
 std::atomic<bool> g_watch_stop{false};
 std::atomic<bool> g_watch_on{false};
 std::atomic<bool> g_resident_mode{false};
+std::atomic<bool> g_direct_cache{false};
 std::atomic<uint64_t> g_resident_copy{0};
 }  // namespace
 
-std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve) {
+std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve, bool direct_cache) {
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     char buf[384];
     if (!resident) {
-        std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); use "
-                                       "--resident-experts or --mmap-experts", mib);
+        if (direct_cache)
+            std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); lower "
+                                           "--direct-cache-gib (0 disables it)", mib);
+        else
+            std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); other programs are probably using the memory", mib);
     } else if (copy_bytes < (1ull << 30)) {
         // a budget of 1 GiB or more would not shrink a copy this small, so it is not offered
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); the resident copy is only "
@@ -310,14 +314,15 @@ std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_b
         // the copy shrunk by what the reserve is short of leaves the reserve free again
         const uint64_t keep = copy_bytes - std::min(copy_bytes, reserve > avail ? reserve - avail : 0);
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); use --resident-budget-gib %llu",
-                      mib, (unsigned long long) std::max<uint64_t>(1, keep >> 30));
+                      mib, (unsigned long long) (keep >> 30));
     }
     return buf;
 }
 
-void watch_resident_ram(bool resident, uint64_t copy_bytes) {
+void watch_resident_ram(bool resident, uint64_t copy_bytes, bool direct_cache) {
     g_resident_mode = resident;
     g_resident_copy = copy_bytes;
+    g_direct_cache = direct_cache;
 }
 
 void start_memory_watchdog(uint64_t floor_bytes) {
@@ -328,7 +333,7 @@ void start_memory_watchdog(uint64_t floor_bytes) {
             const uint64_t avail = available_memory();
             if (avail > 0 && avail < floor_bytes) {
                 basalt::log::error("basalt", "%s", ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
-                                                                   ram_reserve()).c_str());
+                                                                   ram_reserve(), g_direct_cache.load()).c_str());
                 _exit(1);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));

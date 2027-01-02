@@ -7,7 +7,6 @@ The build commands are in the [README](../README.md#quick-start). The build fetc
 | `basalt-next` | the engine; `basalt-next serve` starts the server with it |
 | `basalt-bench` | speed and quality measurements ([diagnostics](configuration/diagnostics.md)) |
 | `basalt-vision` | the image encoder as a program of its own |
-| `basalt`, `basalt-probe` | [the older engine](#the-older-engine) and its tuning tool |
 
 | Folder | Holds |
 | --- | --- |
@@ -45,14 +44,7 @@ A compile of the kernels takes several GB of RAM a job. With 32 GB use `-j 8`, a
   between sessions than most changes are worth ([hygiene](../CONTRIBUTING.md#what-every-change-must-include)).
 - **Same quality:** the paired mode of the [quality suite](precision/quality-suite.md#paired-ab).
 
-## The older engine
+## Known model-format gap
 
-`bin/basalt` is the engine `basalt-next` replaces. It is still built, serves the same models over the same protocol, and runs under the
-same server: name it with `engine-bin` in a model entry, or start with `bin/basalt serve`.
-
-- It has options `basalt-next` does not: `bin/basalt --help` lists them. The server's `kv-pool` setting is for it alone. `basalt-next` takes
-  no option it does not know, so a config written for the older engine may have to lose a few.
-- It alone starts packs that name themselves `qwen4moe` (Qwen4 A3B in FP8).
-- `bin/basalt-probe --model PACK` measures the machine and suggests values for its options.
-
-The documentation describes `basalt-next`.
+`basalt-next` runs the supported `qwen4exp` and Mistral 5 packs. Full FP8 `qwen4moe` pack loading is a known unsupported gap:
+the FP8 kernels and format tests are present, but they do not provide a complete runtime model entry or pack loader.

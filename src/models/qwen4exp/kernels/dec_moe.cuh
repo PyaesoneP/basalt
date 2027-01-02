@@ -4,7 +4,6 @@
 #pragma once
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {

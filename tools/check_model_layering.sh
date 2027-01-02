@@ -6,19 +6,11 @@ cd "$(dirname "$0")/.."
 
 status=0
 
-# 1. shared code must not include a model. The composition root header (basalt/models/builtin.hpp, one
-#    registration call) is the only models header a program main may include.
+# 1. shared code must not include a model. Model headers are allowed only in their own model tree.
 hits=$(grep -rnE '#[[:space:]]*include[[:space:]]*"(models/|basalt/models/)' --include='*.[ch]pp' --include='*.cu' --include='*.cuh' src include \
-         | grep -vE '^(src/models|include/basalt/models)/' | grep -vE 'basalt/models/builtin\.hpp' || true)
+         | grep -vE '^(src/models|include/basalt/models)/' || true)
 if [[ -n "${hits}" ]]; then
   echo "model layering: shared code includes a model:" >&2
-  echo "${hits}" >&2
-  status=1
-fi
-hits=$(grep -rnE 'basalt/models/builtin\.hpp' src include \
-         | grep -vE '^(src/models/|include/basalt/models/|src/program/|src/artifact/gguf_reader\.cpp)' || true)
-if [[ -n "${hits}" ]]; then
-  echo "model layering: only program mains include the composition root:" >&2
   echo "${hits}" >&2
   status=1
 fi

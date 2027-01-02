@@ -3,7 +3,7 @@
 // Turns an image into the embeddings the text model reads in place of its <|image_pad|> tokens, with Basalt's own
 // encoder (src/vision) and the model's mmproj file (vision encoder + projector).  The engine does the rest: it
 // places the rows at the image's pad tokens and gives them their 2-D M-RoPE positions (see --serve GENI in
-// src/program/serve/commands.cpp).
+// src/next/act/serve.cpp).
 //
 //   basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]
 //

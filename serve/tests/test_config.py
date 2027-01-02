@@ -77,28 +77,26 @@ def parse(cli: list[str], cfg=None):
 
 
 def engine_parser_flags() -> dict:
-    """{flag: takes a value} for every flag the engine's argument parser accepts."""
-    src = (ROOT / "src/program/cli/arguments.cpp").read_text() + (ROOT / "src/models/qwen4exp/flags.cpp").read_text()
-    body = src[src.index('if (a == "--help"'):]
-    body = body[:body.index("--gpu-stages")]
+    """{flag: takes a required value} from the engine's declarative option tables."""
+    tables = [ROOT / "src/next/calc/options.cpp", *sorted((ROOT / "src/models").glob("*/next/calc/settings.cpp"))]
+    entry = re.compile(r'\{"(--[a-z0-9-]+)",\s*&O::[A-Za-z0-9_]+,\s*"([^"]*)"', re.S)
     out = {}
-    for chunk in re.split(r"\belse if \(|\bif \(", body):
-        names = re.findall(r'a == "(--[a-z0-9-]+)"', chunk)
-        for n in names:
-            out[n] = "next(" in chunk or "value(" in chunk
+    for table in tables:
+        for name, value in entry.findall(table.read_text()):
+            out[name] = bool(value) and not value.startswith("[")
     return out
 
 
 class ConfigFile(unittest.TestCase):
     def test_blocks(self):
         cfg = load_config_file(conf({"version": 2, "server": {"port": 9000, "lazy": False, "allowed-host": ["a", "b"]},
-                                     "engine": {"--kv": "int8", "resident-experts": True, "vision": 2},
+                                     "engine": {"--kv": "int8", "stop-eos": True, "vision": 2},
                                      "models": [{"model": "m.basalt", "max-context": 32768, "--gpu": "0,1"}]}), build_parser())
         self.assertEqual(cfg.server_argv, ["--port", "9000", "--allowed-host", "a", "--allowed-host", "b"])
         entry = cfg.models[0]
         self.assertEqual(entry.argv[:2], ["--vision", "2"])
         self.assertEqual(entry.argv[-2:], ["--gpu", "0,1"])
-        self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
+        self.assertEqual(entry.shared_words, ["--kv", "int8", "--stop-eos"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
     def test_paths_are_relative_to_the_file(self):
@@ -137,24 +135,24 @@ class ConfigFile(unittest.TestCase):
             "engine": {
                 "fit-max-tokens": True,
                 "grammar": True,
-                "resident-experts": True,
+                "stop-eos": True,
                 "route-tail-skip": 7,
             },
             "models": [
                 {"model": "a.basalt", "parallel": 2, "max-context": 8192},
                 {"model": "b.basalt", "parallel": 2, "max-context": 8192,
                  "fit-max-tokens": False, "grammar": False,
-                 "resident-experts": False, "route-tail-skip": False},
+                 "stop-eos": False, "route-tail-skip": False},
             ],
         })
         (a, _, afile, _), (b, _, bfile, _) = model_settings(build_parser(), ["--config", p])
         self.assertTrue((a.fit_max_tokens, a.grammar) == (True, True))
         self.assertEqual(flag_value(afile, "--max-context"), "8192")
-        self.assertIn("--resident-experts", afile)
+        self.assertIn("--stop-eos", afile)
         self.assertEqual(flag_value(afile, "--route-tail-skip"), "7")
         self.assertEqual((b.fit_max_tokens, b.grammar), (False, False))
         self.assertEqual(flag_value(bfile, "--max-context"), "8192")
-        self.assertNotIn("--resident-experts", bfile)
+        self.assertNotIn("--stop-eos", bfile)
         self.assertNotIn("--route-tail-skip", bfile)
 
     def test_the_ram_reserve(self):
@@ -197,12 +195,12 @@ class ConfigFile(unittest.TestCase):
         def refused(engine, path, group):
             asked.append((engine, path, group[0]))
             return False
-        (a, _, _, _), (b, _, _, _) = model_settings(build_parser(), ["--config", p, "--engine-bin", "bin/basalt"], refused)
+        (a, _, _, _), (b, _, _, _) = model_settings(build_parser(), ["--config", p, "--engine-bin", "bin/basalt-next"], refused)
         self.assertEqual(a.engine_bin, str(Path(p).resolve().parent / "bin-a" / "basalt"))   # relative to the config file
-        self.assertEqual(b.engine_bin, "bin/basalt")
+        self.assertEqual(b.engine_bin, "bin/basalt-next")
         # each model's shared flag is asked of the engine that model runs
         self.assertEqual(asked, [(a.engine_bin, str(Path(p).resolve().parent / "a.basalt"), "--kv"),
-                                 ("bin/basalt", str(Path(p).resolve().parent / "b.basalt"), "--kv")])
+                                 ("bin/basalt-next", str(Path(p).resolve().parent / "b.basalt"), "--kv")])
 
     def test_model_and_alias_do_not_go_with_a_config(self):
         p = conf({"models": [{"model": "a.basalt"}]})
@@ -236,7 +234,7 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [{"model": "b", "fit-max-tokens": 1}]}, "true or false"),
                          ({"models": [entry], "server": {"nope": 1}}, "not a server option"),
                          ({"models": [entry], "server": {"spec": 7}}, "not a server option \\(engine flags go under"),
-                         ({"models": [entry], "server": {"engine-bin": "/x/basalt"}}, "engine-bin is set by basalt serve"),
+                         ({"models": [entry], "server": {"engine-bin": "/x/basalt"}}, "engine-bin is set by basalt-next serve"),
                          ({"models": [entry], "server": {"parallel": 2}}, "a model setting"),
                          ({"models": [entry], "server": {"model": "m"}}, "a model setting"),
                          ({"models": [entry], "server": {"port": [1]}}, "one value"),
@@ -276,8 +274,8 @@ class ConfigFile(unittest.TestCase):
 
     def test_list_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
-            "control-vector-layer-range": [4, 44], "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
-        self.assertEqual(engine, ["--control-vector-layer-range", "4", "44", "--kv", "int8", "--resident-experts",
+            "control-vector-layer-range": [4, 44], "kv": "int8", "stop_eos": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
+        self.assertEqual(engine, ["--control-vector-layer-range", "4", "44", "--kv", "int8", "--stop-eos",
                                   "--rate", "0.5"])
 
 
@@ -302,18 +300,18 @@ class Precedence(unittest.TestCase):
         self.assertTrue(parse(["--lazy"], {"server": {"lazy": False}})[0].lazy)
 
     def test_engine_flags(self):
-        _, _, file_words, cli_words = parse(["--spec", "5", "--kv", "fp16", "--resident-experts"],
+        _, _, file_words, cli_words = parse(["--spec", "5", "--kv", "fp16", "--stop-eos"],
                                             {"engine": {"spec": 7, "max-context": 32768, "kv": "int8"}})
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
-        self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
+        self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--stop-eos"])
 
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
         for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):
             _, _, file_words, _ = parse([], {"engine": {"route-tail-skip": value}})
             self.assertEqual(file_words, words)
-        _, _, _, cli_words = parse(["--route-tail-skip", "--resident-experts"])
-        self.assertEqual(cli_words, ["--route-tail-skip", "--resident-experts"])
+        _, _, _, cli_words = parse(["--route-tail-skip", "--stop-eos"])
+        self.assertEqual(cli_words, ["--route-tail-skip", "--stop-eos"])
 
     def test_route_prior_config_words(self):
         _, _, file_words, _ = parse([], {"engine": {"route-prior": 1.5}})
@@ -327,13 +325,13 @@ class Precedence(unittest.TestCase):
         self.assertEqual(flag_value(words, "--kv"), "fp16")
 
     def test_switches(self):
-        _, _, file_words, cli_words = parse(["--resident-experts"], {"engine": {"on": True, "off": False}})
+        _, _, file_words, cli_words = parse(["--stop-eos"], {"engine": {"on": True, "off": False}})
         self.assertEqual(file_words, ["--on"])
-        self.assertEqual(cli_words, ["--resident-experts"])
+        self.assertEqual(cli_words, ["--stop-eos"])
 
     def test_cli_passes_a_two_value_flag_as_typed(self):
-        _, _, _, cli_words = parse(["--control-vector-layer-range", "4", "44", "--resident-experts"])
-        self.assertEqual(cli_words, ["--control-vector-layer-range", "4", "44", "--resident-experts"])
+        _, _, _, cli_words = parse(["--control-vector-layer-range", "4", "44", "--stop-eos"])
+        self.assertEqual(cli_words, ["--control-vector-layer-range", "4", "44", "--stop-eos"])
         _, _, file_words, cli_words = parse(["--control-vector-layer-range", "1", "2"],
                                             {"engine": {"control-vector-layer-range": [4, 44]}})
         self.assertEqual(file_words + cli_words, ["--control-vector-layer-range", "4", "44",
@@ -351,18 +349,18 @@ class Precedence(unittest.TestCase):
             check_engine_flags(["--gpu", "0"], {"--gpu"}, "--config c.json")
 
     def test_extras(self):
-        self.assertEqual(split_engine_extras(["--kv", "int8", "--resident-experts", "--seed=3", "--x", "-1"]),
-                         ["--kv", "int8", "--resident-experts", "--seed", "3", "--x", "-1"])
+        self.assertEqual(split_engine_extras(["--kv", "int8", "--stop-eos", "--seed=3", "--x", "-1"]),
+                         ["--kv", "int8", "--stop-eos", "--seed", "3", "--x", "-1"])
         self.assertEqual(split_engine_extras([]), [])
         for bad in (["stray"], ["-1", "--x"], ["--"]):
             with self.assertRaises(ValueError):
                 split_engine_extras(bad)
 
     def test_former_server_options_are_engine_flags(self):
-        for name in ("spec", "mtp-max-t", "max-context", "resident-experts"):
+        for name in ("spec", "mtp-max-t", "max-context", "stop-eos"):
             self.assertNotIn(name, server_options(build_parser()))
-        _, _, _, cli_words = parse(["--spec", "5", "--resident-experts", "--max-context=8192"])
-        self.assertEqual(cli_words, ["--spec", "5", "--resident-experts", "--max-context", "8192"])
+        _, _, _, cli_words = parse(["--spec", "5", "--stop-eos", "--max-context=8192"])
+        self.assertEqual(cli_words, ["--spec", "5", "--stop-eos", "--max-context", "8192"])
 
     def test_server_read_flags_are_found_last_wins(self):
         self.assertEqual(flag_value(["--spec", "3", "--kv", "x", "--spec", "5"], "--spec"), "5")
@@ -370,11 +368,11 @@ class Precedence(unittest.TestCase):
         self.assertIsNone(flag_value([], "--spec"))
 
     def test_startup_items(self):
-        self.assertEqual(start_items(["--max-context", "32768", "--resident-experts", "--kv", "int8",
+        self.assertEqual(start_items(["--max-context", "32768", "--stop-eos", "--kv", "int8",
                                       "--control-vector-layer-range", "4", "44", "--pool-workers", "8",
                                       "--vram-reserve-mib", "500", "--conversation-cache-disk-mib", "32768"],
                                      ["--spec", "7", "--pool-workers", "12"]),
-                         ["ctx=32768", "resident-experts", "kv=int8", "control-vector-layer-range=4,44", "reserve=500MiB",
+                         ["ctx=32768", "stop-eos", "kv=int8", "control-vector-layer-range=4,44", "reserve=500MiB",
                           "disk-cache=32768MiB", "spec=7", "pool=12"])
         self.assertEqual(start_items([], [], grammar=(False, "cli")), ["grammar=off"])
         self.assertEqual(start_items([], []), [])
@@ -492,7 +490,7 @@ class SlotContext(unittest.TestCase):
 
     def test_the_slot_line_shows_each_slots_reach(self):
         from serve.config import slots_text
-        self.assertEqual(slots_text(8, 262144, True), "slots 8 \u00d7 up to 262144 ctx")
+        self.assertEqual(slots_text(8, 262144), "slots 8 \u00d7 262144 ctx")
 
     def test_parallel_conflicts_with_batch_and_slots(self):
         for flag in ("--batch", "--slots"):
@@ -516,27 +514,6 @@ class SlotContext(unittest.TestCase):
             check_engine_flags(cli_words, {"--batch", "--max-context"}, "command line")
         (_, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "slot-full-context": True}]})])
         self.assertIn("--slot-full-context", file_words)
-
-    def test_kv_pool_setting(self):
-        """On by default (no engine word); --no-kv-pool or "kv-pool": false asks the engine for --kv-pool off, and the
-        context stays per slot as given; off with one slot is refused."""
-        _, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536"])
-        self.assertNotIn("--kv-pool", file_words + cli_words)
-        a, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536", "--no-kv-pool"])
-        self.assertFalse(a.kv_pool)
-        self.assertEqual(flag_value(cli_words, "--kv-pool"), "off")
-        self.assertEqual(flag_value(cli_words, "--max-context"), "65536")
-        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "parallel": 2, "kv-pool": False}]})])
-        self.assertFalse(a.kv_pool)
-        self.assertEqual(flag_value(file_words, "--kv-pool"), "off")
-        # one slot: refused (its pool already backs only what the conversation reaches)
-        with self.assertRaisesRegex(ValueError, "kv-pool off takes parallel 2 or more"):
-            parse(["--max-context", "65536", "--no-kv-pool"])
-        with self.assertRaisesRegex(ValueError, "kv-pool off takes parallel 2 or more"):
-            model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": False}]})])
-        from serve.config import slots_text
-        self.assertEqual(slots_text(4, 65536, True), "slots 4 \u00d7 up to 65536 ctx")
-        self.assertEqual(slots_text(4, 65536, False), "slots 4 \u00d7 65536 ctx")
 
     def test_answer_room_setting(self):
         """auto by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
@@ -584,8 +561,8 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting); --no-kv-pool also needs parallel 2 or more
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
+            # grammar is on by default: its no- form differs (test_grammar)
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):
@@ -629,9 +606,9 @@ class EveryOption(unittest.TestCase):
             check_engine_flags(file_words, known, "config")
 
     def test_the_built_engine_accepts_every_flag(self):
-        engine_bin = ROOT / "bin/basalt"
+        engine_bin = ROOT / "bin/basalt-next"
         if not engine_bin.exists():
-            self.skipTest("no built bin/basalt")
+            self.skipTest("no built bin/basalt-next")
         missing = set(engine_parser_flags()) - (engine_flags_of(str(engine_bin)) or set())
         self.assertEqual(missing, set())
 

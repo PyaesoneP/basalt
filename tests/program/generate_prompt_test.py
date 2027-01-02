@@ -87,8 +87,8 @@ def main():
                                      "--spec", spec, "--prefill", prefill], capture_output=True, text=True, timeout=180)
             if result.returncode:
                 raise RuntimeError(result.stderr[-3000:])
-            output = next((line for line in result.stdout.splitlines() if line.startswith("output  :")), None)
-            tokens = list(map(int, output.split(":", 1)[1].split())) if output else []
+            # basalt-next writes the generated ids as whitespace-separated stdout.
+            tokens = [int(x) for x in result.stdout.split()]
             if tokens != refs[prompt]:
                 raise AssertionError(f"prompt={prompt} spec={spec} prefill={prefill}: {tokens} != {refs[prompt]}")
             print(json.dumps({"prompt": prompt, "spec": spec, "prefill": prefill, "tokens": tokens}), flush=True)

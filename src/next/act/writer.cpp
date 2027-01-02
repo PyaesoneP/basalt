@@ -31,7 +31,7 @@ void Writer::tell_console(bool now) {
     if (console_.due(Clock::now(), now)) emit_text(console_.slot_lines());
 }
 
-program::serve::LookupCounts Writer::lookups() const {
+LookupCounts Writer::lookups() const {
     const ExpertUse u = engine_.expert_use();
     return {u.card, u.all, u.offloaded, u.file_blobs};
 }

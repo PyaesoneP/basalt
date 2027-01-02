@@ -1,21 +1,16 @@
-// tests/models/qwen4exp/kernels/hc8_parity.cpp - the reads and products that take a hyper-connection matrix held only as its 8-bit copy
+// tests/models/qwen4exp/kernels/hc8_parity.cpp - the reads that take a hyper-connection matrix held only as its 8-bit copy
 // (DEC_HC8, hc_fused.hpp's hc8_adopt), real geometry and random inputs (GPU, synthetic, no model):
 //
-//   1. hc8_gr_read_multi (what fused_gr_read, fused_gr_read_multi and gr_read run for such matrices) against
-//      fused_gr_read_multi on the bf16 matrices (the error the copies add) and on the copies dequantized to bf16 (the
-//      kernels' own error), 1..8 tokens, with and without the pending write and the injection; every token's outputs
-//      bitwise the same whatever the token count and column; gr_read bitwise the one-token read; hc8_read bitwise all
-//      of them.
-//   2. Gemm::bf16_w (the prompt path's product on a copy) against Gemm::bf16 on the bf16 matrix and against a
-//      double-precision product with the copy's exact values, on the prompt path's hc shapes, with a scratch that holds
-//      the whole matrix and with one that slices it (within fp32 rounding: cuBLAS's kernel can change with the width).
-//   3. --bench: the read's time (weights cold in L2) and the products' time against the bf16 ones.
+// hc8_gr_read_multi (what fused_gr_read, fused_gr_read_multi and gr_read run for such matrices) against
+// fused_gr_read_multi on the bf16 matrices (the error the copies add) and on the copies dequantized to bf16 (the
+// kernels' own error), 1..8 tokens, with and without the pending write and the injection; every token's outputs
+// bitwise the same whatever the token count and column; gr_read bitwise the one-token read; hc8_read bitwise all
+// of them. --bench adds the read's time with weights cold in L2.
 //
 //     build/hc8_parity [--bench]
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/prefill/gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,11 +39,6 @@ float f32(uint16_t b) {
     float f;
     std::memcpy(&f, &u, 4);
     return f;
-}
-float f16f(uint16_t h) {
-    const int s = h >> 15, e = (h >> 10) & 31, m = h & 1023;
-    float v = e == 0 ? std::ldexp((float) m, -24) : std::ldexp((float) (m | 1024), e - 25);
-    return s ? -v : v;
 }
 std::vector<float> get(const float* d, size_t n) {
     std::vector<float> h(n);
@@ -223,73 +213,10 @@ int main(int argc, char** argv) {
         expect(same, "gr_read");
     }
 
-    // ---------------------------------------------------------------- 2. the prompt path's product
-    cudaStream_t st;
-    cudaStreamCreate(&st);
-    std::string err;
-    basalt::prefill::Gemm big, small;
-    if (!big.init(st, 32ll << 20, err) || !small.init(st, 1ll << 20, err)) { std::printf("FAIL: gemm init: %s\n", err.c_str()); return 1; }
-    struct Shape { int64_t T, N, K; const void* key; const uint16_t* w; const char* what; };
-    const Shape shapes[] = {
-        {512, LR, D, kd, dwd, "hc down 512 x 320 x 10240"},
-        {512, D, LR, ku, dwu, "hc up   512 x 10240 x 320"},
-        {512, HC, D, ki, dwi, "inject  512 x 4 x 10240"},
-        {37, LR, D, kd, dwd, "hc down  37 x 320 x 10240"},
-        {1, D, LR, ku, dwu, "hc up     1 x 10240 x 320"},
-    };
-    std::vector<int8_t> hq;
-    std::vector<uint16_t> hs;
-    for (const Shape& s : shapes) {
-        K::Hc8View v;
-        K::hc8_view(s.key, v);
-        hq.resize((size_t) v.rows * v.cols);
-        hs.resize((size_t) v.rows * v.srow);
-        cudaMemcpy(hq.data(), v.q, hq.size(), cudaMemcpyDeviceToHost);
-        cudaMemcpy(hs.data(), v.s, hs.size() * 2, cudaMemcpyDeviceToHost);
-        std::vector<uint16_t> X((size_t) s.T * s.K);
-        for (size_t i = 0; i < X.size(); ++i) {
-            X[i] = bf16(nd(rng));
-        }
-        uint16_t* dX;
-        float *Y0, *Y1, *Y2;
-        const int64_t ldy = s.N + 8;
-        cudaMalloc((void**) &dX, X.size() * 2);
-        cudaMalloc((void**) &Y0, (size_t) s.T * ldy * 4); cudaMalloc((void**) &Y1, (size_t) s.T * ldy * 4);
-        cudaMalloc((void**) &Y2, (size_t) s.T * ldy * 4);
-        cudaMemcpy(dX, X.data(), X.size() * 2, cudaMemcpyHostToDevice);
-        big.bf16_w(dX, s.w, Y0, s.T, s.N, s.K, ldy);                         // bf16 matrix
-        big.bf16_w(dX, (const uint16_t*) s.key, Y1, s.T, s.N, s.K, ldy);     // copy, one slice
-        small.bf16_w(dX, (const uint16_t*) s.key, Y2, s.T, s.N, s.K, ldy);   // copy, row slices
-        cudaStreamSynchronize(st);
-        const std::vector<float> y0 = get(Y0, (size_t) s.T * ldy), y1 = get(Y1, (size_t) s.T * ldy),
-                                 y2 = get(Y2, (size_t) s.T * ldy);
-        Err eb, ex;
-        for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) eb.add(y1[t * ldy + n], y0[t * ldy + n]);
-        std::uniform_int_distribution<int64_t> pt(0, s.T - 1), pn(0, s.N - 1);
-        for (int k = 0; k < 256; ++k) {   // the copy's exact values in double
-            const int64_t t = pt(rng), n = pn(rng);
-            double ref = 0;
-            for (int64_t i = 0; i < s.K; ++i) {
-                const double x = (double) f32(X[t * s.K + i]);
-                ref += x * (double) hq[n * s.K + i] * (double) f16f(hs[n * v.srow + i / 32]);
-            }
-            ex.add(y1[t * ldy + n], (float) ref);
-        }
-        Err es;   // row slices: cuBLAS may pick another kernel for the narrower product (another summation order)
-        for (int64_t t = 0; t < s.T; ++t)
-            for (int64_t n = 0; n < s.N; ++n) es.add(y2[t * ldy + n], y1[t * ldy + n]);
-        const bool sliced = es.rel() < 1e-5;
-        std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
-                    "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
-        expect(ex.rel() < 5e-3, "the product against the copy in double");
-        expect(eb.rel() < 5e-2, "the product against bf16");
-        expect(sliced, "row slices");
-        cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
-    }
-
-    // ---------------------------------------------------------------- 3. times
+    // ---------------------------------------------------------------- times
     if (bench) {
+        cudaStream_t st;
+        cudaStreamCreate(&st);
         void* evict = nullptr;
         const size_t eb = (size_t) 256 << 20;
         cudaMalloc(&evict, eb);
@@ -327,23 +254,6 @@ int main(int argc, char** argv) {
             const double u16 = time_us([&] { K::fused_gr_read_multi(a[1], T, o[1].xn, st); }, 50, true);
             std::printf("read T %d (cold L2): 8-bit %.1f us (%.0f GB/s of %.1f MB) | bf16 fused_gr %.1f us (%.0f GB/s of %.1f MB)\n",
                         T, u8, b8 / u8 / 1e3, b8 / 1e6, u16, b16 / u16 / 1e3, b16 / 1e6);
-        }
-        for (int64_t T : {512, 2048, 8192}) {
-            uint16_t* dX;
-            float* Y;
-            cudaMalloc((void**) &dX, (size_t) T * D * 2);
-            cudaMalloc((void**) &Y, (size_t) T * D * 4);
-            cudaMemset(dX, 0, (size_t) T * D * 2);
-            const double dn16 = time_us([&] { big.bf16(dX, dwd, Y, T, LR, D); }, 20, false);
-            const double dn8 = time_us([&] { big.bf16_w(dX, (const uint16_t*) kd, Y, T, LR, D); }, 20, false);
-            const double up16 = time_us([&] { big.bf16(dX, dwu, Y, T, D, LR); }, 20, false);
-            const double up8 = time_us([&] { big.bf16_w(dX, (const uint16_t*) ku, Y, T, D, LR); }, 20, false);
-            const double dq = time_us([&] { K::hc8_dequant_bf16(vd, 0, LR, big.scratch(), st); }, 20, false);
-            std::printf("product T %lld: down bf16 %.1f us, copy %.1f us | up bf16 %.1f us, copy %.1f us | dequantize one "
-                        "matrix %.1f us (%.0f GB/s of %.1f MB)\n",
-                        (long long) T, dn16, dn8, up16, up8, dq, (vd.bytes + wd.size() * 2.0) / dq / 1e3,
-                        (vd.bytes + wd.size() * 2.0) / 1e6);
-            cudaFree(dX); cudaFree(Y);
         }
     }
     std::printf("%s\n", g_fail ? "hc8_parity: FAILED" : "hc8_parity: ok");

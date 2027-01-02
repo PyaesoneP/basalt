@@ -30,7 +30,6 @@
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
-#include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
 #include <cub/device/device_radix_sort.cuh>

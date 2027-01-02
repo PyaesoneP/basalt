@@ -3,7 +3,6 @@
 #include "basalt/core/resident_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/loader.hpp"
-#include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
@@ -117,6 +116,8 @@ bool ResidentCopy::pin_cache_complement(
     }
     return finish_complement(loader.unbuffered(), err);
 }
+
+void ResidentCopy::abort_cache_complement() { release_complement(); }
 
 bool ResidentCopy::plan_cache_complement(
     LoadPlan& load_plan, const CardExperts& held, std::string& err, bool pin,

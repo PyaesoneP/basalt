@@ -1,7 +1,7 @@
 // src/next/act/drafting.cpp - see drafting.hpp.
 #include "next/act/drafting.hpp"
 
-#include "program/serve/batch_plan.hpp"
+#include "next/calc/drafting.hpp"
 
 namespace basalt::next {
 
@@ -51,7 +51,7 @@ void Drafting::took(double ms) {
     else policy_.observe(repeat_, drafts_ + 1, kept_, match_, ms);
 }
 
-int Drafting::ahead(int rows) const { return rule_.by_time ? program::serve::drafts_ahead(rows, rule_.most + 1) : rule_.most; }
+int Drafting::ahead(int rows) const { return rule_.by_time ? drafts_ahead(rows, rule_.most + 1) : rule_.most; }
 
 bool Drafting::worth(const float* chance, int made, int most) const {
     return rule_.by_time ? policy_.may_verify(chance, made, most) : core::draft_keep(chance, made, joint_.th());

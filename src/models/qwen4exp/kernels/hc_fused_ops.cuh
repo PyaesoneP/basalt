@@ -1,7 +1,6 @@
 // hc_fused_ops.cuh - what the fused read of every shape shares (hc_fused_body.inc): its block's size and the device operations.
 #pragma once
 
-#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"

@@ -9,7 +9,7 @@ bin/basalt-bench --engine bin/basalt-next --model PACK.basalt [bench options] [-
 ```
 
 It starts the engine, reads prompts and decodes fixtures from `data/bench`, and prints a table with the power limit. Name the engine:
-without `--engine` it takes `bin/basalt`.
+without `--engine` it takes `bin/basalt-next`.
 
 | Option | Default | What it does |
 | --- | --- | --- |

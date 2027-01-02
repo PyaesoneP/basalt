@@ -12,7 +12,6 @@
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/core/diag.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>

@@ -106,7 +106,7 @@ suite](../precision/quality-suite.md):
 | reasoning | 10,297 | 0.0019 ± 0.0001 | 98.97 ± 0.11% | 1.0008 ± 0.0003 |
 | tools | 9,140 | 0.0049 ± 0.0003 | 97.90 ± 0.16% | 1.0052 ± 0.0008 |
 
-- The full set was scored with [the older engine](../building.md#the-older-engine). On the smoke slice (26,133 rows) the two engines give
+- The full set was scored with the previous engine. On the smoke slice (26,133 rows) the two engines give
   0.0072 and 0.0073, 97.2% and 97.1%.
 - The scores published with the reference file, for a pack whose mixers and head are MXFP8, are 0.0060 and 97.31%. Where the
   difference comes from is not known.

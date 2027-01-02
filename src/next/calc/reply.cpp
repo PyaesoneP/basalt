@@ -3,7 +3,7 @@
 
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
-#include "program/serve/logprobs.hpp"
+#include "next/calc/logprobs.hpp"
 
 #include <algorithm>
 
@@ -77,7 +77,7 @@ std::string token_lines(const int32_t* picks, const Sent& s, const float* logpro
     std::string out;
     for (int i = 0; i < s.count; ++i) {
         const int32_t id = picks[s.first + i];
-        if (logprobs != nullptr) out += "P" + program::serve::logprob_fields(logprobs + (size_t) i * kernels::kLogprobStride, id, top) + "\n";
+        if (logprobs != nullptr) out += "P" + logprob_fields(logprobs + (size_t) i * kernels::kLogprobStride, id, top) + "\n";
         out += "T " + std::to_string(id) + "\n";
     }
     return out;
