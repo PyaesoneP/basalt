@@ -296,17 +296,22 @@ bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
     for (int64_t s = 0; s < tier_.slots; ++s) held.at.push_back(base() + tier_.at[(size_t) s]);
     // (RAM with room to spare keeps the experts of slots that are lent too)
     core::LoadPlan reads;
+    const auto abort = [&] {
+        ram.abort_cache_complement();
+        platform::watch_resident_ram(false, 0, src_.app_cache_on());
+    };
     bool opened = ram.plan_cache_complement(reads, held, err, true, first_lent(tier_), headroom, budget, &ranking_);
-    if (opened) {
+    if (!opened) {
+        abort();
+    } else {
         // The plan has allocated and sized the copy; its reads and pinning happen in the loader.
         platform::watch_resident_ram(ram.complement_ready(), ram.resident_bytes(), src_.app_cache_on());
         core::Loader loader;
         opened = loader.run(reads, err);
         if (opened) opened = ram.finish_complement(loader.unbuffered(), err);
+        if (!opened) abort();
     }
     if (!opened) {
-        ram.abort_cache_complement();
-        platform::watch_resident_ram(false, 0, src_.app_cache_on());
         basalt::log::warn(m_.tag, "no RAM expert tier (%s): the rest are read from the pack", err.c_str());
         return false;
     }
