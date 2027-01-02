@@ -199,22 +199,23 @@ int drop_view_cases() {
     std::filesystem::remove(path, ec);
     return fail;
 }
-// The watchdog's line: the budget flag is named only when the resident copy is big enough for it to shrink.
+// The watchdog's line: advice names a setting only when it could reduce RAM use.
 int exhausted_message_cases() {
     using basalt::platform::ram_exhausted_message;
     int fail = 0;
     const uint64_t margin = gib(4.0);
-    struct Case { const char* what; bool resident; double copy_gib; bool names_budget; };
+    struct Case { const char* what; bool resident; double copy_gib; const char* advice; };
     const Case cases[] = {
-        {"mapped experts, nothing resident", false, 0.0, true},
-        {"tiny resident copy", true, 0.008, false},
-        {"empty resident copy", true, 0.0, false},
-        {"large resident copy", true, 60.0, true},
+        {"mapped experts, nothing resident", false, 0.0, "--direct-cache-gib"},
+        {"tiny resident copy", true, 0.008, "resident copy is only"},
+        {"empty resident copy", true, 0.0, "resident copy is only"},
+        {"large resident copy", true, 60.0, "--resident-budget-gib 57"},
+        {"reserve consumes the copy", true, 1.0, "--resident-budget-gib 0"},
     };
     for (const Case& c : cases) {
         const std::string m = ram_exhausted_message(gib(1.0), c.resident, gib(c.copy_gib), margin);
-        const bool budget = m.find("--resident-budget-gib") != std::string::npos;
-        const bool ok = budget == c.names_budget && m.find("1024 MiB free") != std::string::npos;
+        const bool adds_copy = !c.resident && m.find("use --resident-budget-gib") != std::string::npos;
+        const bool ok = m.find(c.advice) != std::string::npos && !adds_copy && m.find("1024 MiB free") != std::string::npos;
         std::printf("ram message %-56s -> %s%s\n", c.what, m.c_str(), ok ? "" : "   <-- WRONG");
         fail |= !ok;
     }

@@ -124,11 +124,11 @@ uint64_t ram_budget(bool* known = nullptr);
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
 void start_memory_watchdog(uint64_t floor_bytes);
-/// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
-/// its error names the copy's cap instead of the resident mode.
+/// Tells the watchdog whether a resident RAM copy exists (`resident`) and how big it is so far, so its error can
+/// name a smaller budget when the copy can shrink.
 void watch_resident_ram(bool resident, uint64_t copy_bytes);
 /// The line the watchdog prints when RAM runs out: `avail` bytes free, `resident` for the resident-copy mode with a
-/// copy of `copy_bytes`, `reserve` the free RAM to keep. A budget flag is named only when it could shrink the copy.
+/// copy of `copy_bytes`, `reserve` the free RAM to keep. Advice names a setting only when it could reduce RAM use.
 std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve);
 void stop_memory_watchdog();
 

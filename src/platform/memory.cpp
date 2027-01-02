@@ -299,8 +299,8 @@ std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_b
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     char buf[384];
     if (!resident) {
-        std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); use "
-                                       "--resident-budget-gib", mib);
+        std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); lower "
+                                       "--direct-cache-gib (0 disables it)", mib);
     } else if (copy_bytes < (1ull << 30)) {
         // a budget of 1 GiB or more would not shrink a copy this small, so it is not offered
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); the resident copy is only "
@@ -310,7 +310,7 @@ std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_b
         // the copy shrunk by what the reserve is short of leaves the reserve free again
         const uint64_t keep = copy_bytes - std::min(copy_bytes, reserve > avail ? reserve - avail : 0);
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); use --resident-budget-gib %llu",
-                      mib, (unsigned long long) std::max<uint64_t>(1, keep >> 30));
+                      mib, (unsigned long long) (keep >> 30));
     }
     return buf;
 }

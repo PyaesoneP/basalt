@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier_plans.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "next/calc/memory.hpp"
 #include "next/calc/program.hpp"
 
@@ -280,18 +281,22 @@ uint64_t ExpertTiers::ram_room(uint64_t headroom) const {
 }
 
 bool ExpertTiers::open_ram(uint64_t budget, uint64_t headroom) {
+    core::ResidentCopy& ram = src_.ram();
+    // Report the copy's actual state while it is built and after it lands.
+    platform::watch_resident_ram(ram.complement_ready(), ram.resident_bytes());
     if (ranking_.empty()) {
         basalt::log::warn(m_.tag, "--resident-budget-gib needs an expert profile: no RAM expert tier");
         return false;
     }
     const Clock::time_point t0 = Clock::now();
     std::string err;
-    core::ResidentCopy& ram = src_.ram();
     if (follows()) ram.set_spares(following_.most * kMoreSwaps);
     core::CardExperts held{tier_.slots, tier_.slot_of, true, {}};
     for (int64_t s = 0; s < tier_.slots; ++s) held.at.push_back(base() + tier_.at[(size_t) s]);
     // (RAM with room to spare keeps the experts of slots that are lent too)
-    if (!ram.pin_cache_complement(held, err, true, first_lent(tier_), headroom, budget, &ranking_)) {
+    const bool opened = ram.pin_cache_complement(held, err, true, first_lent(tier_), headroom, budget, &ranking_);
+    platform::watch_resident_ram(ram.complement_ready(), ram.resident_bytes());
+    if (!opened) {
         basalt::log::warn(m_.tag, "no RAM expert tier (%s): the rest are read from the pack", err.c_str());
         return false;
     }
